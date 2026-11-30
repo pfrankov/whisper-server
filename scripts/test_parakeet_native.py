@@ -101,6 +101,13 @@ with (evidence / 'app.log').open('w') as log:
         with (evidence / 'api-suite.log').open('w') as output:
             run(['bash', 'test_api.sh', '--only=fluid'], env=env, stdout=output, stderr=subprocess.STDOUT, timeout=1800)
         print(configuration + ': Fluid suite passed for v2 and v3 (formats, streaming, diarization)', flush=True)
+        if configuration == 'Debug':
+            # One small model covers Whisper timestamps and both streaming transports.
+            env = dict(os.environ, TEST_AUDIO=str(audio), WHISPER_MODELS_OVERRIDE='tiny-q5_1')
+            with (evidence / 'whisper-api-suite.log').open('w') as output:
+                run(['bash', 'test_api.sh', '--only=whisper'], env=env,
+                    stdout=output, stderr=subprocess.STDOUT, timeout=900)
+            print('Debug: Whisper Tiny API suite passed', flush=True)
         for model in [None, models[1], models[0], 'default', 'fluid-default']:
             args = ['curl', '-sf', '--max-time', '180', '-F', 'file=@' + str(audio), '-F', 'response_format=json']
             if model:
