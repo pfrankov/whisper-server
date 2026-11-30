@@ -143,6 +143,22 @@ with (evidence / 'app.log').open('w') as log:
                       if line.startswith('data: {')]
             assert len(deltas) > 1 and 'fox' in ''.join(deltas).lower()
             assert streamed.stdout.count('event: end') == 1
+            voice_list = subprocess.check_output(['say', '-v', '?'], text=True).splitlines()
+            russian_voice = next((row.split('ru_RU')[0].strip() for row in voice_list if 'ru_RU' in row), None)
+            if russian_voice:
+                aiff = root / 'unified-ru.aiff'
+                wav = root / 'unified-ru.wav'
+                run(['say', '-v', russian_voice, '-r', '140', '-o', str(aiff),
+                     'Сегодня хороший день, чтобы проверить распознавание русской речи.'])
+                run(['afconvert', '-f', 'WAVE', '-d', 'LEI16@16000', '-c', '1', str(aiff), str(wav)])
+                russian = run(['curl', '-fsS', '--max-time', '180', '-F', 'file=@' + str(wav),
+                               '-F', 'model=' + unified_model, '-F', 'language=ru', url],
+                              capture_output=True, text=True, timeout=200)
+                (evidence / 'nemotron-unified-ru.json').write_text(russian.stdout)
+                assert any('а' <= c <= 'я' for c in json.loads(russian.stdout)['text'].lower())
+                print('Debug: Nemotron Labs Unified Russian JSON passed', flush=True)
+            else:
+                print('Debug: Russian voice unavailable, inference not verified', flush=True)
             print('Debug: Nemotron Labs Unified offline JSON and incremental SSE passed', flush=True)
         print(configuration + ': six timestamp-streaming rejections passed', flush=True)
         (evidence / 'api-passed.txt').write_text('Fluid suite, selected/default aliases, sequential switching and timestamp streaming rejection passed.\n')

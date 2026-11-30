@@ -82,18 +82,6 @@ Select Parakeet v2 in the menu or pass `model=parakeet-tdt-0.6b-v2`. Parakeet v3
 
 Models are downloaded on first use and cached locally. For the multilingual Nemotron model, pass `language` as an ISO 639-1 code such as `en`, `de`, or `ru`; locale forms such as `de-DE` are also accepted. If omitted, the model uses automatic language selection. The English Nemotron model always transcribes as English.
 
-Nemotron Labs Unified ASR is a separate selection under **Select Model**. It supports
-`language=ru` (or `ru-RU`) and auto-detection when omitted. The first use downloads
-the Core ML models for the chosen mode. Batch requests use the full-context encoder.
-`stream=true` uses the streaming encoder (160 ms chunk plus 400 ms right context)
-and emits incremental text after the file upload; it does not accept live microphone
-input. When diarization is requested, the API returns a single final result.
-
-```sh
-curl -fsS http://localhost:12017/v1/audio/transcriptions \
-  -F file=@speech.wav -F model=nemotron-labs-unified-asr-0.6b -F language=ru
-```
-
 ## Response formats
 
 The server supports multiple response formats:
@@ -196,6 +184,20 @@ curl -X POST http://localhost:12017/v1/audio/transcriptions \
   -F file=@audio.wav \
   -F stream=true \
   --no-buffer
+```
+
+### Nemotron Labs Unified ASR
+
+Nemotron Labs Unified ASR is a separate selection under **Select Model**. It supports
+`language=ru` (or `ru-RU`) and auto-detection when omitted. The first use downloads
+the Core ML models for the chosen mode. Batch requests use the full-context encoder.
+`stream=true` uses the streaming encoder (160 ms chunk plus 400 ms right context)
+and emits incremental text after the file upload; it does not accept live microphone
+input. When diarization is requested, the API returns a single final result.
+
+```sh
+curl -fsS http://localhost:12017/v1/audio/transcriptions \
+  -F file=@speech.wav -F model=nemotron-labs-unified-asr-0.6b -F language=ru
 ```
 
 ## FluidAudio diarization
