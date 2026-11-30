@@ -140,11 +140,40 @@ struct FluidTranscriptionService {
         }
     }
 
+    // Menu startup and HTTP can load the same cold cache simultaneously.
+    // Share only the in-flight work, not the completed model for future requests.
+    private static let parakeetLoads = ParakeetLoadGate<AsrModels>()
+
+    actor ParakeetLoadGate<Value: Sendable> {
+        private var inFlight: [URL: Task<Value, Error>] = [:]
+
+        func load(at directory: URL, perform: @Sendable @escaping () async throws -> Value) async throws -> Value {
+            try Task.checkCancellation()
+            let task: Task<Value, Error>
+            if let existing = inFlight[directory] {
+                task = existing
+            } else {
+                task = Task {
+                    defer { inFlight[directory] = nil }
+                    // One caller cancelling must not interrupt another caller's download.
+                    return try await perform()
+                }
+                inFlight[directory] = task
+            }
+            let result = await task.result
+            try Task.checkCancellation()
+            return try result.get()
+        }
+    }
+
     static func loadParakeetModel(_ model: ModelDescriptor) async throws -> AsrModels {
         guard let version = model.parakeetVersion else {
             throw ModelManager.ModelPreparationError.modelNotFound(model.id)
         }
-        return try await AsrModels.downloadAndLoad(to: prepareCacheDirectory(version: version), version: version)
+        let directory = prepareCacheDirectory(version: version)
+        return try await parakeetLoads.load(at: directory) {
+            try await AsrModels.downloadAndLoad(to: directory, version: version)
+        }
     }
 
     static func diarizerCacheDirectory() -> URL {
