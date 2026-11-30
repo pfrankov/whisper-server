@@ -426,7 +426,7 @@ final class VaporServer {
                     type: "audio.transcription",
                     aliases: nil,
                     supportsStreaming: true,
-                    isDefault: false
+                    isDefault: currentProvider == .gigaam
                 ))
             }
             return APIModelListResponse(object: "list", data: models)
@@ -446,9 +446,11 @@ final class VaporServer {
             
             let whisperReq = try req.content.decode(WhisperRequest.self)
             let requestedModelID = whisperReq.model?.trimmingCharacters(in: .whitespacesAndNewlines)
-            let isGigaAM = requestedModelID?.lowercased() == GigaAMTranscriptionService.modelID
+            let normalizedModelID = (requestedModelID?.isEmpty ?? true) ? nil : requestedModelID
+            let isGigaAM = normalizedModelID?.lowercased() == GigaAMTranscriptionService.modelID
+                || (normalizedModelID == nil && modelManager.selectedProvider == .gigaam)
             if isGigaAM, whisperReq.file.data.readableBytes > GigaAMTranscriptionService.maximumUploadBytes {
-                throw Abort(.payloadTooLarge, reason: "Experimental GigaAM supports uploads up to 32 MiB.")
+                throw Abort(.payloadTooLarge, reason: "GigaAM supports uploads up to 32 MiB.")
             }
 
             await self.transcriptionQueue.waitTurn()
@@ -535,7 +537,6 @@ final class VaporServer {
                 }
             }
 
-            let normalizedModelID = (requestedModelID?.isEmpty ?? true) ? nil : requestedModelID
             let includeDiarization = (whisperReq.diarize == true)
 
             // Early preflight: ensure the requested model (if any) exists across Fluid and Whisper catalogs

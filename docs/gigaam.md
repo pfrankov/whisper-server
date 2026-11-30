@@ -1,8 +1,8 @@
-# GigaAM v4 RNN-T (experimental)
+# GigaAM v4 RNN-T
 
 GigaAM is a separate, opt-in Russian and English transcription model. It runs locally
 using the upstream Python ONNX streaming runner on CPU and does not change your
-selected model or language defaults. The model will not be downloaded by an API request.
+selected model unless you choose it from the menu. The model will not be downloaded by an API request.
 
 ## Setup
 
@@ -20,9 +20,10 @@ Do not put API-facing or untrusted users in charge of the local model directory.
 ## Usage
 
 In a build containing this change, `GET /v1/models` will list
-`gigaam-v4-rnnt` once the local installation is present. The experimental model is
-selected only by API model ID. In the menu bar, open **Select Model → GigaAM v4
-RNN-T** to view setup instructions, or to copy the model ID once it is ready.
+`gigaam-v4-rnnt` once the local installation is present. Pick **GigaAM v4
+RNN-T** from **Select Model** to make it the default, or pass the model ID in
+an individual request without changing your selection. Before installation,
+clicking the model opens setup instructions without changing your selection.
 
 ```sh
 curl -fsSN http://localhost:12017/v1/audio/transcriptions \

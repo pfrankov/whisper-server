@@ -4,7 +4,7 @@ import Foundation
 /// Opt-in, local ONNX RNN-T inference. A fresh worker owns the decoder state for each request.
 enum GigaAMTranscriptionService {
     static let modelID = "gigaam-v4-rnnt"
-    static let displayName = "GigaAM v4 RNN-T (Experimental)"
+    static let displayName = "GigaAM v4 RNN-T"
     static let maximumUploadBytes = 32 * 1024 * 1024
 
     struct Installation {

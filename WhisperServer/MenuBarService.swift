@@ -440,6 +440,9 @@ final class MenuBarService: NSObject, ObservableObject, NSMenuDelegate {
             return trimmed
         }
 
+        if modelManager.selectedProvider == .gigaam {
+            return GigaAMTranscriptionService.displayName
+        }
         if modelManager.selectedProvider == .fluid {
             return modelManager.selectedFluidModelDescriptor.displayName
         }
@@ -482,7 +485,7 @@ final class MenuBarService: NSObject, ObservableObject, NSMenuDelegate {
     private func populateModelSelectionSubmenu(_ submenu: NSMenu) {
         submenu.removeAllItems()
 
-        for (group, title) in [(true, "Streaming · Core ML"), (false, "Batch · Core ML")] {
+        for (group, title) in [(true, "Streaming"), (false, "Batch · Core ML")] {
             submenu.addItem(.sectionHeader(title: title))
             for descriptor in FluidTranscriptionService.availableModels
                 where (descriptor.parakeetVersion == nil) == group {
@@ -497,12 +500,9 @@ final class MenuBarService: NSObject, ObservableObject, NSMenuDelegate {
                     && modelManager.selectedFluidModelDescriptor.id == descriptor.id) ? .on : .off
                 submenu.addItem(item)
             }
+            if group { submenu.addItem(makeGigaAMMenuItem()) }
             submenu.addItem(.separator())
         }
-
-        submenu.addItem(.sectionHeader(title: "Experimental · Local ONNX"))
-        submenu.addItem(makeGigaAMMenuItem(installed: GigaAMTranscriptionService.Installation.find() != nil))
-        submenu.addItem(.separator())
 
         submenu.addItem(.sectionHeader(title: "Whisper"))
         if modelManager.availableModels.isEmpty {
@@ -538,39 +538,38 @@ final class MenuBarService: NSObject, ObservableObject, NSMenuDelegate {
         }
     }
 
-    func makeGigaAMMenuItem(installed: Bool) -> NSMenuItem {
-        let parent = NSMenuItem(title: "GigaAM v4 RNN-T · Russian / English", action: nil, keyEquivalent: "")
-        let details = NSMenu(title: "GigaAM v4 RNN-T")
-        details.addItem(.sectionHeader(title: installed ? "Ready · API only" : "Setup required · API only"))
-        if installed {
-            let copy = NSMenuItem(title: "Copy API Model ID", action: #selector(copyGigaAMModelID), keyEquivalent: "")
-            copy.target = self
-            details.addItem(copy)
+    func makeGigaAMMenuItem() -> NSMenuItem {
+        let item = NSMenuItem(
+            title: "GigaAM v4 RNN-T · Russian / English",
+            action: #selector(selectGigaAM),
+            keyEquivalent: ""
+        )
+        item.target = self
+        item.state = modelManager.selectedProvider == .gigaam ? .on : .off
+        return item
+    }
+
+    @objc private func selectGigaAM() {
+        guard GigaAMTranscriptionService.Installation.find() != nil else {
+            showGigaAMSetup()
+            return
         }
-        let setup = NSMenuItem(title: "Setup Instructions…", action: #selector(showGigaAMSetup), keyEquivalent: "")
-        setup.target = self
-        details.addItem(setup)
-        parent.submenu = details
-        return parent
+        guard modelManager.selectedProvider != .gigaam else { return }
+        modelManager.selectProvider(.gigaam)
+        refreshModelSelectionMenu()
     }
 
-    @objc private func copyGigaAMModelID() {
-        let clipboard = NSPasteboard.general
-        clipboard.clearContents()
-        clipboard.setString(GigaAMTranscriptionService.modelID, forType: .string)
-    }
-
-    @objc private func showGigaAMSetup() {
+    private func showGigaAMSetup() {
         let alert = NSAlert()
         alert.messageText = "Set up GigaAM v4 RNN-T"
         alert.informativeText = """
-            This experimental model runs locally on CPU and is selected per API request, not as the default.
+            This model runs locally on CPU and supports JSON and plain text.
 
             From the WhisperServer source checkout, run with native arm64 Python 3.12:
 
             PYTHON=python3.12 bash scripts/setup_gigaam.sh
 
-            When setup finishes, reopen Select Model to copy the API model ID.
+            When setup finishes, choose GigaAM from Select Model.
             """
         alert.addButton(withTitle: "OK")
         alert.runModal()

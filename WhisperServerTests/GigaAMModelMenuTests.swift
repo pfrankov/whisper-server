@@ -4,13 +4,13 @@ import XCTest
 
 final class GigaAMModelMenuTests: XCTestCase {
     @MainActor
-    func testGigaAMMenuOffersSetupButOnlyLetsInstalledUsersCopyTheModelID() throws {
+    func testGigaAMIsASelectableRowWithoutASubmenu() {
         let service = MenuBarService(modelManager: ModelManager(automaticallyPrepareModels: false))
-        let missing = try XCTUnwrap(service.makeGigaAMMenuItem(installed: false).submenu)
-        let installed = try XCTUnwrap(service.makeGigaAMMenuItem(installed: true).submenu)
+        let item = service.makeGigaAMMenuItem()
 
-        XCTAssertEqual(missing.items.map(\.title), ["Setup required · API only", "Setup Instructions…"])
-        XCTAssertEqual(installed.items.map(\.title), ["Ready · API only", "Copy API Model ID", "Setup Instructions…"])
-        XCTAssertTrue(installed.item(withTitle: "Copy API Model ID")?.target === service)
+        XCTAssertEqual(item.title, "GigaAM v4 RNN-T · Russian / English")
+        XCTAssertNil(item.submenu)
+        XCTAssertNotNil(item.action)
+        XCTAssertTrue(item.target === service)
     }
 }
