@@ -202,12 +202,21 @@ struct NemotronTranscriptionService {
             }
             try emitNewText(try await manager.finish())
             await manager.cleanup()
-            return !emitted.isEmpty
+            if emitted.isEmpty {
+                logUnifiedStreamingFailure("no text emitted")
+                return false
+            }
+            return true
         } catch {
             await manager.cleanup()
-            print("❌ Nemotron Unified streaming failed: \(error)")
+            logUnifiedStreamingFailure(String(describing: error))
             return false
         }
+    }
+
+    private static func logUnifiedStreamingFailure(_ reason: String) {
+        let message = "Nemotron Unified streaming failed: \(reason)\n"
+        try? FileHandle.standardError.write(contentsOf: Data(message.utf8))
     }
 
     private static func transcribeEnglish(samples: [Float]) async throws -> (String, [TokenTiming]) {

@@ -34,7 +34,9 @@ def assert_incremental_transcript(body):
             continue
         assert all(line.startswith('data:') for line in fields), fields
         data = '\n'.join(line[5:].removeprefix(' ') for line in fields)
-        deltas.append(json.loads(data)['text'])
+        payload = json.loads(data)
+        assert 'error' not in payload, f"Streaming backend error: {payload['error']}"
+        deltas.append(payload['text'])
     assert sum(bool(delta) for delta in deltas) > 1, deltas
     assert_sample_transcript(''.join(deltas))
 
