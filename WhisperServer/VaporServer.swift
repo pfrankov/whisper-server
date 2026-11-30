@@ -428,13 +428,13 @@ final class VaporServer {
             let normalizedModelID = (requestedModelID?.isEmpty ?? true) ? nil : requestedModelID
             let includeDiarization = (whisperReq.diarize == true)
 
-            // Early preflight: ensure the requested model (if any) exists across Fluid and Whisper catalogs
-            let isKnownFluid = (normalizedModelID != nil) && (FluidTranscriptionService.modelDescriptor(for: normalizedModelID!) != nil)
-            let isKnownWhisper = (normalizedModelID != nil) && (modelManager.availableModels.contains {
-                $0.id.caseInsensitiveCompare(normalizedModelID!) == .orderedSame ||
-                $0.name.caseInsensitiveCompare(normalizedModelID!) == .orderedSame
-            })
-            if let requested = normalizedModelID, !(isKnownFluid || isKnownWhisper) {
+            // Resolve Fluid IDs and aliases once, before falling back to the Whisper catalog.
+            let requestedFluidModel = normalizedModelID.flatMap { FluidTranscriptionService.modelDescriptor(for: $0) }
+            if let requested = normalizedModelID, requestedFluidModel == nil,
+               !modelManager.availableModels.contains(where: {
+                   $0.id.caseInsensitiveCompare(requested) == .orderedSame ||
+                   $0.name.caseInsensitiveCompare(requested) == .orderedSame
+               }) {
                 let errorBody = "{\"error\": \"Model '\(requested)' is not available\"}"
                 var headers = HTTPHeaders()
                 headers.add(name: "Content-Type", value: self.contentType(for: .json))
@@ -446,8 +446,7 @@ final class VaporServer {
             var whisperModelID: String? = nil
             var fluidModelDescriptor: FluidTranscriptionService.ModelDescriptor?
 
-            if let normalizedModelID,
-               let descriptor = FluidTranscriptionService.modelDescriptor(for: normalizedModelID) {
+            if let descriptor = requestedFluidModel {
                 provider = .fluid
                 fluidModelDescriptor = descriptor
             } else if normalizedModelID == nil,

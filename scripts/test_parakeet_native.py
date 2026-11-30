@@ -45,22 +45,26 @@ def assert_incremental_transcript(body):
 
 def check_unified_api(base, audio, evidence):
     url = base + '/v1/audio/transcriptions'
-    request = ['curl', '-sS', '-F', 'file=@' + str(audio), '-F', 'model=' + unified_model]
-    invalid = run(request + ['--max-time', '30', '-w', '\n%{http_code}',
+    request = ['curl', '-sS', '-F', 'file=@' + str(audio)]
+    invalid = run(request + ['--max-time', '30', '-w', '\n%{http_code}', '-F', 'model=' + unified_model,
                              '-F', 'language=ja', '-F', 'stream=true', url],
                   capture_output=True, text=True)
     body, code = invalid.stdout.rsplit('\n', 1)
     assert code == '400' and 'Unsupported language' in body
     english = request + ['-f', '--max-time', '600', '-F', 'response_format=json']
-    batch = run(english + ['-F', 'language=en-US', url],
+    batch = run(english + ['-F', 'model=' + unified_model, '-F', 'language=en-US', url],
                 capture_output=True, text=True, timeout=620)
     (evidence / 'nemotron-unified.json').write_text(batch.stdout)
     assert_sample_transcript(json.loads(batch.stdout)['text'])
-    streamed = run(english + ['-F', 'language=en', '-F', 'stream=true',
+    # Send the alias through the same HTTP path clients use, without another inference run.
+    streamed = run(english + ['-w', '\n%{content_type}', '-F', 'model=nemotron-unified',
+                              '-F', 'language=en', '-F', 'stream=true',
                               '-H', 'Accept: text/event-stream', url],
                    capture_output=True, text=True, timeout=620)
-    (evidence / 'nemotron-unified.sse').write_text(streamed.stdout)
-    assert_incremental_transcript(streamed.stdout)
+    stream_body, content_type = streamed.stdout.rsplit('\n', 1)
+    (evidence / 'nemotron-unified.sse').write_text(stream_body)
+    assert content_type.partition(';')[0].strip().lower() == 'text/event-stream', content_type
+    assert_incremental_transcript(stream_body)
     voice_list = subprocess.check_output(['say', '-v', '?'], text=True).splitlines()
     russian_voice = next((row.split('ru_RU')[0].strip() for row in voice_list if 'ru_RU' in row), None)
     if russian_voice:
