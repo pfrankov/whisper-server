@@ -133,7 +133,10 @@ with (evidence / 'app.log').open('w') as log:
                         capture_output=True, text=True, timeout=620)
             (evidence / 'nemotron-unified.json').write_text(batch.stdout)
             transcript = json.loads(batch.stdout)['text']
-            assert 'fox' in transcript.lower()
+            # The synthetic voice is not a word-accuracy benchmark. Check both
+            # clauses so truncation or unrelated output still fails the smoke test.
+            batch_text = ' '.join(transcript.lower().split())
+            assert 'lazy dog' in batch_text and 'good day' in batch_text, batch_text
             streamed = run(request + ['-f', '--max-time', '600', '-F', 'language=en',
                                       '-F', 'response_format=json', '-F', 'stream=true',
                                       '-H', 'Accept: text/event-stream', url],
