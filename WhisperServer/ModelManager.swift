@@ -613,8 +613,9 @@ final class ModelManager: @unchecked Sendable {
 
     /// Returns true if any Nemotron model cache directory contains downloaded files.
     func isNemotronModelDownloaded() -> Bool {
-        NemotronTranscriptionService.isModelDownloaded(.english)
-            || NemotronTranscriptionService.isModelDownloaded(.multilingual)
+        NemotronTranscriptionService.Variant.allCases.contains {
+            NemotronTranscriptionService.isModelDownloaded($0)
+        }
     }
 
     /// Removes the FluidAudio model caches (Parakeet and Nemotron). Models re-download on next use.
@@ -628,10 +629,9 @@ final class ModelManager: @unchecked Sendable {
 
     /// Keep filesystem work independent of model preparation and user preferences.
     static func deleteDownloadedFluidModelCaches(parakeetDirectories: [URL], nemotronBaseDirectory: URL) throws {
-        let directories = parakeetDirectories + [
-            NemotronTranscriptionService.cacheDirectory(for: .english, baseDirectory: nemotronBaseDirectory),
-            NemotronTranscriptionService.cacheDirectory(for: .multilingual, baseDirectory: nemotronBaseDirectory)
-        ]
+        let directories = parakeetDirectories + NemotronTranscriptionService.Variant.allCases.map {
+            NemotronTranscriptionService.cacheDirectory(for: $0, baseDirectory: nemotronBaseDirectory)
+        }
         let fileManager = FileManager.default
 
         for dir in directories where fileManager.fileExists(atPath: dir.path) {
@@ -651,6 +651,8 @@ final class ModelManager: @unchecked Sendable {
             case .multilingual:
                 _ = try await StreamingNemotronMultilingualAsrManager.downloadVariant(
                     languageCode: "auto", chunkMs: 2240, to: baseDir)
+            case .unified:
+                try await NemotronTranscriptionService.prepareUnifiedModel()
             }
         } else {
             _ = try await FluidTranscriptionService.loadParakeetModel(descriptor)

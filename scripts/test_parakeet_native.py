@@ -9,14 +9,139 @@ import sys
 import time
 import xml.etree.ElementTree as ET
 
-root = Path(os.environ['QA_ROOT'])
-evidence = root / 'evidence'
-audio = root / 'sample.wav'
-models = ['parakeet-tdt-0.6b-v2', 'parakeet-tdt-0.6b-v3']
+unified_model = 'nemotron-labs-unified-asr-0.6b'
 
 
 def run(args, **kwargs):
     return subprocess.run(args, check=True, timeout=kwargs.pop('timeout', 60), **kwargs)
+
+
+def assert_sample_transcript(text):
+    # Check both clauses without treating the synthetic voice as an accuracy benchmark.
+    normalized = ' '.join(text.lower().split())
+    assert 'lazy dog' in normalized and 'good day' in normalized, normalized
+
+
+def assert_reference_transcript(text):
+    normalized = ' '.join(text.lower().split())
+    assert 'ask not' in normalized and 'your country' in normalized, normalized
+
+
+def assert_incremental_transcript(body, assert_text=assert_sample_transcript):
+    # SSE clients dispatch complete blocks, not individual data lines.
+    blocks = body.replace('\r\n', '\n').replace('\r', '\n').split('\n\n')
+    assert len(blocks) >= 2 and not blocks[-1], 'Incomplete SSE block'
+    assert blocks[-2] in ('event: end\ndata:', 'event: end\ndata: '), 'Expected one final SSE end'
+    deltas = []
+    for block in blocks[:-2]:
+        fields = [line for line in block.split('\n') if line and not line.startswith(':')]
+        if not fields:
+            continue
+        assert all(line.startswith('data:') for line in fields), fields
+        data = '\n'.join(line[5:].removeprefix(' ') for line in fields)
+        payload = json.loads(data)
+        assert 'error' not in payload, f"Streaming backend error: {payload['error']}"
+        deltas.append(payload['text'])
+    assert sum(bool(delta) for delta in deltas) > 1, deltas
+    assert_text(''.join(deltas))
+
+
+def check_sse_fixtures():
+    frames = (
+        'data: {"text":"lazy dog"}\n',
+        'data: {"text":" good day"}\n',
+        'event: end\ndata: \n',
+    )
+    valid = '\n'.join(frames) + '\n'
+    assert_incremental_transcript(valid)
+    for name, body in (
+        ('joined events', ''.join(frames) + '\n'),
+        ('truncated end', valid[:-1]),
+    ):
+        try:
+            assert_incremental_transcript(body)
+        except AssertionError:
+            continue
+        raise AssertionError('Accepted malformed SSE: ' + name)
+    print('SSE fixtures passed: valid stream, joined events, truncated end', flush=True)
+
+
+def check_unified_api(base, audio, evidence):
+    url = base + '/v1/audio/transcriptions'
+    request = ['curl', '-sS', '-F', 'file=@' + str(audio)]
+    invalid = run(request + ['--max-time', '30', '-w', '\n%{http_code}', '-F', 'model=' + unified_model,
+                             '-F', 'language=ja', '-F', 'stream=true', url],
+                  capture_output=True, text=True)
+    body, code = invalid.stdout.rsplit('\n', 1)
+    assert code == '400' and 'Unsupported language' in body
+    english = request + ['-f', '--max-time', '600', '-F', 'response_format=json']
+    batch = run(english + ['-F', 'model=' + unified_model, '-F', 'language=en-US', url],
+                capture_output=True, text=True, timeout=620)
+    (evidence / 'nemotron-unified.json').write_text(batch.stdout)
+    assert_sample_transcript(json.loads(batch.stdout)['text'])
+    # Preserve the generated input for byte-for-byte reproduction on a physical Mac.
+    synthetic_input = audio.read_bytes()
+    (evidence / 'nemotron-unified-input-synthetic.wav').write_bytes(synthetic_input)
+    print('Unified synthetic WAV SHA-256:', hashlib.sha256(synthetic_input).hexdigest(), flush=True)
+
+    # The existing pinned whisper.cpp checkout contains the exact sample
+    # already verified on the physical Mac. Keep the synthetic assertions too.
+    reference_audio = audio.parent / 'whisper.cpp' / 'samples' / 'jfk.wav'
+    reference_sha = hashlib.sha256(reference_audio.read_bytes()).hexdigest()
+    assert reference_sha == '59dfb9a4acb36fe2a2affc14bacbee2920ff435cb13cc314a08c13f66ba7860e', reference_sha
+    print('Unified reference WAV SHA-256:', reference_sha, flush=True)
+
+    streams = []
+    for model, fixture, output, assert_text in (
+        (unified_model, audio, 'nemotron-unified-canonical.sse', assert_sample_transcript),
+        ('nemotron-unified', audio, 'nemotron-unified.sse', assert_sample_transcript),
+        (unified_model, reference_audio, 'nemotron-unified-jfk.sse', assert_reference_transcript),
+    ):
+        streamed = run(['curl', '-fsS', '--max-time', '600', '-F', 'file=@' + str(fixture),
+                        '-F', 'response_format=json', '-w', '\n%{content_type}', '-F', 'model=' + model,
+                        '-F', 'language=en', '-F', 'stream=true', '-H', 'Accept: text/event-stream', url],
+                       capture_output=True, text=True, timeout=620)
+        stream_body, content_type = streamed.stdout.rsplit('\n', 1)
+        (evidence / output).write_text(stream_body)
+        streams.append((output, stream_body, content_type, assert_text))
+    failures = []
+    for output, stream_body, content_type, assert_text in streams:
+        try:
+            assert content_type.partition(';')[0].strip().lower() == 'text/event-stream', content_type
+            assert_incremental_transcript(stream_body, assert_text)
+        except (AssertionError, ValueError, KeyError) as error:
+            failures.append(f'{output}: {error}')
+        else:
+            print(f'Debug: {output} incremental SSE passed', flush=True)
+    assert not failures, '; '.join(failures)
+    voice_list = subprocess.check_output(['say', '-v', '?'], text=True).splitlines()
+    russian_voice = next((row.split('ru_RU')[0].strip() for row in voice_list if 'ru_RU' in row), None)
+    if russian_voice:
+        aiff = audio.with_name('unified-ru.aiff')
+        wav = aiff.with_suffix('.wav')
+        run(['say', '-v', russian_voice, '-r', '140', '-o', str(aiff),
+             'Сегодня хороший день, чтобы проверить распознавание русской речи.'])
+        run(['afconvert', '-f', 'WAVE', '-d', 'LEI16@16000', '-c', '1', str(aiff), str(wav)])
+        russian = run(['curl', '-fsS', '--max-time', '180', '-F', 'file=@' + str(wav),
+                       '-F', 'model=' + unified_model, '-F', 'language=ru', url],
+                      capture_output=True, text=True, timeout=200)
+        (evidence / 'nemotron-unified-ru.json').write_text(russian.stdout)
+        assert any('а' <= c <= 'я' for c in json.loads(russian.stdout)['text'].lower())
+        print('Debug: Nemotron Labs Unified Russian JSON passed', flush=True)
+    else:
+        print('Debug: Russian voice unavailable, inference not verified', flush=True)
+    print('Debug: Nemotron Labs Unified offline JSON and incremental SSE passed', flush=True)
+
+
+if sys.argv[1] in ('check-sse', 'prepare'):
+    check_sse_fixtures()
+    if sys.argv[1] == 'check-sse':
+        sys.exit(0)
+
+root = Path(os.environ['QA_ROOT'])
+evidence = root / 'evidence'
+audio = root / 'sample.wav'
+models = ['parakeet-tdt-0.6b-v2', 'parakeet-tdt-0.6b-v3']
 
 
 if sys.argv[1] == 'prepare':
@@ -123,6 +248,11 @@ with (evidence / 'app.log').open('w') as log:
                               '-F', 'response_format=' + fmt, base + '/v1/audio/transcriptions'], capture_output=True, text=True)
                 body, status = result.stdout.rsplit('\n', 1)
                 assert status == '400' and 'only text/json' in json.loads(body)['error']
+        unified = next(m for m in catalog if m['id'] == unified_model)
+        assert not unified['default'] and 'nemotron-unified' in unified['aliases']
+        assert any(m['id'] == 'nemotron-3.5-asr-streaming-multilingual-0.6b' for m in catalog)
+        if configuration == 'Debug':
+            check_unified_api(base, audio, evidence)
         print(configuration + ': six timestamp-streaming rejections passed', flush=True)
         (evidence / 'api-passed.txt').write_text('Fluid suite, selected/default aliases, sequential switching and timestamp streaming rejection passed.\n')
     finally:
