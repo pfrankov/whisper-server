@@ -8,6 +8,7 @@ on:
       - 'WhisperServer.xcodeproj/**'
       - 'test_api.sh'
       - 'scripts/test_parakeet_native.py'
+      - 'scripts/fixtures/nemotron-ru.txt'
       - 'scripts/package_release.py'
       - '.github/workflows/parakeet-models.yml'
 
