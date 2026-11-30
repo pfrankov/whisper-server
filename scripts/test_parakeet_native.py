@@ -141,7 +141,11 @@ with (evidence / 'app.log').open('w') as log:
             (evidence / 'nemotron-unified.sse').write_text(streamed.stdout)
             deltas = [json.loads(line[6:])['text'] for line in streamed.stdout.splitlines()
                       if line.startswith('data: {')]
-            assert len(deltas) > 1 and 'fox' in ''.join(deltas).lower()
+            # Validate the incremental transport without requiring a specific
+            # streaming acoustic decode to match the full-context decode.
+            stream_text = ' '.join(''.join(deltas).lower().split())
+            assert len(deltas) > 1 and 'lazy dog' in stream_text, (len(deltas), stream_text)
+            assert 'good day' in stream_text, stream_text
             assert streamed.stdout.count('event: end') == 1
             voice_list = subprocess.check_output(['say', '-v', '?'], text=True).splitlines()
             russian_voice = next((row.split('ru_RU')[0].strip() for row in voice_list if 'ru_RU' in row), None)
