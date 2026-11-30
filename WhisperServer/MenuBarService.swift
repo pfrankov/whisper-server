@@ -490,7 +490,7 @@ final class MenuBarService: NSObject, ObservableObject, NSMenuDelegate {
             for descriptor in FluidTranscriptionService.availableModels
                 where (descriptor.parakeetVersion == nil) == group {
                 let item = NSMenuItem(
-                    title: Self.titleWithStorage(fluidMenuTitle(for: descriptor), modelID: descriptor.id),
+                    title: Self.modelMenuTitle(for: descriptor.id, fallback: descriptor.displayName),
                     action: #selector(selectFluidModel(_:)),
                     keyEquivalent: ""
                 )
@@ -524,6 +524,7 @@ final class MenuBarService: NSObject, ObservableObject, NSMenuDelegate {
         let deleteParent = NSMenuItem(title: "Delete Downloaded Models", action: nil, keyEquivalent: "")
         deleteParent.submenu = buildDeleteDownloadedModelsSubmenu()
         submenu.addItem(deleteParent)
+        Self.alignModelSizes(in: submenu)
     }
 
     // Refresh on open so an external GigaAM setup is visible without restarting the app.
@@ -531,23 +532,16 @@ final class MenuBarService: NSObject, ObservableObject, NSMenuDelegate {
         populateModelSelectionSubmenu(menu)
     }
 
-    private func fluidMenuTitle(for descriptor: FluidTranscriptionService.ModelDescriptor) -> String {
-        switch NemotronTranscriptionService.variant(forModelID: descriptor.id) {
-        case .english: return "Nemotron Streaming · English"
-        case .multilingual: return "Nemotron 3.5 Streaming · Multilingual"
-        default: return descriptor.displayName
-        }
-    }
-
     func makeGigaAMMenuItem() -> NSMenuItem {
         let item = NSMenuItem(
-            title: Self.titleWithStorage(
-                "GigaAM v4 RNN-T · Russian / English", modelID: GigaAMTranscriptionService.modelID
+            title: Self.modelMenuTitle(
+                for: GigaAMTranscriptionService.modelID, fallback: GigaAMTranscriptionService.displayName
             ),
             action: #selector(selectGigaAM),
             keyEquivalent: ""
         )
         item.target = self
+        item.representedObject = GigaAMTranscriptionService.modelID
         item.toolTip = Self.storageToolTip(for: GigaAMTranscriptionService.modelID)
         item.state = modelManager.selectedProvider == .gigaam ? .on : .off
         return item
@@ -657,10 +651,41 @@ final class MenuBarService: NSObject, ObservableObject, NSMenuDelegate {
         "gigaam-v4-rnnt": "3.5"
     ]
 
-    static func titleWithStorage(_ title: String, modelID: String) -> String {
-        guard let size = storageLabels[modelID] else { return title }
-        let base = title.components(separatedBy: " (~").first ?? title
-        return "\(base)  ·  ~\(size) GB"
+    static func modelMenuTitle(for modelID: String, fallback: String) -> String {
+        switch modelID {
+        case "tiny-q5_1": return "Tiny"
+        case "medium-q5_0": return "Medium"
+        case "large-v3-turbo-q5_0": return "Large v3 Turbo"
+        case "parakeet-tdt-0.6b-v2": return "Parakeet v2 (English)"
+        case "parakeet-tdt-0.6b-v3": return "Parakeet v3"
+        case "nemotron-speech-streaming-en-0.6b": return "Nemotron (English)"
+        case "nemotron-3.5-asr-streaming-multilingual-0.6b": return "Nemotron 3.5 (Multilingual)"
+        case "nemotron-labs-unified-asr-0.6b": return "Nemotron Labs Unified"
+        case "gigaam-v4-rnnt": return "GigaAM v4 (RU / EN)"
+        default: return fallback
+        }
+    }
+
+    static func alignModelSizes(in submenu: NSMenu) {
+        let rows: [(NSMenuItem, String)] = submenu.items.compactMap { item in
+            guard !item.isAlternate, let id = item.representedObject as? String,
+                  let size = storageLabels[id] else { return nil }
+            return (item, "~" + size + " GB")
+        }
+        let titleFont = NSFont.menuFont(ofSize: 0)
+        let sizeFont = NSFont.monospacedDigitSystemFont(ofSize: titleFont.pointSize - 1, weight: .regular)
+        let maxTitle = rows.map { ($0.0.title as NSString).size(withAttributes: [.font: titleFont]).width }.max() ?? 0
+        let maxSize = rows.map { ($0.1 as NSString).size(withAttributes: [.font: sizeFont]).width }.max() ?? 0
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.tabStops = [NSTextTab(textAlignment: .right, location: ceil(maxTitle + 28 + maxSize), options: [:])]
+        for (item, size) in rows {
+            let title = NSMutableAttributedString(
+                string: item.title + "\t",
+                attributes: [.font: titleFont, .paragraphStyle: paragraph]
+            )
+            title.append(NSAttributedString(string: size, attributes: [.font: sizeFont, .paragraphStyle: paragraph]))
+            item.attributedTitle = title
+        }
     }
 
     private static func storageToolTip(for modelID: String) -> String? {
@@ -679,7 +704,7 @@ final class MenuBarService: NSObject, ObservableObject, NSMenuDelegate {
 
     private func addModelMenuItems(for model: Model, to submenu: NSMenu) {
         let modelItem = NSMenuItem(
-            title: Self.titleWithStorage(model.name, modelID: model.id),
+            title: Self.modelMenuTitle(for: model.id, fallback: model.name),
             action: #selector(selectModel(_:)), keyEquivalent: ""
         )
         modelItem.target = self
