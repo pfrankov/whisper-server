@@ -89,6 +89,11 @@ struct FluidTranscriptionService {
                 "nemotron-multilingual", "nemotron-3.5", "nemotron-3.5-asr",
                 "nemotron-3.5-asr-streaming-multilingual-0.6b-coreml"
             ]
+        ),
+        ModelDescriptor(
+            id: NemotronTranscriptionService.unifiedModelID,
+            displayName: "Nemotron Labs Unified ASR (0.6B)",
+            aliases: ["nemotron-unified", "nemotron-labs-unified-asr-0.6b-coreml"]
         )
     ]
 

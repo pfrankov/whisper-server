@@ -478,10 +478,16 @@ final class VaporServer {
                 }
             }
 
-            var fluidLanguage = whisperReq.language
+            let fluidLanguage = whisperReq.language
             if provider == .fluid {
                 if fluidModelDescriptor == nil {
                     fluidModelDescriptor = self.modelManager.selectedFluidModelDescriptor
+                }
+                if fluidModelDescriptor?.id == NemotronTranscriptionService.unifiedModelID,
+                   NemotronTranscriptionService.unifiedLanguage(fluidLanguage) == nil {
+                    // Streaming has not started; let the route's defer remove the upload.
+                    shouldCleanupTempFileOnExit = true
+                    throw Abort(.badRequest, reason: "Unsupported language for Nemotron Labs Unified ASR")
                 }
             }
 
@@ -615,7 +621,7 @@ final class VaporServer {
                     return Response(status: .ok, headers: headers, body: body)
                 case .json, .text:
                     // Streaming contract: send chunks as they are ready.
-                    // For FluidAudio we will send a single chunk when final result is ready, then close.
+                    // Most FluidAudio models send one final chunk; Unified can supply text deltas.
                     let body = Response.Body(stream: { streamWriter in
                         if useSSE {
                             let prelude = ":ok\n\n"
@@ -718,6 +724,34 @@ final class VaporServer {
                                             }
                                         )
                                     }
+                                }
+
+                                if descriptor.id == NemotronTranscriptionService.unifiedModelID,
+                                   !includeDiarization {
+                                    let ok = await NemotronTranscriptionService.streamUnified(
+                                        at: tempFileURL, language: selectedLanguage
+                                    ) { delta in
+                                        let output = responseFormat == .json
+                                            ? (self.jsonString(["text": delta]) ?? "") + "\n" : delta
+                                        req.eventLoop.execute {
+                                            self.writeChunk(output, req: req, useSSE: useSSE) { buffer in
+                                                streamWriter.write(.buffer(buffer), promise: nil)
+                                            }
+                                        }
+                                    }
+                                    if ok {
+                                        progressTracker.markComplete()
+                                    } else {
+                                        req.eventLoop.execute {
+                                            self.writeChunk(
+                                                "{\"error\":\"Nemotron Unified streaming failed\"}\n",
+                                                req: req, useSSE: useSSE
+                                            ) { buffer in
+                                                streamWriter.write(.buffer(buffer), promise: nil)
+                                            }
+                                        }
+                                    }
+                                    return
                                 }
 
                                 if let result = await FluidTranscriptionService.transcribeAudio(

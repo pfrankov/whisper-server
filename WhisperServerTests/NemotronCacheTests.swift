@@ -24,6 +24,10 @@ final class NemotronCacheTests: XCTestCase {
         directory.appendingPathComponent(Repo.nemotronMultilingual.folderName, isDirectory: true)
     }
 
+    private var unifiedDirectory: URL {
+        directory.appendingPathComponent(Repo.nemotronUnified.folderName, isDirectory: true)
+    }
+
     @discardableResult
     private func writeFixture(in parent: URL, filename: String = "metadata.json") throws -> URL {
         try fileManager.createDirectory(at: parent, withIntermediateDirectories: true)
@@ -49,14 +53,21 @@ final class NemotronCacheTests: XCTestCase {
         XCTAssertTrue(NemotronTranscriptionService.isModelDownloaded(.multilingual, baseDirectory: directory))
     }
 
+    func testNemotronDetectsUnifiedDownloaderCacheOnly() throws {
+        try writeFixture(in: unifiedDirectory)
+        XCTAssertTrue(NemotronTranscriptionService.isModelDownloaded(.unified, baseDirectory: directory))
+        XCTAssertFalse(NemotronTranscriptionService.isModelDownloaded(.english, baseDirectory: directory))
+        XCTAssertFalse(NemotronTranscriptionService.isModelDownloaded(.multilingual, baseDirectory: directory))
+    }
+
     func testNemotronMissingAndEmptyCachesAreNotDownloaded() throws {
-        for variant: NemotronTranscriptionService.Variant in [.english, .multilingual] {
+        for variant in NemotronTranscriptionService.Variant.allCases {
             XCTAssertFalse(NemotronTranscriptionService.isModelDownloaded(variant, baseDirectory: directory))
         }
-        for cache in [englishDirectory, multilingualDirectory] {
+        for cache in [englishDirectory, multilingualDirectory, unifiedDirectory] {
             try fileManager.createDirectory(at: cache, withIntermediateDirectories: true)
         }
-        for variant: NemotronTranscriptionService.Variant in [.english, .multilingual] {
+        for variant in NemotronTranscriptionService.Variant.allCases {
             XCTAssertFalse(NemotronTranscriptionService.isModelDownloaded(variant, baseDirectory: directory))
         }
     }
@@ -68,6 +79,7 @@ final class NemotronCacheTests: XCTestCase {
             writeFixture(in: englishDirectory),
             writeFixture(in: multilingualDirectory.appendingPathComponent("latin/2240ms", isDirectory: true)),
             writeFixture(in: multilingualDirectory.appendingPathComponent("multilingual/2240ms", isDirectory: true)),
+            writeFixture(in: unifiedDirectory),
             writeFixture(in: parakeet),
             writeFixture(in: parakeetV2)
         ]
@@ -90,6 +102,7 @@ final class NemotronCacheTests: XCTestCase {
             }
             XCTAssertFalse(NemotronTranscriptionService.isModelDownloaded(.english, baseDirectory: directory))
             XCTAssertFalse(NemotronTranscriptionService.isModelDownloaded(.multilingual, baseDirectory: directory))
+            XCTAssertFalse(NemotronTranscriptionService.isModelDownloaded(.unified, baseDirectory: directory))
         }
     }
 }

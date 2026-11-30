@@ -13,6 +13,7 @@ root = Path(os.environ['QA_ROOT'])
 evidence = root / 'evidence'
 audio = root / 'sample.wav'
 models = ['parakeet-tdt-0.6b-v2', 'parakeet-tdt-0.6b-v3']
+unified_model = 'nemotron-labs-unified-asr-0.6b'
 
 
 def run(args, **kwargs):
@@ -116,6 +117,33 @@ with (evidence / 'app.log').open('w') as log:
                               '-F', 'response_format=' + fmt, base + '/v1/audio/transcriptions'], capture_output=True, text=True)
                 body, status = result.stdout.rsplit('\n', 1)
                 assert status == '400' and 'only text/json' in json.loads(body)['error']
+        unified = next(m for m in catalog if m['id'] == unified_model)
+        assert not unified['default'] and 'nemotron-unified' in unified['aliases']
+        assert any(m['id'] == 'nemotron-3.5-asr-streaming-multilingual-0.6b' for m in catalog)
+        if configuration == 'Debug':
+            url = base + '/v1/audio/transcriptions'
+            request = ['curl', '-sS', '-F', 'file=@' + str(audio), '-F', 'model=' + unified_model]
+            invalid = run(request + ['--max-time', '30', '-w', '\n%{http_code}',
+                                     '-F', 'language=ja', '-F', 'stream=true', url],
+                          capture_output=True, text=True)
+            body, code = invalid.stdout.rsplit('\n', 1)
+            assert code == '400' and 'Unsupported language' in body
+            batch = run(request + ['-f', '--max-time', '600', '-F', 'language=en-US',
+                                   '-F', 'response_format=json', url],
+                        capture_output=True, text=True, timeout=620)
+            (evidence / 'nemotron-unified.json').write_text(batch.stdout)
+            transcript = json.loads(batch.stdout)['text']
+            assert 'fox' in transcript.lower()
+            streamed = run(request + ['-f', '--max-time', '600', '-F', 'language=en',
+                                      '-F', 'response_format=json', '-F', 'stream=true',
+                                      '-H', 'Accept: text/event-stream', url],
+                           capture_output=True, text=True, timeout=620)
+            (evidence / 'nemotron-unified.sse').write_text(streamed.stdout)
+            deltas = [json.loads(line[6:])['text'] for line in streamed.stdout.splitlines()
+                      if line.startswith('data: {')]
+            assert len(deltas) > 1 and 'fox' in ''.join(deltas).lower()
+            assert streamed.stdout.count('event: end') == 1
+            print('Debug: Nemotron Labs Unified offline JSON and incremental SSE passed', flush=True)
         print(configuration + ': six timestamp-streaming rejections passed', flush=True)
         (evidence / 'api-passed.txt').write_text('Fluid suite, selected/default aliases, sequential switching and timestamp streaming rejection passed.\n')
     finally:
