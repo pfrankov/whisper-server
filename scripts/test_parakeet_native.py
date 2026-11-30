@@ -74,15 +74,24 @@ def check_unified_api(base, audio, evidence):
                 capture_output=True, text=True, timeout=620)
     (evidence / 'nemotron-unified.json').write_text(batch.stdout)
     assert_sample_transcript(json.loads(batch.stdout)['text'])
-    # Send the alias through the same HTTP path clients use, without another inference run.
-    streamed = run(english + ['-w', '\n%{content_type}', '-F', 'model=nemotron-unified',
-                              '-F', 'language=en', '-F', 'stream=true',
-                              '-H', 'Accept: text/event-stream', url],
-                   capture_output=True, text=True, timeout=620)
-    stream_body, content_type = streamed.stdout.rsplit('\n', 1)
-    (evidence / 'nemotron-unified.sse').write_text(stream_body)
-    assert content_type.partition(';')[0].strip().lower() == 'text/event-stream', content_type
-    assert_incremental_transcript(stream_body)
+    # Compare the canonical ID and its alias on the same runner and identical audio.
+    # Save both responses before asserting either one so a failure is diagnostic.
+    streams = []
+    for model, output in ((unified_model, 'nemotron-unified-canonical.sse'),
+                          ('nemotron-unified', 'nemotron-unified.sse')):
+        streamed = run(english + ['-w', '\n%{content_type}', '-F', 'model=' + model,
+                                  '-F', 'language=en', '-F', 'stream=true',
+                                  '-H', 'Accept: text/event-stream', url],
+                       capture_output=True, text=True, timeout=620)
+        stream_body, content_type = streamed.stdout.rsplit('\n', 1)
+        (evidence / output).write_text(stream_body)
+        streams.append((model, stream_body, content_type))
+    for model, stream_body, content_type in streams:
+        assert content_type.partition(';')[0].strip().lower() == 'text/event-stream', (model, content_type)
+        try:
+            assert_incremental_transcript(stream_body)
+        except (AssertionError, ValueError, KeyError) as error:
+            raise AssertionError(f'{model}: {error}') from error
     voice_list = subprocess.check_output(['say', '-v', '?'], text=True).splitlines()
     russian_voice = next((row.split('ru_RU')[0].strip() for row in voice_list if 'ru_RU' in row), None)
     if russian_voice:

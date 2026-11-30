@@ -1,6 +1,5 @@
 import Foundation
 import AVFoundation
-import CoreML
 import FluidAudio
 
 /// Transcription with NVIDIA Nemotron Core ML models via FluidAudio.
@@ -176,10 +175,7 @@ struct NemotronTranscriptionService {
               !samples.isEmpty else { return false }
 
         let config = UnifiedConfig(chunkFrames: 2, rightFrames: 5, family: .nemotronMultilingual(language))
-        let configuration = MLModelConfigurationUtils.defaultConfiguration(computeUnits: .cpuOnly)
-        let manager = StreamingUnifiedAsrManager(
-            configuration: configuration, config: config, encoderPrecision: .fp16
-        )
+        let manager = StreamingUnifiedAsrManager(config: config, encoderPrecision: .fp16)
         do {
             try await manager.loadModels(to: cacheBaseDirectory())
             var emitted = ""
