@@ -22,7 +22,12 @@ def assert_sample_transcript(text):
     assert 'lazy dog' in normalized and 'good day' in normalized, normalized
 
 
-def assert_incremental_transcript(body):
+def assert_reference_transcript(text):
+    normalized = ' '.join(text.lower().split())
+    assert 'ask not' in normalized and 'your country' in normalized, normalized
+
+
+def assert_incremental_transcript(body, assert_text=assert_sample_transcript):
     # SSE clients dispatch complete blocks, not individual data lines.
     blocks = body.replace('\r\n', '\n').replace('\r', '\n').split('\n\n')
     assert len(blocks) >= 2 and not blocks[-1], 'Incomplete SSE block'
@@ -38,7 +43,7 @@ def assert_incremental_transcript(body):
         assert 'error' not in payload, f"Streaming backend error: {payload['error']}"
         deltas.append(payload['text'])
     assert sum(bool(delta) for delta in deltas) > 1, deltas
-    assert_sample_transcript(''.join(deltas))
+    assert_text(''.join(deltas))
 
 
 def check_sse_fixtures():
@@ -74,24 +79,41 @@ def check_unified_api(base, audio, evidence):
                 capture_output=True, text=True, timeout=620)
     (evidence / 'nemotron-unified.json').write_text(batch.stdout)
     assert_sample_transcript(json.loads(batch.stdout)['text'])
-    # Compare the canonical ID and its alias on the same runner and identical audio.
-    # Save both responses before asserting either one so a failure is diagnostic.
+    # Preserve the generated input for byte-for-byte reproduction on a physical Mac.
+    synthetic_input = audio.read_bytes()
+    (evidence / 'nemotron-unified-input-synthetic.wav').write_bytes(synthetic_input)
+    print('Unified synthetic WAV SHA-256:', hashlib.sha256(synthetic_input).hexdigest(), flush=True)
+
+    # The existing pinned whisper.cpp checkout contains the exact sample
+    # already verified on the physical Mac. Keep the synthetic assertions too.
+    reference_audio = audio.parent / 'whisper.cpp' / 'samples' / 'jfk.wav'
+    reference_sha = hashlib.sha256(reference_audio.read_bytes()).hexdigest()
+    assert reference_sha == '59dfb9a4acb36fe2a2affc14bacbee2920ff435cb13cc314a08c13f66ba7860e', reference_sha
+    print('Unified reference WAV SHA-256:', reference_sha, flush=True)
+
     streams = []
-    for model, output in ((unified_model, 'nemotron-unified-canonical.sse'),
-                          ('nemotron-unified', 'nemotron-unified.sse')):
-        streamed = run(english + ['-w', '\n%{content_type}', '-F', 'model=' + model,
-                                  '-F', 'language=en', '-F', 'stream=true',
-                                  '-H', 'Accept: text/event-stream', url],
+    for model, fixture, output, assert_text in (
+        (unified_model, audio, 'nemotron-unified-canonical.sse', assert_sample_transcript),
+        ('nemotron-unified', audio, 'nemotron-unified.sse', assert_sample_transcript),
+        (unified_model, reference_audio, 'nemotron-unified-jfk.sse', assert_reference_transcript),
+    ):
+        streamed = run(['curl', '-fsS', '--max-time', '600', '-F', 'file=@' + str(fixture),
+                        '-F', 'response_format=json', '-w', '\n%{content_type}', '-F', 'model=' + model,
+                        '-F', 'language=en', '-F', 'stream=true', '-H', 'Accept: text/event-stream', url],
                        capture_output=True, text=True, timeout=620)
         stream_body, content_type = streamed.stdout.rsplit('\n', 1)
         (evidence / output).write_text(stream_body)
-        streams.append((model, stream_body, content_type))
-    for model, stream_body, content_type in streams:
-        assert content_type.partition(';')[0].strip().lower() == 'text/event-stream', (model, content_type)
+        streams.append((output, stream_body, content_type, assert_text))
+    failures = []
+    for output, stream_body, content_type, assert_text in streams:
         try:
-            assert_incremental_transcript(stream_body)
+            assert content_type.partition(';')[0].strip().lower() == 'text/event-stream', content_type
+            assert_incremental_transcript(stream_body, assert_text)
         except (AssertionError, ValueError, KeyError) as error:
-            raise AssertionError(f'{model}: {error}') from error
+            failures.append(f'{output}: {error}')
+        else:
+            print(f'Debug: {output} incremental SSE passed', flush=True)
+    assert not failures, '; '.join(failures)
     voice_list = subprocess.check_output(['say', '-v', '?'], text=True).splitlines()
     russian_voice = next((row.split('ru_RU')[0].strip() for row in voice_list if 'ru_RU' in row), None)
     if russian_voice:
