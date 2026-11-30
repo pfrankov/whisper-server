@@ -27,11 +27,18 @@ def assert_sample_transcript(text):
 
 
 def assert_incremental_transcript(body):
-    lines = body.splitlines()
-    assert lines.count('event: end') == 1, 'Expected one SSE end'
-    payloads = [i for i, line in enumerate(lines) if line.startswith('data: {')]
-    assert payloads and payloads[-1] < lines.index('event: end'), 'Expected deltas before SSE end'
-    deltas = [json.loads(lines[i][6:])['text'] for i in payloads]
+    # SSE clients dispatch complete blocks, not individual data lines.
+    blocks = body.replace('\r\n', '\n').replace('\r', '\n').split('\n\n')
+    assert len(blocks) >= 2 and not blocks[-1], 'Incomplete SSE block'
+    assert blocks[-2] in ('event: end\ndata:', 'event: end\ndata: '), 'Expected one final SSE end'
+    deltas = []
+    for block in blocks[:-2]:
+        fields = [line for line in block.split('\n') if line and not line.startswith(':')]
+        if not fields:
+            continue
+        assert all(line.startswith('data:') for line in fields), fields
+        data = '\n'.join(line[5:].removeprefix(' ') for line in fields)
+        deltas.append(json.loads(data)['text'])
     assert sum(bool(delta) for delta in deltas) > 1, deltas
     assert_sample_transcript(''.join(deltas))
 
