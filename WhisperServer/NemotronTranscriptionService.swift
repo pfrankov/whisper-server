@@ -189,18 +189,34 @@ struct NemotronTranscriptionService {
                 emitted = snapshot
             }
             let feedSize = config.chunkSamples
-            for start in stride(from: 0, to: samples.count, by: feedSize) {
+            func decode() async throws {
+                for start in stride(from: 0, to: samples.count, by: feedSize) {
+                    try Task.checkCancellation()
+                    let slice = samples[start..<min(start + feedSize, samples.count)]
+                    guard let buffer = makePCMBuffer(from: slice) else {
+                        throw NemotronServiceError.bufferAllocationFailed
+                    }
+                    try await manager.appendAudio(buffer)
+                    try await manager.processBufferedAudio()
+                    try emitNewText(await manager.getPartialTranscript())
+                    _ = await manager.consumeTokenTimings()
+                }
+                try emitNewText(try await manager.finish())
+            }
+
+            try await decode()
+            // Retry an empty decode with a one-chunk shift. Do not retry
+            // after sending any text or for an all-zero upload.
+            if emitted.isEmpty && samples.contains(where: { $0 != 0 }) {
                 try Task.checkCancellation()
-                let slice = samples[start..<min(start + feedSize, samples.count)]
-                guard let buffer = makePCMBuffer(from: slice) else {
+                try await manager.reset()
+                let preroll = [Float](repeating: 0, count: feedSize)
+                guard let buffer = makePCMBuffer(from: preroll[...]) else {
                     throw NemotronServiceError.bufferAllocationFailed
                 }
                 try await manager.appendAudio(buffer)
-                try await manager.processBufferedAudio()
-                try emitNewText(await manager.getPartialTranscript())
-                _ = await manager.consumeTokenTimings()
+                try await decode()
             }
-            try emitNewText(try await manager.finish())
             await manager.cleanup()
             if emitted.isEmpty {
                 logUnifiedStreamingFailure("no text emitted")
