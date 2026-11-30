@@ -119,14 +119,15 @@ def check_unified_api(base, audio, evidence):
     if russian_voice:
         aiff = audio.with_name('unified-ru.aiff')
         wav = aiff.with_suffix('.wav')
-        run(['say', '-v', russian_voice, '-r', '140', '-o', str(aiff),
-             'Сегодня хороший день, чтобы проверить распознавание русской речи.'])
+        fixture = Path(__file__).parent / 'fixtures' / 'nemotron-ru.txt'
+        phrase = fixture.read_text(encoding='utf-8').removesuffix('\n')
+        run(['say', '-v', russian_voice, '-r', '140', '-o', str(aiff), phrase])
         run(['afconvert', '-f', 'WAVE', '-d', 'LEI16@16000', '-c', '1', str(aiff), str(wav)])
         russian = run(['curl', '-fsS', '--max-time', '180', '-F', 'file=@' + str(wav),
                        '-F', 'model=' + unified_model, '-F', 'language=ru', url],
                       capture_output=True, text=True, timeout=200)
         (evidence / 'nemotron-unified-ru.json').write_text(russian.stdout)
-        assert any('а' <= c <= 'я' for c in json.loads(russian.stdout)['text'].lower())
+        assert any('\u0430' <= c <= '\u044f' for c in json.loads(russian.stdout)['text'].lower())
         print('Debug: Nemotron Labs Unified Russian JSON passed', flush=True)
     else:
         print('Debug: Russian voice unavailable, inference not verified', flush=True)
