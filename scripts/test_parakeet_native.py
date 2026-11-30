@@ -20,6 +20,59 @@ def run(args, **kwargs):
     return subprocess.run(args, check=True, timeout=kwargs.pop('timeout', 60), **kwargs)
 
 
+def assert_sample_transcript(text):
+    # Check both clauses without treating the synthetic voice as an accuracy benchmark.
+    normalized = ' '.join(text.lower().split())
+    assert 'lazy dog' in normalized and 'good day' in normalized, normalized
+
+
+def assert_incremental_transcript(body):
+    lines = body.splitlines()
+    assert lines.count('event: end') == 1, 'Expected one SSE end'
+    payloads = [i for i, line in enumerate(lines) if line.startswith('data: {')]
+    assert payloads and payloads[-1] < lines.index('event: end'), 'Expected deltas before SSE end'
+    deltas = [json.loads(lines[i][6:])['text'] for i in payloads]
+    assert sum(bool(delta) for delta in deltas) > 1, deltas
+    assert_sample_transcript(''.join(deltas))
+
+
+def check_unified_api(base, audio, evidence):
+    url = base + '/v1/audio/transcriptions'
+    request = ['curl', '-sS', '-F', 'file=@' + str(audio), '-F', 'model=' + unified_model]
+    invalid = run(request + ['--max-time', '30', '-w', '\n%{http_code}',
+                             '-F', 'language=ja', '-F', 'stream=true', url],
+                  capture_output=True, text=True)
+    body, code = invalid.stdout.rsplit('\n', 1)
+    assert code == '400' and 'Unsupported language' in body
+    english = request + ['-f', '--max-time', '600', '-F', 'response_format=json']
+    batch = run(english + ['-F', 'language=en-US', url],
+                capture_output=True, text=True, timeout=620)
+    (evidence / 'nemotron-unified.json').write_text(batch.stdout)
+    assert_sample_transcript(json.loads(batch.stdout)['text'])
+    streamed = run(english + ['-F', 'language=en', '-F', 'stream=true',
+                              '-H', 'Accept: text/event-stream', url],
+                   capture_output=True, text=True, timeout=620)
+    (evidence / 'nemotron-unified.sse').write_text(streamed.stdout)
+    assert_incremental_transcript(streamed.stdout)
+    voice_list = subprocess.check_output(['say', '-v', '?'], text=True).splitlines()
+    russian_voice = next((row.split('ru_RU')[0].strip() for row in voice_list if 'ru_RU' in row), None)
+    if russian_voice:
+        aiff = audio.with_name('unified-ru.aiff')
+        wav = aiff.with_suffix('.wav')
+        run(['say', '-v', russian_voice, '-r', '140', '-o', str(aiff),
+             'Сегодня хороший день, чтобы проверить распознавание русской речи.'])
+        run(['afconvert', '-f', 'WAVE', '-d', 'LEI16@16000', '-c', '1', str(aiff), str(wav)])
+        russian = run(['curl', '-fsS', '--max-time', '180', '-F', 'file=@' + str(wav),
+                       '-F', 'model=' + unified_model, '-F', 'language=ru', url],
+                      capture_output=True, text=True, timeout=200)
+        (evidence / 'nemotron-unified-ru.json').write_text(russian.stdout)
+        assert any('а' <= c <= 'я' for c in json.loads(russian.stdout)['text'].lower())
+        print('Debug: Nemotron Labs Unified Russian JSON passed', flush=True)
+    else:
+        print('Debug: Russian voice unavailable, inference not verified', flush=True)
+    print('Debug: Nemotron Labs Unified offline JSON and incremental SSE passed', flush=True)
+
+
 if sys.argv[1] == 'prepare':
     voices = subprocess.check_output(['say', '-v', '?'], text=True)
     voice = next(line.split('en_US')[0].strip() for line in voices.splitlines() if 'en_US' in line)
@@ -121,52 +174,7 @@ with (evidence / 'app.log').open('w') as log:
         assert not unified['default'] and 'nemotron-unified' in unified['aliases']
         assert any(m['id'] == 'nemotron-3.5-asr-streaming-multilingual-0.6b' for m in catalog)
         if configuration == 'Debug':
-            url = base + '/v1/audio/transcriptions'
-            request = ['curl', '-sS', '-F', 'file=@' + str(audio), '-F', 'model=' + unified_model]
-            invalid = run(request + ['--max-time', '30', '-w', '\n%{http_code}',
-                                     '-F', 'language=ja', '-F', 'stream=true', url],
-                          capture_output=True, text=True)
-            body, code = invalid.stdout.rsplit('\n', 1)
-            assert code == '400' and 'Unsupported language' in body
-            batch = run(request + ['-f', '--max-time', '600', '-F', 'language=en-US',
-                                   '-F', 'response_format=json', url],
-                        capture_output=True, text=True, timeout=620)
-            (evidence / 'nemotron-unified.json').write_text(batch.stdout)
-            transcript = json.loads(batch.stdout)['text']
-            # The synthetic voice is not a word-accuracy benchmark. Check both
-            # clauses so truncation or unrelated output still fails the smoke test.
-            batch_text = ' '.join(transcript.lower().split())
-            assert 'lazy dog' in batch_text and 'good day' in batch_text, batch_text
-            streamed = run(request + ['-f', '--max-time', '600', '-F', 'language=en',
-                                      '-F', 'response_format=json', '-F', 'stream=true',
-                                      '-H', 'Accept: text/event-stream', url],
-                           capture_output=True, text=True, timeout=620)
-            (evidence / 'nemotron-unified.sse').write_text(streamed.stdout)
-            deltas = [json.loads(line[6:])['text'] for line in streamed.stdout.splitlines()
-                      if line.startswith('data: {')]
-            # Validate the incremental transport without requiring a specific
-            # streaming acoustic decode to match the full-context decode.
-            stream_text = ' '.join(''.join(deltas).lower().split())
-            assert len(deltas) > 1 and 'lazy dog' in stream_text, (len(deltas), stream_text)
-            assert 'good day' in stream_text, stream_text
-            assert streamed.stdout.count('event: end') == 1
-            voice_list = subprocess.check_output(['say', '-v', '?'], text=True).splitlines()
-            russian_voice = next((row.split('ru_RU')[0].strip() for row in voice_list if 'ru_RU' in row), None)
-            if russian_voice:
-                aiff = root / 'unified-ru.aiff'
-                wav = root / 'unified-ru.wav'
-                run(['say', '-v', russian_voice, '-r', '140', '-o', str(aiff),
-                     'Сегодня хороший день, чтобы проверить распознавание русской речи.'])
-                run(['afconvert', '-f', 'WAVE', '-d', 'LEI16@16000', '-c', '1', str(aiff), str(wav)])
-                russian = run(['curl', '-fsS', '--max-time', '180', '-F', 'file=@' + str(wav),
-                               '-F', 'model=' + unified_model, '-F', 'language=ru', url],
-                              capture_output=True, text=True, timeout=200)
-                (evidence / 'nemotron-unified-ru.json').write_text(russian.stdout)
-                assert any('а' <= c <= 'я' for c in json.loads(russian.stdout)['text'].lower())
-                print('Debug: Nemotron Labs Unified Russian JSON passed', flush=True)
-            else:
-                print('Debug: Russian voice unavailable, inference not verified', flush=True)
-            print('Debug: Nemotron Labs Unified offline JSON and incremental SSE passed', flush=True)
+            check_unified_api(base, audio, evidence)
         print(configuration + ': six timestamp-streaming rejections passed', flush=True)
         (evidence / 'api-passed.txt').write_text('Fluid suite, selected/default aliases, sequential switching and timestamp streaming rejection passed.\n')
     finally:

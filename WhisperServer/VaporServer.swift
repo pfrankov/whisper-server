@@ -699,12 +699,11 @@ final class VaporServer {
                             }
                             }
                         case .fluid:
-                            // Do the work asynchronously, then emit a single chunk
                             Task {
-                            let descriptor = fluidModelDescriptor ?? self.modelManager.selectedFluidModelDescriptor
-                            let activeModelName = progressModelName ?? descriptor.displayName
-                            let progressTracker = ProgressTracker(modelName: activeModelName)
-                            let selectedLanguage = fluidLanguage
+                                let descriptor = fluidModelDescriptor ?? self.modelManager.selectedFluidModelDescriptor
+                                let activeModelName = progressModelName ?? descriptor.displayName
+                                let progressTracker = ProgressTracker(modelName: activeModelName)
+                                let selectedLanguage = fluidLanguage
                                 defer {
                                     req.eventLoop.execute {
                                         self.finishStream(
@@ -726,6 +725,14 @@ final class VaporServer {
                                     }
                                 }
 
+                                func writeFluidChunk(_ output: String) {
+                                    req.eventLoop.execute {
+                                        self.writeChunk(output, req: req, useSSE: useSSE) { buffer in
+                                            streamWriter.write(.buffer(buffer), promise: nil)
+                                        }
+                                    }
+                                }
+
                                 if descriptor.id == NemotronTranscriptionService.unifiedModelID,
                                    !includeDiarization {
                                     let ok = await NemotronTranscriptionService.streamUnified(
@@ -733,23 +740,12 @@ final class VaporServer {
                                     ) { delta in
                                         let output = responseFormat == .json
                                             ? (self.jsonString(["text": delta]) ?? "") + "\n" : delta
-                                        req.eventLoop.execute {
-                                            self.writeChunk(output, req: req, useSSE: useSSE) { buffer in
-                                                streamWriter.write(.buffer(buffer), promise: nil)
-                                            }
-                                        }
+                                        writeFluidChunk(output)
                                     }
                                     if ok {
                                         progressTracker.markComplete()
                                     } else {
-                                        req.eventLoop.execute {
-                                            self.writeChunk(
-                                                "{\"error\":\"Nemotron Unified streaming failed\"}\n",
-                                                req: req, useSSE: useSSE
-                                            ) { buffer in
-                                                streamWriter.write(.buffer(buffer), promise: nil)
-                                            }
-                                        }
+                                        writeFluidChunk("{\"error\":\"Nemotron Unified streaming failed\"}\n")
                                     }
                                     return
                                 }
@@ -783,18 +779,10 @@ final class VaporServer {
                                     }
                                     progressTracker.markComplete()
 
-                                    req.eventLoop.execute {
-                                        self.writeChunk(output, req: req, useSSE: useSSE) { buffer in
-                                            streamWriter.write(.buffer(buffer), promise: nil)
-                                        }
-                                    }
+                                    writeFluidChunk(output)
                                 } else {
                                     let errorJSON = "{\"error\": \"Transcription failed\"}\n"
-                                    req.eventLoop.execute {
-                                        self.writeChunk(errorJSON, req: req, useSSE: useSSE) { buffer in
-                                            streamWriter.write(.buffer(buffer), promise: nil)
-                                        }
-                                    }
+                                    writeFluidChunk(errorJSON)
                                 }
                             }
                         }
