@@ -490,12 +490,13 @@ final class MenuBarService: NSObject, ObservableObject, NSMenuDelegate {
             for descriptor in FluidTranscriptionService.availableModels
                 where (descriptor.parakeetVersion == nil) == group {
                 let item = NSMenuItem(
-                    title: fluidMenuTitle(for: descriptor),
+                    title: Self.titleWithStorage(fluidMenuTitle(for: descriptor), modelID: descriptor.id),
                     action: #selector(selectFluidModel(_:)),
                     keyEquivalent: ""
                 )
                 item.target = self
                 item.representedObject = descriptor.id
+                item.toolTip = Self.storageToolTip(for: descriptor.id)
                 item.state = (modelManager.selectedProvider == .fluid
                     && modelManager.selectedFluidModelDescriptor.id == descriptor.id) ? .on : .off
                 submenu.addItem(item)
@@ -540,11 +541,14 @@ final class MenuBarService: NSObject, ObservableObject, NSMenuDelegate {
 
     func makeGigaAMMenuItem() -> NSMenuItem {
         let item = NSMenuItem(
-            title: "GigaAM v4 RNN-T · Russian / English",
+            title: Self.titleWithStorage(
+                "GigaAM v4 RNN-T · Russian / English", modelID: GigaAMTranscriptionService.modelID
+            ),
             action: #selector(selectGigaAM),
             keyEquivalent: ""
         )
         item.target = self
+        item.toolTip = Self.storageToolTip(for: GigaAMTranscriptionService.modelID)
         item.state = modelManager.selectedProvider == .gigaam ? .on : .off
         return item
     }
@@ -639,10 +643,48 @@ final class MenuBarService: NSObject, ObservableObject, NSMenuDelegate {
         return submenu
     }
 
+    // Approximate disk use for the assets selected by WhisperServer, not the upstream repo totals.
+    // See docs/model-storage.md for the artifact breakdown. No I/O when opening the menu.
+    private static let storageLabels: [String: String] = [
+        "tiny-q5_1": "0.05",
+        "medium-q5_0": "1.15",
+        "large-v3-turbo-q5_0": "1.85",
+        "parakeet-tdt-0.6b-v2": "0.46",
+        "parakeet-tdt-0.6b-v3": "0.48",
+        "nemotron-speech-streaming-en-0.6b": "0.63",
+        "nemotron-3.5-asr-streaming-multilingual-0.6b": "0.66",
+        "nemotron-labs-unified-asr-0.6b": "2.4",
+        "gigaam-v4-rnnt": "3.5"
+    ]
+
+    static func titleWithStorage(_ title: String, modelID: String) -> String {
+        guard let size = storageLabels[modelID] else { return title }
+        let base = title.components(separatedBy: " (~").first ?? title
+        return "\(base)  ·  ~\(size) GB"
+    }
+
+    private static func storageToolTip(for modelID: String) -> String? {
+        guard storageLabels[modelID] != nil else { return nil }
+        switch modelID {
+        case "nemotron-3.5-asr-streaming-multilingual-0.6b":
+            return "Full multilingual assets. A separate Latin pack may add about 0.61 GB."
+        case "nemotron-labs-unified-asr-0.6b":
+            return "Both batch and streaming assets combined. Each mode uses about 1.2 GB."
+        case "gigaam-v4-rnnt":
+            return "Approximate total includes ONNX, source weights and the Python environment."
+        default:
+            return "Approximate disk space for installed model files."
+        }
+    }
+
     private func addModelMenuItems(for model: Model, to submenu: NSMenu) {
-        let modelItem = NSMenuItem(title: model.name, action: #selector(selectModel(_:)), keyEquivalent: "")
+        let modelItem = NSMenuItem(
+            title: Self.titleWithStorage(model.name, modelID: model.id),
+            action: #selector(selectModel(_:)), keyEquivalent: ""
+        )
         modelItem.target = self
         modelItem.representedObject = model.id
+        modelItem.toolTip = Self.storageToolTip(for: model.id)
         if modelManager.selectedProvider == .whisper && model.id == modelManager.selectedModelID {
             modelItem.state = .on
         }
