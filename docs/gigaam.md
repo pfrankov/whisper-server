@@ -21,7 +21,8 @@ Do not put API-facing or untrusted users in charge of the local model directory.
 
 In a build containing this change, `GET /v1/models` will list
 `gigaam-v4-rnnt` once the local installation is present. The experimental model is
-selected only by API model ID.
+selected only by API model ID. In the menu bar, open **Select Model → GigaAM v4
+RNN-T** to view setup instructions, or to copy the model ID once it is ready.
 
 ```sh
 curl -fsSN http://localhost:12017/v1/audio/transcriptions \

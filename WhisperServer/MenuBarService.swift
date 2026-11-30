@@ -10,7 +10,7 @@ import Combine
 import SwiftUI
 
 /// Service responsible for managing the menu bar interface
-final class MenuBarService: ObservableObject {
+final class MenuBarService: NSObject, ObservableObject, NSMenuDelegate {
     // MARK: - Types
     
     private enum MenuItemTags: Int {
@@ -53,6 +53,7 @@ final class MenuBarService: ObservableObject {
     init(modelManager: ModelManager, settingsStore: SettingsStore = .shared) {
         self.modelManager = modelManager
         self.settingsStore = settingsStore
+        super.init()
     }
     
     // MARK: - Public Interface
@@ -391,7 +392,8 @@ final class MenuBarService: ObservableObject {
 
     private func createModelSelectionMenu(_ parentMenu: NSMenu) {
         let modelSelectionMenuItem = NSMenuItem(title: "Select Model", action: nil, keyEquivalent: "")
-        let modelSelectionSubmenu = NSMenu()
+        let modelSelectionSubmenu = NSMenu(title: "Select Model")
+        modelSelectionSubmenu.delegate = self
         populateModelSelectionSubmenu(modelSelectionSubmenu)
 
         modelSelectionMenuItem.submenu = modelSelectionSubmenu
@@ -480,23 +482,29 @@ final class MenuBarService: ObservableObject {
     private func populateModelSelectionSubmenu(_ submenu: NSMenu) {
         submenu.removeAllItems()
 
-        #if DEBUG
-        print("🔧 populateModelSelectionSubmenu provider:", modelManager.selectedProvider)
-        #endif
-        for descriptor in FluidTranscriptionService.availableModels {
-            let fluidItem = NSMenuItem(
-                title: "\(descriptor.displayName) (Core ML)",
-                action: #selector(selectFluidModel(_:)),
-                keyEquivalent: ""
-            )
-            fluidItem.target = self
-            fluidItem.representedObject = descriptor.id
-            fluidItem.state = (modelManager.selectedProvider == .fluid
-                && modelManager.selectedFluidModelDescriptor.id == descriptor.id) ? .on : .off
-            submenu.addItem(fluidItem)
+        for (group, title) in [(true, "Streaming · Core ML"), (false, "Batch · Core ML")] {
+            submenu.addItem(.sectionHeader(title: title))
+            for descriptor in FluidTranscriptionService.availableModels
+                where (descriptor.parakeetVersion == nil) == group {
+                let item = NSMenuItem(
+                    title: fluidMenuTitle(for: descriptor),
+                    action: #selector(selectFluidModel(_:)),
+                    keyEquivalent: ""
+                )
+                item.target = self
+                item.representedObject = descriptor.id
+                item.state = (modelManager.selectedProvider == .fluid
+                    && modelManager.selectedFluidModelDescriptor.id == descriptor.id) ? .on : .off
+                submenu.addItem(item)
+            }
+            submenu.addItem(.separator())
         }
-        submenu.addItem(NSMenuItem.separator())
 
+        submenu.addItem(.sectionHeader(title: "Experimental · Local ONNX"))
+        submenu.addItem(makeGigaAMMenuItem(installed: GigaAMTranscriptionService.Installation.find() != nil))
+        submenu.addItem(.separator())
+
+        submenu.addItem(.sectionHeader(title: "Whisper"))
         if modelManager.availableModels.isEmpty {
             let noModelsItem = NSMenuItem(title: "No models available", action: nil, keyEquivalent: "")
             noModelsItem.isEnabled = false
@@ -515,6 +523,57 @@ final class MenuBarService: ObservableObject {
         let deleteParent = NSMenuItem(title: "Delete Downloaded Models", action: nil, keyEquivalent: "")
         deleteParent.submenu = buildDeleteDownloadedModelsSubmenu()
         submenu.addItem(deleteParent)
+    }
+
+    // Refresh on open so an external GigaAM setup is visible without restarting the app.
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        populateModelSelectionSubmenu(menu)
+    }
+
+    private func fluidMenuTitle(for descriptor: FluidTranscriptionService.ModelDescriptor) -> String {
+        switch NemotronTranscriptionService.variant(forModelID: descriptor.id) {
+        case .english: return "Nemotron Streaming · English"
+        case .multilingual: return "Nemotron 3.5 Streaming · Multilingual"
+        case nil: return descriptor.displayName
+        }
+    }
+
+    func makeGigaAMMenuItem(installed: Bool) -> NSMenuItem {
+        let parent = NSMenuItem(title: "GigaAM v4 RNN-T · Russian / English", action: nil, keyEquivalent: "")
+        let details = NSMenu(title: "GigaAM v4 RNN-T")
+        details.addItem(.sectionHeader(title: installed ? "Ready · API only" : "Setup required · API only"))
+        if installed {
+            let copy = NSMenuItem(title: "Copy API Model ID", action: #selector(copyGigaAMModelID), keyEquivalent: "")
+            copy.target = self
+            details.addItem(copy)
+        }
+        let setup = NSMenuItem(title: "Setup Instructions…", action: #selector(showGigaAMSetup), keyEquivalent: "")
+        setup.target = self
+        details.addItem(setup)
+        parent.submenu = details
+        return parent
+    }
+
+    @objc private func copyGigaAMModelID() {
+        let clipboard = NSPasteboard.general
+        clipboard.clearContents()
+        clipboard.setString(GigaAMTranscriptionService.modelID, forType: .string)
+    }
+
+    @objc private func showGigaAMSetup() {
+        let alert = NSAlert()
+        alert.messageText = "Set up GigaAM v4 RNN-T"
+        alert.informativeText = """
+            This experimental model runs locally on CPU and is selected per API request, not as the default.
+
+            From the WhisperServer source checkout, run with native arm64 Python 3.12:
+
+            PYTHON=python3.12 bash scripts/setup_gigaam.sh
+
+            When setup finishes, reopen Select Model to copy the API model ID.
+            """
+        alert.addButton(withTitle: "OK")
+        alert.runModal()
     }
 
     private func buildDeleteDownloadedModelsSubmenu() -> NSMenu {
