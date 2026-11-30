@@ -9,10 +9,6 @@ import sys
 import time
 import xml.etree.ElementTree as ET
 
-root = Path(os.environ['QA_ROOT'])
-evidence = root / 'evidence'
-audio = root / 'sample.wav'
-models = ['parakeet-tdt-0.6b-v2', 'parakeet-tdt-0.6b-v3']
 unified_model = 'nemotron-labs-unified-asr-0.6b'
 
 
@@ -41,6 +37,26 @@ def assert_incremental_transcript(body):
         deltas.append(json.loads(data)['text'])
     assert sum(bool(delta) for delta in deltas) > 1, deltas
     assert_sample_transcript(''.join(deltas))
+
+
+def check_sse_fixtures():
+    frames = (
+        'data: {"text":"lazy dog"}\n',
+        'data: {"text":" good day"}\n',
+        'event: end\ndata: \n',
+    )
+    valid = '\n'.join(frames) + '\n'
+    assert_incremental_transcript(valid)
+    for name, body in (
+        ('joined events', ''.join(frames) + '\n'),
+        ('truncated end', valid[:-1]),
+    ):
+        try:
+            assert_incremental_transcript(body)
+        except AssertionError:
+            continue
+        raise AssertionError('Accepted malformed SSE: ' + name)
+    print('SSE fixtures passed: valid stream, joined events, truncated end', flush=True)
 
 
 def check_unified_api(base, audio, evidence):
@@ -82,6 +98,17 @@ def check_unified_api(base, audio, evidence):
     else:
         print('Debug: Russian voice unavailable, inference not verified', flush=True)
     print('Debug: Nemotron Labs Unified offline JSON and incremental SSE passed', flush=True)
+
+
+if sys.argv[1] in ('check-sse', 'prepare'):
+    check_sse_fixtures()
+    if sys.argv[1] == 'check-sse':
+        sys.exit(0)
+
+root = Path(os.environ['QA_ROOT'])
+evidence = root / 'evidence'
+audio = root / 'sample.wav'
+models = ['parakeet-tdt-0.6b-v2', 'parakeet-tdt-0.6b-v3']
 
 
 if sys.argv[1] == 'prepare':
