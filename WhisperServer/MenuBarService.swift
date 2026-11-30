@@ -534,7 +534,7 @@ final class MenuBarService: NSObject, ObservableObject, NSMenuDelegate {
         switch NemotronTranscriptionService.variant(forModelID: descriptor.id) {
         case .english: return "Nemotron Streaming · English"
         case .multilingual: return "Nemotron 3.5 Streaming · Multilingual"
-        case nil: return descriptor.displayName
+        default: return descriptor.displayName
         }
     }
 
