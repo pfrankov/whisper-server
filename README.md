@@ -73,6 +73,7 @@ curl -X POST http://localhost:12017/v1/audio/transcriptions \
 | `parakeet-tdt-0.6b-v2` | English | English-only batch transcription and diarization |
 | `nemotron-speech-streaming-en-0.6b` | English | Low-latency streaming |
 | `nemotron-3.5-asr-streaming-multilingual-0.6b` | Multilingual | Low-latency multilingual streaming |
+| `nemotron-labs-unified-asr-0.6b` | 25 European languages | Batch and incremental Core ML transcription (including Russian) |
 | `tiny-q5_1` | Multilingual | Fast Whisper transcription |
 | `large-v3-turbo-q5_0` | Multilingual | Balanced Whisper quality and speed |
 | `medium-q5_0` | Multilingual | Higher-quality Whisper transcription |
@@ -183,6 +184,20 @@ curl -X POST http://localhost:12017/v1/audio/transcriptions \
   -F file=@audio.wav \
   -F stream=true \
   --no-buffer
+```
+
+### Nemotron Labs Unified ASR
+
+Nemotron Labs Unified ASR is a separate selection under **Select Model**. It supports
+`language=ru` (or `ru-RU`) and auto-detection when omitted. The first use downloads
+the Core ML models for the chosen mode. Batch requests use the full-context encoder.
+`stream=true` uses the streaming encoder (160 ms chunk plus 400 ms right context)
+and emits incremental text after the file upload; it does not accept live microphone
+input. When diarization is requested, the API returns a single final result.
+
+```sh
+curl -fsS http://localhost:12017/v1/audio/transcriptions \
+  -F file=@speech.wav -F model=nemotron-labs-unified-asr-0.6b -F language=ru
 ```
 
 ## FluidAudio diarization

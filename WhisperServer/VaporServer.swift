@@ -428,13 +428,13 @@ final class VaporServer {
             let normalizedModelID = (requestedModelID?.isEmpty ?? true) ? nil : requestedModelID
             let includeDiarization = (whisperReq.diarize == true)
 
-            // Early preflight: ensure the requested model (if any) exists across Fluid and Whisper catalogs
-            let isKnownFluid = (normalizedModelID != nil) && (FluidTranscriptionService.modelDescriptor(for: normalizedModelID!) != nil)
-            let isKnownWhisper = (normalizedModelID != nil) && (modelManager.availableModels.contains {
-                $0.id.caseInsensitiveCompare(normalizedModelID!) == .orderedSame ||
-                $0.name.caseInsensitiveCompare(normalizedModelID!) == .orderedSame
-            })
-            if let requested = normalizedModelID, !(isKnownFluid || isKnownWhisper) {
+            // Resolve Fluid IDs and aliases once, before falling back to the Whisper catalog.
+            let requestedFluidModel = normalizedModelID.flatMap { FluidTranscriptionService.modelDescriptor(for: $0) }
+            if let requested = normalizedModelID, requestedFluidModel == nil,
+               !modelManager.availableModels.contains(where: {
+                   $0.id.caseInsensitiveCompare(requested) == .orderedSame ||
+                   $0.name.caseInsensitiveCompare(requested) == .orderedSame
+               }) {
                 let errorBody = "{\"error\": \"Model '\(requested)' is not available\"}"
                 var headers = HTTPHeaders()
                 headers.add(name: "Content-Type", value: self.contentType(for: .json))
@@ -446,8 +446,7 @@ final class VaporServer {
             var whisperModelID: String? = nil
             var fluidModelDescriptor: FluidTranscriptionService.ModelDescriptor?
 
-            if let normalizedModelID,
-               let descriptor = FluidTranscriptionService.modelDescriptor(for: normalizedModelID) {
+            if let descriptor = requestedFluidModel {
                 provider = .fluid
                 fluidModelDescriptor = descriptor
             } else if normalizedModelID == nil,
@@ -478,10 +477,16 @@ final class VaporServer {
                 }
             }
 
-            var fluidLanguage = whisperReq.language
+            let fluidLanguage = whisperReq.language
             if provider == .fluid {
                 if fluidModelDescriptor == nil {
                     fluidModelDescriptor = self.modelManager.selectedFluidModelDescriptor
+                }
+                if fluidModelDescriptor?.id == NemotronTranscriptionService.unifiedModelID,
+                   NemotronTranscriptionService.unifiedLanguage(fluidLanguage) == nil {
+                    // Streaming has not started; let the route's defer remove the upload.
+                    shouldCleanupTempFileOnExit = true
+                    throw Abort(.badRequest, reason: "Unsupported language for Nemotron Labs Unified ASR")
                 }
             }
 
@@ -615,7 +620,7 @@ final class VaporServer {
                     return Response(status: .ok, headers: headers, body: body)
                 case .json, .text:
                     // Streaming contract: send chunks as they are ready.
-                    // For FluidAudio we will send a single chunk when final result is ready, then close.
+                    // Most FluidAudio models send one final chunk; Unified can supply text deltas.
                     let body = Response.Body(stream: { streamWriter in
                         if useSSE {
                             let prelude = ":ok\n\n"
@@ -693,12 +698,11 @@ final class VaporServer {
                             }
                             }
                         case .fluid:
-                            // Do the work asynchronously, then emit a single chunk
                             Task {
-                            let descriptor = fluidModelDescriptor ?? self.modelManager.selectedFluidModelDescriptor
-                            let activeModelName = progressModelName ?? descriptor.displayName
-                            let progressTracker = ProgressTracker(modelName: activeModelName)
-                            let selectedLanguage = fluidLanguage
+                                let descriptor = fluidModelDescriptor ?? self.modelManager.selectedFluidModelDescriptor
+                                let activeModelName = progressModelName ?? descriptor.displayName
+                                let progressTracker = ProgressTracker(modelName: activeModelName)
+                                let selectedLanguage = fluidLanguage
                                 defer {
                                     req.eventLoop.execute {
                                         self.finishStream(
@@ -718,6 +722,31 @@ final class VaporServer {
                                             }
                                         )
                                     }
+                                }
+
+                                func writeFluidChunk(_ output: String) {
+                                    req.eventLoop.execute {
+                                        self.writeChunk(output, req: req, useSSE: useSSE) { buffer in
+                                            streamWriter.write(.buffer(buffer), promise: nil)
+                                        }
+                                    }
+                                }
+
+                                if descriptor.id == NemotronTranscriptionService.unifiedModelID,
+                                   !includeDiarization {
+                                    let ok = await NemotronTranscriptionService.streamUnified(
+                                        at: tempFileURL, language: selectedLanguage
+                                    ) { delta in
+                                        let output = responseFormat == .json
+                                            ? (self.jsonString(["text": delta]) ?? "") + "\n" : delta
+                                        writeFluidChunk(output)
+                                    }
+                                    if ok {
+                                        progressTracker.markComplete()
+                                    } else {
+                                        writeFluidChunk("{\"error\":\"Nemotron Unified streaming failed\"}\n")
+                                    }
+                                    return
                                 }
 
                                 if let result = await FluidTranscriptionService.transcribeAudio(
@@ -749,18 +778,10 @@ final class VaporServer {
                                     }
                                     progressTracker.markComplete()
 
-                                    req.eventLoop.execute {
-                                        self.writeChunk(output, req: req, useSSE: useSSE) { buffer in
-                                            streamWriter.write(.buffer(buffer), promise: nil)
-                                        }
-                                    }
+                                    writeFluidChunk(output)
                                 } else {
                                     let errorJSON = "{\"error\": \"Transcription failed\"}\n"
-                                    req.eventLoop.execute {
-                                        self.writeChunk(errorJSON, req: req, useSSE: useSSE) { buffer in
-                                            streamWriter.write(.buffer(buffer), promise: nil)
-                                        }
-                                    }
+                                    writeFluidChunk(errorJSON)
                                 }
                             }
                         }
