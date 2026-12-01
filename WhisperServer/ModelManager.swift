@@ -22,7 +22,7 @@ final class ModelManager: @unchecked Sendable {
 
     // MARK: - Properties
 
-    enum Provider: String { case whisper, fluid }
+    enum Provider: String { case whisper, fluid, tinyasr }
 
     enum ModelPreparationError: LocalizedError {
         case modelsDirectoryUnavailable
@@ -664,14 +664,16 @@ final class ModelManager: @unchecked Sendable {
         previousFluidTask?.cancel()
         fluidPreparationID = nil
 
-        if selectedProvider == .fluid {
+        if selectedProvider != .whisper {
+            let isTinyASR = selectedProvider == .tinyasr
+            let providerName = isTinyASR ? "TinyASR" : "FluidAudio"
             whisperPreparationTask?.cancel()
             whisperPreparationTask = nil
 
             let preparationID = UUID()
             fluidPreparationID = preparationID
             isModelReady = false
-            currentStatus = "Preparing FluidAudio model..."
+            currentStatus = "Preparing \(providerName) model..."
             downloadProgress = nil
 
             let descriptor = selectedFluidModelDescriptor
@@ -681,11 +683,15 @@ final class ModelManager: @unchecked Sendable {
                 await previousFluidTask?.value
                 do {
                     try Task.checkCancellation()
-                    try await self.prepareFluidModel(descriptor)
+                    if isTinyASR {
+                        try await TinyASRService.prepare()
+                    } else {
+                        try await self.prepareFluidModel(descriptor)
+                    }
                     try Task.checkCancellation()
                     await MainActor.run {
                         guard self.fluidPreparationID == preparationID else { return }
-                        self.currentStatus = "FluidAudio model ready"
+                        self.currentStatus = "\(providerName) model ready"
                         self.isModelReady = true
                         self.downloadProgress = nil
                         self.fluidPreparationID = nil
@@ -700,7 +706,7 @@ final class ModelManager: @unchecked Sendable {
                         self.downloadProgress = nil
                         self.fluidPreparationID = nil
                         self.fluidPreparationTask = nil
-                        self.currentStatus = cancelled ? "Ready" : "Error preparing FluidAudio model: \(error.localizedDescription)"
+                        self.currentStatus = cancelled ? "Ready" : "Error preparing \(providerName) model: \(error.localizedDescription)"
                         if !cancelled {
                             NotificationCenter.default.post(name: .modelPreparationFailed, object: self)
                         }

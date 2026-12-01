@@ -74,6 +74,7 @@ curl -X POST http://localhost:12017/v1/audio/transcriptions \
 | `nemotron-speech-streaming-en-0.6b` | English | Low-latency streaming |
 | `nemotron-3.5-asr-streaming-multilingual-0.6b` | Multilingual | Low-latency multilingual streaming |
 | `nemotron-labs-unified-asr-0.6b` | 25 European languages | Batch and incremental Core ML transcription (including Russian) |
+| `tinyasr-en-ru-uk` | English, Russian, Ukrainian | Compact CPU model with incremental committed text |
 | `tiny-q5_1` | Multilingual | Fast Whisper transcription |
 | `large-v3-turbo-q5_0` | Multilingual | Balanced Whisper quality and speed |
 | `medium-q5_0` | Multilingual | Higher-quality Whisper transcription |
@@ -81,6 +82,14 @@ curl -X POST http://localhost:12017/v1/audio/transcriptions \
 Select Parakeet v2 in the menu or pass `model=parakeet-tdt-0.6b-v2`. Parakeet v3 remains the default Fluid model; `default` and `fluid-default` still resolve to v3. The two versions use separate caches.
 
 Models are downloaded on first use and cached locally. For the multilingual Nemotron model, pass `language` as an ISO 639-1 code such as `en`, `de`, or `ru`; locale forms such as `de-DE` are also accepted. If omitted, the model uses automatic language selection. The English Nemotron model always transcribes as English.
+
+Select TinyASR in the menu or pass `model=tinyasr-en-ru-uk` (`tinyasr` is an alias).
+The engine and verified English, Russian and Ukrainian models ship inside the app (~39 MiB of
+uncompressed resources). TinyASR works offline on first use and preloads in the background.
+Omit `language` for automatic selection, or choose `en`, `ru`, or `uk` for the fastest recognition.
+TinyASR supports all batch formats and text/JSON streaming, without speaker diarization.
+It emits committed text pieces after the upload, not revisable live microphone hypotheses.
+Selecting a model is optional; existing selections and defaults are unchanged.
 
 ## Response formats
 
@@ -280,15 +289,24 @@ git clone https://github.com/pfrankov/whisper-server.git
 cd whisper-server
 ```
 
-2. Open the project in Xcode.
+2. Build the vendored TinyASR static library and stage the bundled models for Apple Silicon:
+```bash
+rustup toolchain install 1.91.1 --profile minimal --target aarch64-apple-darwin
+bash scripts/build_tinyasr.sh
+```
+   To build without network, set `TINYASR_ASSETS_DIR` to a directory with the two original pinned gzip files.
+   The project also uses the whisper.cpp SDK at revision `1da4dc82fa7996d4edda05890dca65aeceaafd6d`.
+   [The native build workflow](.github/workflows/parakeet-models.yml) records how it is built and packaged.
 
-3. Select your development team:
+3. Open the project in Xcode.
+
+4. Select your development team:
    - Click the project in Xcode
    - Select the WhisperServer target
   - Go to "Signing & Capabilities"
   - Choose your team
 
-4. Build and run:
+5. Build and run:
    - Press `Cmd + R` to build and run
    - Or use the menu: Product → Run
 
@@ -301,4 +319,6 @@ cd whisper-server
 - The model becomes selectable in the menu and is listed in `GET /v1/models`
 
 ## License
-MIT
+The combined app with TinyASR is distributed under [GPL-3.0-or-later](ThirdParty/TinyASR/LICENSE).
+Existing WhisperServer code remains available separately under the [MIT license](LICENSE).
+See [component notices and corresponding source](docs/distribution-licensing.md) for what applies to each part.
