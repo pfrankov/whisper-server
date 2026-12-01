@@ -284,14 +284,22 @@ final class VaporServer {
         writer(buffer)
     }
 
-    /// Finishes the streaming response, optionally emitting SSE end event, then executes cleanup
-    private func finishStream(req: Request, useSSE: Bool, writer: (String) -> Void, end: () -> Void, cleanup: @escaping () -> Void) {
-        if useSSE {
-            let endEvent = "event: end\ndata: \n\n"
-            writer(endEvent)
+    /// Finishes the body and releases request resources on the event loop.
+    private func finishStream(
+        req: Request, useSSE: Bool, writer: any BodyStreamWriter,
+        upload: URL, releaseQueue: @escaping () -> Void
+    ) {
+        req.eventLoop.execute {
+            if useSSE {
+                let endEvent = "event: end\ndata: \n\n"
+                var buffer = req.byteBufferAllocator.buffer(capacity: endEvent.utf8.count)
+                buffer.writeString(endEvent)
+                writer.write(.buffer(buffer), promise: nil)
+            }
+            writer.write(.end, promise: nil)
+            releaseQueue()
+            try? FileManager.default.removeItem(at: upload)
         }
-        end()
-        cleanup()
     }
 
     /// Encodes a JSON object to String (UTF-8). Returns nil on failure.
@@ -574,46 +582,17 @@ final class VaporServer {
                                 }
                             },
                             onCompletion: {
-                                req.eventLoop.execute {
-                                    // Streaming completed
-                                    self.finishStream(
-                                        req: req,
-                                        useSSE: useSSE,
-                                        writer: { str in
-                                            var buffer = req.byteBufferAllocator.buffer(capacity: str.utf8.count)
-                                            buffer.writeString(str)
-                                            streamWriter.write(.buffer(buffer), promise: nil)
-                                        },
-                                        end: {
-                                            streamWriter.write(.end, promise: nil)
-                                        },
-                                        cleanup: {
-                                            releaseQueue()
-                                            try? FileManager.default.removeItem(at: tempFileURL)
-                                        }
-                                    )
-                                }
+                                self.finishStream(
+                                    req: req, useSSE: useSSE, writer: streamWriter,
+                                    upload: tempFileURL, releaseQueue: releaseQueue
+                                )
                             }
                         )
                         if !success {
-                            req.eventLoop.execute {
-                                self.finishStream(
-                                    req: req,
-                                    useSSE: useSSE,
-                                    writer: { str in
-                                        var buffer = req.byteBufferAllocator.buffer(capacity: str.utf8.count)
-                                        buffer.writeString(str)
-                                        streamWriter.write(.buffer(buffer), promise: nil)
-                                    },
-                                    end: {
-                                        streamWriter.write(.end, promise: nil)
-                                    },
-                                    cleanup: {
-                                        releaseQueue()
-                                        try? FileManager.default.removeItem(at: tempFileURL)
-                                    }
-                                )
-                            }
+                            self.finishStream(
+                                req: req, useSSE: useSSE, writer: streamWriter,
+                                upload: tempFileURL, releaseQueue: releaseQueue
+                            )
                         }
                     })
                     let headers = self.buildHeaders(useSSE: useSSE, format: responseFormat)
@@ -656,46 +635,17 @@ final class VaporServer {
                                     }
                                 },
                                 onCompletion: {
-                                    req.eventLoop.execute {
-                                        // Regular streaming completed
-                                        self.finishStream(
-                                            req: req,
-                                            useSSE: useSSE,
-                                            writer: { str in
-                                                var buffer = req.byteBufferAllocator.buffer(capacity: str.utf8.count)
-                                                buffer.writeString(str)
-                                                streamWriter.write(.buffer(buffer), promise: nil)
-                                            },
-                                            end: {
-                                                streamWriter.write(.end, promise: nil)
-                                            },
-                                            cleanup: {
-                                                releaseQueue()
-                                                try? FileManager.default.removeItem(at: tempFileURL)
-                                            }
-                                        )
-                                    }
+                                    self.finishStream(
+                                        req: req, useSSE: useSSE, writer: streamWriter,
+                                        upload: tempFileURL, releaseQueue: releaseQueue
+                                    )
                                 }
                             )
                             if !success {
-                                req.eventLoop.execute {
-                                    self.finishStream(
-                                        req: req,
-                                        useSSE: useSSE,
-                                        writer: { str in
-                                            var buffer = req.byteBufferAllocator.buffer(capacity: str.utf8.count)
-                                            buffer.writeString(str)
-                                            streamWriter.write(.buffer(buffer), promise: nil)
-                                        },
-                                    end: {
-                                        streamWriter.write(.end, promise: nil)
-                                    },
-                                    cleanup: {
-                                        releaseQueue()
-                                        try? FileManager.default.removeItem(at: tempFileURL)
-                                    }
+                                self.finishStream(
+                                    req: req, useSSE: useSSE, writer: streamWriter,
+                                    upload: tempFileURL, releaseQueue: releaseQueue
                                 )
-                            }
                             }
                         case .fluid:
                             Task {
@@ -704,24 +654,10 @@ final class VaporServer {
                                 let progressTracker = ProgressTracker(modelName: activeModelName)
                                 let selectedLanguage = fluidLanguage
                                 defer {
-                                    req.eventLoop.execute {
-                                        self.finishStream(
-                                            req: req,
-                                            useSSE: useSSE,
-                                            writer: { str in
-                                                var buffer = req.byteBufferAllocator.buffer(capacity: str.utf8.count)
-                                                buffer.writeString(str)
-                                                streamWriter.write(.buffer(buffer), promise: nil)
-                                            },
-                                            end: {
-                                                streamWriter.write(.end, promise: nil)
-                                            },
-                                            cleanup: {
-                                                releaseQueue()
-                                                try? FileManager.default.removeItem(at: tempFileURL)
-                                            }
-                                        )
-                                    }
+                                    self.finishStream(
+                                        req: req, useSSE: useSSE, writer: streamWriter,
+                                        upload: tempFileURL, releaseQueue: releaseQueue
+                                    )
                                 }
 
                                 func writeFluidChunk(_ output: String) {
