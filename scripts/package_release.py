@@ -24,11 +24,13 @@ def digest(path):
 
 
 def inspect(bundle):
+    run('python3', 'scripts/prepare_tinyasr_assets.py',
+        str(bundle / 'Contents/Resources/TinyASRModels'), '--verify-only')
     run('codesign', '--verify', '--deep', '--strict', str(bundle))
     info = plistlib.loads((bundle / 'Contents/Info.plist').read_bytes())
     assert info['CFBundleIdentifier'] == 'pfrankov.WhisperServer'
-    assert info['CFBundleShortVersionString'] == '2.10.1'
-    assert info['CFBundleVersion'] == '12'
+    assert info['CFBundleShortVersionString'] == '2.11.0'
+    assert info['CFBundleVersion'] == '13'
     assert info['LSMinimumSystemVersion'] == '14.6'
     executable = bundle / 'Contents/MacOS/WhisperServer'
     framework = bundle / 'Contents/Frameworks/whisper.framework/whisper'
@@ -41,6 +43,12 @@ def inspect(bundle):
     return {'info': info, 'entitlements': plistlib.loads(actual),
             'executable_sha256': digest(executable), 'whisper_framework_sha256': digest(framework)}
 
+
+source_archive = Path(run(
+    'python3', 'scripts/package_corresponding_source.py', '--app', str(app), '--output', str(output),
+    '--swift-checkouts', str(root / 'DerivedData/SourcePackages/checkouts'),
+    '--whisper', str(root / 'whisper.cpp'), '--whisper-revision', os.environ['WHISPER_REVISION']
+).decode().strip())
 
 # Sign nested code first; the app alone receives its existing Release entitlements.
 run('codesign', '--force', '--sign', '-', str(app / 'Contents/Frameworks/whisper.framework'))
@@ -66,9 +74,10 @@ assert all(pin['state']['revision'] in actual for pin in pins), 'Resolved packag
 revision = run('git', '-C', str(root / 'whisper.cpp'), 'rev-parse', 'HEAD').decode().strip()
 assert revision == os.environ['WHISPER_REVISION']
 proof = dict(before, app_commit=run('git', 'rev-parse', 'HEAD').decode().strip(),
-             whisper_cpp_revision=revision, packages=pins, archive_sha256=digest(archive),
+             whisper_cpp_revision=revision, packages=pins, archive_sha256=digest(archive), source_archive_sha256=digest(source_archive),
              signing='ad-hoc; not notarized', architecture='arm64',
              validation='Extracted signature, entitlements, metadata and file hashes verified; API QA runs next.')
 (output / 'build-provenance.json').write_text(json.dumps(proof, indent=2) + '\n')
-(output / 'SHA256SUMS').write_text(digest(archive) + '  WhisperServer.zip\n')
+(output / 'SHA256SUMS').write_text(digest(archive) + '  WhisperServer.zip\n' +
+                                 digest(source_archive) + '  WhisperServer-source.zip\n')
 print(json.dumps(proof, indent=2))

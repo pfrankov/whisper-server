@@ -1,0 +1,10 @@
+https://github.com/dkaraush/tinyasr
+890dcd172bbcb04db72b5539b44c519a920670a4
+GPL-3.0-or-later
+Vendored Rust runtime and public C header. Upstream models are staged at build time,
+not committed; upstream web assets are not included. The local module map exposes the C ABI to Swift.
+Local changes (2026-12-01): src/file.rs evaluates recurrent VAD in source order only
+when needed for the current piece; src/text.rs allows the timestamp lookup to extend that state.
+Local changes (2026-12-01): src/lib.rs and src/model.rs reuse the language-independent
+audio frontend within each multilingual decode. Language-conditioned encoder passes,
+beam scores, and chosen text are unchanged.
