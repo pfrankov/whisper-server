@@ -92,8 +92,8 @@ final class ParakeetModelTests: XCTestCase {
         }
         let v3 = "parakeet-tdt-0.6b-v3"
         let v2 = "parakeet-tdt-0.6b-v2"
-        XCTAssertEqual(try item(v3).title, "Parakeet TDT v3 (0.6B) (Core ML)")
-        XCTAssertEqual(try item(v2).title, "Parakeet TDT v2 (0.6B, English) (Core ML)")
+        XCTAssertEqual(try item(v3).attributedTitle?.string, "Parakeet v3\t~0.48 GB")
+        XCTAssertEqual(try item(v2).attributedTitle?.string, "Parakeet v2 (English)\t~0.46 GB")
         XCTAssertEqual(try submenu().index(of: item(v2)), try submenu().index(of: item(v3)) + 1)
         XCTAssertEqual(try item(v3).state, .on)
         XCTAssertEqual(try item(v2).state, .off)

@@ -10,7 +10,7 @@ import Combine
 import SwiftUI
 
 /// Service responsible for managing the menu bar interface
-final class MenuBarService: ObservableObject {
+final class MenuBarService: NSObject, ObservableObject, NSMenuDelegate {
     // MARK: - Types
     
     private enum MenuItemTags: Int {
@@ -53,6 +53,7 @@ final class MenuBarService: ObservableObject {
     init(modelManager: ModelManager, settingsStore: SettingsStore = .shared) {
         self.modelManager = modelManager
         self.settingsStore = settingsStore
+        super.init()
     }
     
     // MARK: - Public Interface
@@ -391,7 +392,8 @@ final class MenuBarService: ObservableObject {
 
     private func createModelSelectionMenu(_ parentMenu: NSMenu) {
         let modelSelectionMenuItem = NSMenuItem(title: "Select Model", action: nil, keyEquivalent: "")
-        let modelSelectionSubmenu = NSMenu()
+        let modelSelectionSubmenu = NSMenu(title: "Select Model")
+        modelSelectionSubmenu.delegate = self
         populateModelSelectionSubmenu(modelSelectionSubmenu)
 
         modelSelectionMenuItem.submenu = modelSelectionSubmenu
@@ -438,6 +440,9 @@ final class MenuBarService: ObservableObject {
             return trimmed
         }
 
+        if modelManager.selectedProvider == .gigaam {
+            return GigaAMTranscriptionService.displayName
+        }
         if modelManager.selectedProvider == .fluid {
             return modelManager.selectedFluidModelDescriptor.displayName
         }
@@ -480,23 +485,27 @@ final class MenuBarService: ObservableObject {
     private func populateModelSelectionSubmenu(_ submenu: NSMenu) {
         submenu.removeAllItems()
 
-        #if DEBUG
-        print("🔧 populateModelSelectionSubmenu provider:", modelManager.selectedProvider)
-        #endif
-        for descriptor in FluidTranscriptionService.availableModels {
-            let fluidItem = NSMenuItem(
-                title: "\(descriptor.displayName) (Core ML)",
-                action: #selector(selectFluidModel(_:)),
-                keyEquivalent: ""
-            )
-            fluidItem.target = self
-            fluidItem.representedObject = descriptor.id
-            fluidItem.state = (modelManager.selectedProvider == .fluid
-                && modelManager.selectedFluidModelDescriptor.id == descriptor.id) ? .on : .off
-            submenu.addItem(fluidItem)
+        for (group, title) in [(true, "Streaming"), (false, "Batch · Core ML")] {
+            submenu.addItem(.sectionHeader(title: title))
+            for descriptor in FluidTranscriptionService.availableModels
+                where (descriptor.parakeetVersion == nil) == group {
+                let item = NSMenuItem(
+                    title: Self.modelMenuTitle(for: descriptor.id, fallback: descriptor.displayName),
+                    action: #selector(selectFluidModel(_:)),
+                    keyEquivalent: ""
+                )
+                item.target = self
+                item.representedObject = descriptor.id
+                item.toolTip = Self.storageToolTip(for: descriptor.id)
+                item.state = (modelManager.selectedProvider == .fluid
+                    && modelManager.selectedFluidModelDescriptor.id == descriptor.id) ? .on : .off
+                submenu.addItem(item)
+            }
+            if group { submenu.addItem(makeGigaAMMenuItem()) }
+            submenu.addItem(.separator())
         }
-        submenu.addItem(NSMenuItem.separator())
 
+        submenu.addItem(.sectionHeader(title: "Whisper"))
         if modelManager.availableModels.isEmpty {
             let noModelsItem = NSMenuItem(title: "No models available", action: nil, keyEquivalent: "")
             noModelsItem.isEnabled = false
@@ -515,6 +524,53 @@ final class MenuBarService: ObservableObject {
         let deleteParent = NSMenuItem(title: "Delete Downloaded Models", action: nil, keyEquivalent: "")
         deleteParent.submenu = buildDeleteDownloadedModelsSubmenu()
         submenu.addItem(deleteParent)
+        Self.alignModelSizes(in: submenu)
+    }
+
+    // Refresh on open so an external GigaAM setup is visible without restarting the app.
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        populateModelSelectionSubmenu(menu)
+    }
+
+    func makeGigaAMMenuItem() -> NSMenuItem {
+        let item = NSMenuItem(
+            title: Self.modelMenuTitle(
+                for: GigaAMTranscriptionService.modelID, fallback: GigaAMTranscriptionService.displayName
+            ),
+            action: #selector(selectGigaAM),
+            keyEquivalent: ""
+        )
+        item.target = self
+        item.representedObject = GigaAMTranscriptionService.modelID
+        item.toolTip = Self.storageToolTip(for: GigaAMTranscriptionService.modelID)
+        item.state = modelManager.selectedProvider == .gigaam ? .on : .off
+        return item
+    }
+
+    @objc private func selectGigaAM() {
+        guard GigaAMTranscriptionService.Installation.find() != nil else {
+            showGigaAMSetup()
+            return
+        }
+        guard modelManager.selectedProvider != .gigaam else { return }
+        modelManager.selectProvider(.gigaam)
+        refreshModelSelectionMenu()
+    }
+
+    private func showGigaAMSetup() {
+        let alert = NSAlert()
+        alert.messageText = "Set up GigaAM v4 RNN-T"
+        alert.informativeText = """
+            This model runs locally on CPU and supports JSON and plain text.
+
+            From the WhisperServer source checkout, run with native arm64 Python 3.12:
+
+            PYTHON=python3.12 bash scripts/setup_gigaam.sh
+
+            When setup finishes, choose GigaAM from Select Model.
+            """
+        alert.addButton(withTitle: "OK")
+        alert.runModal()
     }
 
     private func buildDeleteDownloadedModelsSubmenu() -> NSMenu {
@@ -581,10 +637,79 @@ final class MenuBarService: ObservableObject {
         return submenu
     }
 
+    // Approximate disk use for the assets selected by WhisperServer, not the upstream repo totals.
+    // See docs/model-storage.md for the artifact breakdown. No I/O when opening the menu.
+    private static let storageLabels: [String: String] = [
+        "tiny-q5_1": "0.05",
+        "medium-q5_0": "1.15",
+        "large-v3-turbo-q5_0": "1.85",
+        "parakeet-tdt-0.6b-v2": "0.46",
+        "parakeet-tdt-0.6b-v3": "0.48",
+        "nemotron-speech-streaming-en-0.6b": "0.63",
+        "nemotron-3.5-asr-streaming-multilingual-0.6b": "0.66",
+        "nemotron-labs-unified-asr-0.6b": "2.4",
+        "gigaam-v4-rnnt": "3.5"
+    ]
+
+    static func modelMenuTitle(for modelID: String, fallback: String) -> String {
+        switch modelID {
+        case "tiny-q5_1": return "Tiny"
+        case "medium-q5_0": return "Medium"
+        case "large-v3-turbo-q5_0": return "Large v3 Turbo"
+        case "parakeet-tdt-0.6b-v2": return "Parakeet v2 (English)"
+        case "parakeet-tdt-0.6b-v3": return "Parakeet v3"
+        case "nemotron-speech-streaming-en-0.6b": return "Nemotron (English)"
+        case "nemotron-3.5-asr-streaming-multilingual-0.6b": return "Nemotron 3.5 (Multilingual)"
+        case "nemotron-labs-unified-asr-0.6b": return "Nemotron Labs Unified"
+        case "gigaam-v4-rnnt": return "GigaAM v4 (RU / EN)"
+        default: return fallback
+        }
+    }
+
+    static func alignModelSizes(in submenu: NSMenu) {
+        let rows: [(NSMenuItem, String)] = submenu.items.compactMap { item in
+            guard !item.isAlternate, let id = item.representedObject as? String,
+                  let size = storageLabels[id] else { return nil }
+            return (item, "~" + size + " GB")
+        }
+        let titleFont = NSFont.menuFont(ofSize: 0)
+        let sizeFont = NSFont.monospacedDigitSystemFont(ofSize: titleFont.pointSize - 1, weight: .regular)
+        let maxTitle = rows.map { ($0.0.title as NSString).size(withAttributes: [.font: titleFont]).width }.max() ?? 0
+        let maxSize = rows.map { ($0.1 as NSString).size(withAttributes: [.font: sizeFont]).width }.max() ?? 0
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.tabStops = [NSTextTab(textAlignment: .right, location: ceil(maxTitle + 28 + maxSize), options: [:])]
+        for (item, size) in rows {
+            let title = NSMutableAttributedString(
+                string: item.title + "\t",
+                attributes: [.font: titleFont, .paragraphStyle: paragraph]
+            )
+            title.append(NSAttributedString(string: size, attributes: [.font: sizeFont, .paragraphStyle: paragraph]))
+            item.attributedTitle = title
+        }
+    }
+
+    private static func storageToolTip(for modelID: String) -> String? {
+        guard storageLabels[modelID] != nil else { return nil }
+        switch modelID {
+        case "nemotron-3.5-asr-streaming-multilingual-0.6b":
+            return "Full multilingual assets. A separate Latin pack may add about 0.61 GB."
+        case "nemotron-labs-unified-asr-0.6b":
+            return "Both batch and streaming assets combined. Each mode uses about 1.2 GB."
+        case "gigaam-v4-rnnt":
+            return "Approximate total includes ONNX, source weights and the Python environment."
+        default:
+            return "Approximate disk space for installed model files."
+        }
+    }
+
     private func addModelMenuItems(for model: Model, to submenu: NSMenu) {
-        let modelItem = NSMenuItem(title: model.name, action: #selector(selectModel(_:)), keyEquivalent: "")
+        let modelItem = NSMenuItem(
+            title: Self.modelMenuTitle(for: model.id, fallback: model.name),
+            action: #selector(selectModel(_:)), keyEquivalent: ""
+        )
         modelItem.target = self
         modelItem.representedObject = model.id
+        modelItem.toolTip = Self.storageToolTip(for: model.id)
         if modelManager.selectedProvider == .whisper && model.id == modelManager.selectedModelID {
             modelItem.state = .on
         }

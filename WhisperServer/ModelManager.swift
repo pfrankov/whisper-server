@@ -22,7 +22,7 @@ final class ModelManager: @unchecked Sendable {
 
     // MARK: - Properties
 
-    enum Provider: String { case whisper, fluid }
+    enum Provider: String { case whisper, fluid, gigaam }
 
     enum ModelPreparationError: LocalizedError {
         case modelsDirectoryUnavailable
@@ -663,6 +663,18 @@ final class ModelManager: @unchecked Sendable {
         let previousFluidTask = fluidPreparationTask
         previousFluidTask?.cancel()
         fluidPreparationID = nil
+
+        if selectedProvider == .gigaam {
+            whisperPreparationTask?.cancel()
+            whisperPreparationTask = nil
+            fluidPreparationTask = nil
+            downloadProgress = nil
+            // Keep explicit requests for other models available if GigaAM is removed.
+            isModelReady = true
+            currentStatus = "Ready"
+            NotificationCenter.default.post(name: .modelIsReady, object: self)
+            return
+        }
 
         if selectedProvider == .fluid {
             whisperPreparationTask?.cancel()

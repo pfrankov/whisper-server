@@ -82,6 +82,8 @@ Select Parakeet v2 in the menu or pass `model=parakeet-tdt-0.6b-v2`. Parakeet v3
 
 Models are downloaded on first use and cached locally. For the multilingual Nemotron model, pass `language` as an ISO 639-1 code such as `en`, `de`, or `ru`; locale forms such as `de-DE` are also accepted. If omitted, the model uses automatic language selection. The English Nemotron model always transcribes as English.
 
+An optional local [GigaAM v4 RNN-T setup](docs/gigaam.md) adds Russian/English ONNX transcription without changing the default model.
+
 ## Response formats
 
 The server supports multiple response formats:
