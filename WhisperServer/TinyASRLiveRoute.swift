@@ -136,35 +136,6 @@ enum TinyASRLiveRoute {
         )
         let activity = Activity()
         let backlog = Backlog()
-        let overflow: @Sendable () -> Void = {
-            guard backlog.overflow() else { return }
-            continuation.finish()
-            socket.send(#"{"type":"error","code":"overloaded"}"#)
-            socket.close(code: .policyViolation, promise: nil)
-        }
-        let submit: @Sendable (Input) -> Void = { message in
-            let samples: Int
-            if case .audio(let data) = message { samples = data.readableBytes / 2 } else { samples = 0 }
-            guard backlog.add(samples) else { return overflow() }
-            switch continuation.yield(message) {
-            case .enqueued: activity.received()
-            case .dropped: overflow()
-            case .terminated: break
-            @unknown default: break
-            }
-        }
-        // Synchronous callbacks enqueue in wire order without running inference on the event loop.
-        socket.onBinary { _, data in
-            let count = data.readableBytes
-            submit(count > 0 && count <= maxAudioBytes && count.isMultiple(of: 2) ? .audio(data) : .invalid)
-        }
-        socket.onText { _, text in
-            struct Command: Decodable { let type: String }
-            let command = text.utf8.count <= 64
-                ? try? JSONDecoder().decode(Command.self, from: Data(text.utf8)) : nil
-            submit(command?.type == "finish" ? .finish : .invalid)
-        }
-
         let worker = Task(priority: .userInitiated) {
             defer {
                 continuation.finish()
@@ -206,6 +177,37 @@ enum TinyASRLiveRoute {
                 }
             }
         }
+        let overflow: @Sendable () -> Void = {
+            guard backlog.overflow() else { return }
+            // Stop recognition: buffered audio would otherwise keep running and write after the Close frame.
+            worker.cancel()
+            continuation.finish()
+            socket.send(#"{"type":"error","code":"overloaded"}"#)
+            socket.close(code: .policyViolation, promise: nil)
+        }
+        let submit: @Sendable (Input) -> Void = { message in
+            let samples: Int
+            if case .audio(let data) = message { samples = data.readableBytes / 2 } else { samples = 0 }
+            guard backlog.add(samples) else { return overflow() }
+            switch continuation.yield(message) {
+            case .enqueued: activity.received()
+            case .dropped: overflow()
+            case .terminated: break
+            @unknown default: break
+            }
+        }
+        // Synchronous callbacks enqueue in wire order without running inference on the event loop.
+        socket.onBinary { _, data in
+            let count = data.readableBytes
+            submit(count > 0 && count <= maxAudioBytes && count.isMultiple(of: 2) ? .audio(data) : .invalid)
+        }
+        socket.onText { _, text in
+            struct Command: Decodable { let type: String }
+            let command = text.utf8.count <= 64
+                ? try? JSONDecoder().decode(Command.self, from: Data(text.utf8)) : nil
+            submit(command?.type == "finish" ? .finish : .invalid)
+        }
+
         let watchdog = Task {
             // Also covers a connection with no input (including during model loading).
             while !Task.isCancelled {
