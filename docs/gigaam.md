@@ -6,26 +6,31 @@ selected model unless you choose it from the menu. The model will not be downloa
 
 ## Setup
 
-On Apple Silicon, run from this checkout with native arm64 Python 3.12 and Git:
+Open WhisperServer once to create its macOS sandbox container. On Apple Silicon,
+run from this checkout with native arm64 Python 3.12 and Git:
 
 ```sh
 PYTHON=python3.12 bash scripts/setup_gigaam.sh
+bash scripts/setup_gigaam.sh --serve
 ```
 
 Setup installs an isolated Python environment, verifies the upstream checkpoint and
 tokenizers, and exports the 320 ms model to your Application Support directory. It
 needs an internet connection and several GB of free space temporarily. A fresh setup
-retains only the incremental ONNX graphs and the isolated Python environment (~2 GB
+retains only the incremental ONNX graphs and the isolated Python environment (~1.7 GB
 on Apple Silicon). The source checkpoint is temporary. Inference is offline.
+Keep the worker terminal open while using GigaAM. It listens only on a temporary
+loopback port, uses a private capability file, and loads the graphs once. This
+keeps the existing app sandbox enabled.
 Do not put API-facing or untrusted users in charge of the local model directory.
 
 ## Usage
 
 In a build containing this change, `GET /v1/models` will list
-`gigaam-v4-rnnt` once the local installation is present. Pick **GigaAM v4
+`gigaam-v4-rnnt` once the local worker is running. Pick **GigaAM v4
 RNN-T** from **Select Model** to make it the default, or pass the model ID in
 an individual request without changing your selection. Before installation,
-clicking the model opens setup instructions without changing your selection.
+clicking the model opens worker setup instructions without changing your selection.
 
 ```sh
 curl -fsSN http://localhost:12017/v1/audio/transcriptions \
@@ -38,8 +43,8 @@ adding spaces. SSE ends with `event: end`; a failed stream emits `event: error`
 first. Without SSE, streaming JSON is newline-delimited. Omit `stream=true`
 for a single JSON or plain text response. Audio is uploaded first; this endpoint
 does not stream microphone frames over the network. The 320 ms model context is
-not wall-clock latency. This prototype starts a new inference worker on each
-request, so cold-start time is paid on each request.
+not wall-clock latency. Each request starts a new decoder state without loading
+the graphs again.
 
 GigaAM uses bilingual decoding, including when the API request specifies `ru`
 or `en`. Timestamps, prompts, and diarization are not supported. Limits are

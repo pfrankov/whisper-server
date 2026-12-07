@@ -348,21 +348,9 @@ final class VaporServer {
             }
 
             if useSSE { try await write(":ok\n\n") }
-            let (deltas, output) = AsyncThrowingStream<String, Error>.makeStream()
-            let worker = Task {
-                do {
-                    _ = try await GigaAMTranscriptionService.transcribe(audio, installation: installation) { delta in
-                        if case .terminated = output.yield(delta) { throw CancellationError() }
-                    }
-                    output.finish()
-                } catch {
-                    output.finish(throwing: error)
-                }
-            }
-
             var writeFailed = false
             do {
-                for try await delta in deltas {
+                _ = try await GigaAMTranscriptionService.transcribe(audio, installation: installation) { delta in
                     let chunk = format == .json
                         ? (self.jsonString(["text": delta]) ?? "{}") + (useSSE ? "" : "\n")
                         : delta
@@ -374,9 +362,6 @@ final class VaporServer {
                     }
                 }
             } catch {
-                output.finish()
-                worker.cancel()
-                await worker.value
                 if writeFailed || error is CancellationError || Task.isCancelled { throw error }
                 req.logger.warning("GigaAM streaming failed")
                 let message = "GigaAM could not transcribe the audio."
@@ -387,12 +372,6 @@ final class VaporServer {
                     try await write((format == .json ? failure : message) + "\n")
                 }
             }
-            if Task.isCancelled {
-                output.finish()
-                worker.cancel()
-            }
-            await worker.value
-            try Task.checkCancellation()
             if useSSE { try await write("event: end\ndata: \n\n") }
         })
         return Response(status: .ok, headers: buildHeaders(useSSE: useSSE, format: format), body: body)
@@ -636,7 +615,7 @@ final class VaporServer {
                     throw Abort(.badRequest, reason: "GigaAM supports Russian and English.")
                 }
                 guard let installation = GigaAMTranscriptionService.Installation.find() else {
-                    throw Abort(.serviceUnavailable, reason: "GigaAM is not installed. See docs/gigaam.md.")
+                    throw Abort(.serviceUnavailable, reason: "GigaAM worker is not running. See docs/gigaam.md.")
                 }
                 if isStreaming {
                     shouldReleaseQueueOnExit = false
@@ -657,6 +636,8 @@ final class VaporServer {
                     return Response(status: .ok, headers: headers, body: .init(string: body))
                 } catch GigaAMTranscriptionService.Failure.invalidAudio {
                     throw Abort(.badRequest, reason: "GigaAM requires valid audio up to 10 minutes long.")
+                } catch GigaAMTranscriptionService.Failure.workerUnavailable {
+                    throw Abort(.serviceUnavailable, reason: "GigaAM worker is not reachable.")
                 } catch {
                     throw Abort(.internalServerError, reason: "GigaAM inference failed. Check the local installation.")
                 }

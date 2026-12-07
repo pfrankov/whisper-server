@@ -574,7 +574,11 @@ final class MenuBarService: NSObject, ObservableObject, NSMenuDelegate {
 
             PYTHON=python3.12 bash scripts/setup_gigaam.sh
 
-            When setup finishes, choose GigaAM from Select Model.
+            Start the local worker and leave it running:
+
+            bash scripts/setup_gigaam.sh --serve
+
+            Then choose GigaAM from Select Model.
             """
         alert.addButton(withTitle: "OK")
         alert.runModal()
@@ -656,7 +660,7 @@ final class MenuBarService: NSObject, ObservableObject, NSMenuDelegate {
         "nemotron-3.5-asr-streaming-multilingual-0.6b": "0.66",
         "nemotron-labs-unified-asr-0.6b": "2.4",
         TinyASRService.id: "0.04",
-        GigaAMTranscriptionService.modelID: "2.0"
+        GigaAMTranscriptionService.modelID: "1.7"
     ]
 
     static func modelMenuTitle(for modelID: String, fallback: String) -> String {

@@ -2,7 +2,19 @@
 # Install a separate, opt-in inference environment; do not change the app or its defaults.
 set -euo pipefail
 
-root="${GIGAAM_ROOT:-$HOME/Library/Application Support/pfrankov.WhisperServer/Models/GigaAM}"
+here="$(cd "$(dirname "$0")" && pwd)"
+bundle_id=pfrankov.WhisperServer
+container="$HOME/Library/Containers/$bundle_id/Data/Library/Application Support"
+root="${GIGAAM_ROOT:-$container/$bundle_id/Models/GigaAM}"
+
+if [[ "${1:-}" == --serve ]]; then
+  exec "$root/venv/bin/python" -I "$here/gigaam_worker.py" "$root"
+fi
+if [[ -z "${GIGAAM_ROOT:-}" && ! -d "$container" ]]; then
+  echo "Open WhisperServer once before setting up GigaAM." >&2
+  exit 1
+fi
+
 python="${PYTHON:-python3}"
 revision=e9bbf2e773eedd217c6f0d3b89b9728c41332b7d
 
