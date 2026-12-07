@@ -5,11 +5,16 @@ on:
     paths:
       - 'WhisperServer/**'
       - 'WhisperServerTests/**'
+      - 'ThirdParty/TinyASR/**'
+      - 'scripts/build_tinyasr.sh'
+      - 'scripts/prepare_tinyasr_assets.py'
       - 'WhisperServer.xcodeproj/**'
       - 'test_api.sh'
       - 'scripts/test_parakeet_native.py'
       - 'scripts/fixtures/nemotron-ru.txt'
       - 'scripts/package_release.py'
+      - 'scripts/package_corresponding_source.py'
+      - 'docs/distribution-licensing.md'
       - '.github/workflows/parakeet-models.yml'
 
 permissions:
@@ -56,6 +61,11 @@ jobs:
           PY
           bash build-macos-qa.sh 2>&1 | tee "$QA_ROOT/evidence/sdk-build.log"
           shasum -a 256 build-apple/whisper.xcframework/macos-arm64_x86_64/whisper.framework/whisper | tee "$QA_ROOT/evidence/sdk-sha256.txt"
+      - name: Build pinned TinyASR static library
+        shell: bash
+        run: |
+          rustup toolchain install 1.91.1 --profile minimal --target aarch64-apple-darwin
+          bash scripts/build_tinyasr.sh
       - name: Prepare synthetic audio and local build paths
         run: python3 scripts/test_parakeet_native.py prepare
       - name: Native unit and model tests
@@ -87,13 +97,6 @@ jobs:
         run: python3 scripts/package_release.py
       - name: Ordinary extracted signed Release Parakeet API scenarios
         run: python3 scripts/test_parakeet_native.py api Distribution
-      - name: Save verified distribution
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: whisper-distribution-${{ github.event.pull_request.head.sha }}
-          path: ${{ runner.temp }}/parakeet-qa/distribution/
-          if-no-files-found: error
-          retention-days: 30
       - name: Save evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

@@ -86,6 +86,13 @@ final class VaporServer {
 
             // Start without blocking the current thread
             try app.start()
+            Task(priority: .utility) {
+                do {
+                    try await TinyASRService.prepare()
+                } catch {
+                    print("TinyASR preload failed: \(error.localizedDescription)")
+                }
+            }
             DispatchQueue.main.async {
                 self.isRunning = true
                 if hostname == "0.0.0.0" {
@@ -323,6 +330,92 @@ final class VaporServer {
         return paths
     }
 
+    private func tinyASRBatch(
+        upload: URL, language: TinyASRDecoder.Language, format: WhisperSubtitleFormatter.ResponseFormat
+    ) async throws -> Response {
+        let progress = ProgressTracker(modelName: TinyASRService.name)
+        var segments: [WhisperSubtitleFormatter.TranscriptionSegment] = []
+        let duration = try await TinyASRService.transcribe(at: upload, language: language) { piece in
+            segments.append(.init(startTime: piece.start, endTime: piece.end, text: piece.text))
+        }
+        progress.markComplete()
+        let transcript = segments.map(\.text).joined(separator: " ")
+        let output: String
+        switch format {
+        case .text: output = transcript
+        case .srt: output = WhisperTranscriptionService.formatAsSRT(segments: segments)
+        case .vtt: output = WhisperTranscriptionService.formatAsVTT(segments: segments)
+        case .json, .verboseJson:
+            let result = FluidTranscriptionService.TranscriptionResult(
+                text: transcript, segments: segments, duration: duration, speakerSegments: []
+            )
+            let encoded = format == .json
+                ? jsonString(["text": transcript]) : verboseJSON(for: result, includeDiarization: false)
+            guard let encoded else { throw Abort(.internalServerError, reason: "Could not encode TinyASR output") }
+            output = encoded
+        }
+        var headers = HTTPHeaders()
+        headers.add(name: "Content-Type", value: contentType(for: format))
+        return Response(status: .ok, headers: headers, body: .init(string: output))
+    }
+
+    private func tinyASRStream(
+        req: Request, upload: URL, language: TinyASRDecoder.Language,
+        format: WhisperSubtitleFormatter.ResponseFormat, releaseQueue: @escaping () -> Void
+    ) -> Response {
+        let useSSE = supportsSSE(req)
+        let body = Response.Body(managedAsyncStream: { writer in
+            defer {
+                try? FileManager.default.removeItem(at: upload)
+                releaseQueue()
+            }
+            let progress = ProgressTracker(modelName: TinyASRService.name)
+            let allocator = ByteBufferAllocator()
+            var writeFailed = false
+            func write(_ value: String) async throws {
+                var buffer = allocator.buffer(capacity: value.utf8.count)
+                buffer.writeString(value)
+                do {
+                    try await writer.write(.buffer(buffer))
+                } catch {
+                    writeFailed = true
+                    throw error
+                }
+            }
+
+            if useSSE { try await write(":ok\n\n") }
+            var isFirst = true
+            do {
+                _ = try await TinyASRService.transcribe(at: upload, language: language) { piece in
+                    let delta = isFirst ? piece.text : " " + piece.text
+                    isFirst = false
+                    if format == .json {
+                        guard let json = self.jsonString(["text": delta]) else {
+                            throw Abort(.internalServerError, reason: "Could not encode TinyASR output")
+                        }
+                        try await write(self.wrapForSSE(useSSE ? json : json + "\n", enabled: useSSE))
+                    } else {
+                        try await write(self.wrapForSSE(delta, enabled: useSSE))
+                    }
+                }
+                progress.markComplete()
+            } catch {
+                // A disconnected or canceled writer cannot receive error/terminal frames.
+                if writeFailed || error is CancellationError || Task.isCancelled { throw error }
+                req.logger.warning("TinyASR streaming failed")
+                let failure = #"{"error":"TinyASR could not transcribe the audio"}"#
+                if useSSE {
+                    try await write("event: error\n" + self.formatSSEData(failure))
+                } else {
+                    try await write((format == .json ? failure : "TinyASR could not transcribe the audio") + "\n")
+                }
+            }
+
+            if useSSE { try await write("event: end\ndata: \n\n") }
+        })
+        return Response(status: .ok, headers: buildHeaders(useSSE: useSSE, format: format), body: body)
+    }
+
     // MARK: - Routes
     
     private func routes(_ app: Application) throws {
@@ -370,7 +463,13 @@ final class VaporServer {
                 )
             }
 
-            let models = whisperModels + fluidModels
+            let tinyASR = APIModelResource(
+                id: TinyASRService.id, object: "model", ownedBy: "tinyasr", created: 0,
+                provider: ModelManager.Provider.tinyasr.rawValue, name: TinyASRService.name,
+                type: "audio.transcription", aliases: [TinyASRService.alias], supportsStreaming: true,
+                isDefault: currentProvider == .tinyasr
+            )
+            let models = whisperModels + fluidModels + [tinyASR]
             return APIModelListResponse(object: "list", data: models)
         }
 
@@ -435,6 +534,30 @@ final class VaporServer {
             let requestedModelID = whisperReq.model?.trimmingCharacters(in: .whitespacesAndNewlines)
             let normalizedModelID = (requestedModelID?.isEmpty ?? true) ? nil : requestedModelID
             let includeDiarization = (whisperReq.diarize == true)
+
+            let useTinyASR = normalizedModelID.map(TinyASRService.matches)
+                ?? (modelManager.selectedProvider == .tinyasr)
+            if useTinyASR {
+                shouldCleanupTempFileOnExit = true
+                guard let language = TinyASRDecoder.Language.parse(whisperReq.language) else {
+                    throw Abort(.badRequest, reason: "TinyASR supports English, Russian and Ukrainian")
+                }
+                guard !includeDiarization else {
+                    throw Abort(.badRequest, reason: "TinyASR does not support speaker diarization")
+                }
+                if isStreaming {
+                    guard responseFormat == .text || responseFormat == .json else {
+                        throw Abort(.badRequest, reason: "TinyASR streams text and JSON only")
+                    }
+                    shouldCleanupTempFileOnExit = false
+                    shouldReleaseQueueOnExit = false
+                    return tinyASRStream(
+                        req: req, upload: tempFileURL, language: language, format: responseFormat,
+                        releaseQueue: releaseQueue
+                    )
+                }
+                return try await tinyASRBatch(upload: tempFileURL, language: language, format: responseFormat)
+            }
 
             // Resolve Fluid IDs and aliases once, before falling back to the Whisper catalog.
             let requestedFluidModel = normalizedModelID.flatMap { FluidTranscriptionService.modelDescriptor(for: $0) }

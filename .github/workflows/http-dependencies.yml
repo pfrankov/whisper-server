@@ -40,12 +40,21 @@ jobs:
         with:
           persist-credentials: false
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Install pinned Rust toolchain for TinyASR
+        run: rustup toolchain install 1.91.1 --profile minimal --target aarch64-apple-darwin
       - name: Build public native SDK, test app and verify package
         run: bash scripts/build_native_ci.sh
-      - name: Save verified candidate (publication is separate)
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: WhisperServer-candidate
-          path: ${{ runner.temp }}/whisper-artifact/
-          if-no-files-found: error
-          retention-days: 7
+      - name: Rebuild app from clean source archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/whisper-artifact/WhisperServer-source.zip"
+          work="$RUNNER_TEMP/whisper-source-rebuild"
+          python3 scripts/rebuild_from_source.py "$archive" "$work" --build
+          rebuilt="$work/DerivedData/Build/Products/Release/WhisperServer.app"
+          original="$RUNNER_TEMP/whisper-build/Build/Products/Release/WhisperServer.app"
+          test "$(lipo -archs "$rebuilt/Contents/MacOS/WhisperServer")" = arm64
+          for key in CFBundleIdentifier CFBundleShortVersionString CFBundleVersion; do
+            test "$(/usr/libexec/PlistBuddy -c "Print :$key" "$rebuilt/Contents/Info.plist")" = "$(/usr/libexec/PlistBuddy -c "Print :$key" "$original/Contents/Info.plist")"
+          done
+          python3 scripts/prepare_tinyasr_assets.py "$rebuilt/Contents/Resources/TinyASRModels" --verify-only
