@@ -1,6 +1,7 @@
 """Opt-in local GigaAM worker; one set of ONNX sessions, fresh state per request."""
 
 import fcntl
+import hmac
 import json
 import os
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -19,6 +20,11 @@ MAX_AUDIO_BYTES = 600 * 16000 * 4
 
 
 def make_handler(token, config, sessions):
+    key = token.encode("ascii")
+
+    def mac(purpose, nonce):
+        return hmac.digest(key, purpose + nonce, "sha256")
+
     class Handler(BaseHTTPRequestHandler):
         def setup(self):
             self.request.settimeout(15)
@@ -27,12 +33,39 @@ def make_handler(token, config, sessions):
         def log_message(self, *_):
             pass
 
+        def nonce(self):
+            values = self.headers.get_all("X-GigaAM-Nonce", [])
+            if len(values) != 1:
+                return None
+            value = values[0].encode("latin-1")
+            if len(value) != 64 or any(byte not in b"0123456789abcdef" for byte in value):
+                return None
+            return value
+
+        def do_GET(self):
+            if self.path != "/proof":
+                self.send_error(404)
+                return
+            nonce = self.nonce()
+            if nonce is None:
+                self.send_error(400)
+                return
+            proof = mac(b"proof:", nonce)
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(len(proof)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(proof)
+
         def do_POST(self):
             if self.path != "/transcribe":
                 self.send_error(404)
                 return
+            nonce = self.nonce()
             auth = self.headers.get("Authorization", "").encode("latin-1")
-            if not secrets.compare_digest(auth, b"Bearer " + token.encode("ascii")):
+            if nonce is None or not secrets.compare_digest(
+                    auth, b"GigaAM " + mac(b"transcribe:", nonce).hex().encode("ascii")):
                 self.send_error(401)
                 return
             lengths = self.headers.get_all("Content-Length", [])

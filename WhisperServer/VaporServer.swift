@@ -551,12 +551,6 @@ final class VaporServer {
             let whisperReq = try req.content.decode(WhisperRequest.self)
             let requestedModelID = whisperReq.model?.trimmingCharacters(in: .whitespacesAndNewlines)
             let normalizedModelID = (requestedModelID?.isEmpty ?? true) ? nil : requestedModelID
-            let isGigaAM = normalizedModelID?.lowercased() == GigaAMTranscriptionService.modelID
-                || (normalizedModelID == nil && modelManager.selectedProvider == .gigaam)
-            if isGigaAM, whisperReq.file.data.readableBytes > GigaAMTranscriptionService.maximumUploadBytes {
-                throw Abort(.payloadTooLarge, reason: "GigaAM supports uploads up to 32 MiB.")
-            }
-
             await self.transcriptionQueue.waitTurn()
             var queueReleased = false
             let releaseQueue: () -> Void = {
@@ -573,6 +567,14 @@ final class VaporServer {
                 }
             }
             
+            // Capture the implicit provider once after acquiring the request's queue turn.
+            let selectedProvider = modelManager.selectedProvider
+            let isGigaAM = normalizedModelID?.lowercased() == GigaAMTranscriptionService.modelID
+                || (normalizedModelID == nil && selectedProvider == .gigaam)
+            if isGigaAM, whisperReq.file.data.readableBytes > GigaAMTranscriptionService.maximumUploadBytes {
+                throw Abort(.payloadTooLarge, reason: "GigaAM supports uploads up to 32 MiB.")
+            }
+
             // Generate a temporary file path
             let tempDir = FileManager.default.temporaryDirectory
             let fileName = whisperReq.file.filename
@@ -646,7 +648,7 @@ final class VaporServer {
             let includeDiarization = (whisperReq.diarize == true)
 
             let useTinyASR = normalizedModelID.map(TinyASRService.matches)
-                ?? (modelManager.selectedProvider == .tinyasr)
+                ?? (selectedProvider == .tinyasr)
             if useTinyASR {
                 shouldCleanupTempFileOnExit = true
                 guard let language = TinyASRDecoder.Language.parse(whisperReq.language) else {
@@ -691,7 +693,7 @@ final class VaporServer {
                 provider = .fluid
                 fluidModelDescriptor = descriptor
             } else if normalizedModelID == nil,
-                      modelManager.selectedProvider == .fluid {
+                      selectedProvider == .fluid {
                 provider = .fluid
             } else {
                 provider = .whisper
