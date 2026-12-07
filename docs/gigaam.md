@@ -51,3 +51,12 @@ or `en`. Timestamps, prompts, and diarization are not supported. Limits are
 32 MiB and 10 minutes per clip.
 
 Check both response modes with `python3 scripts/test_gigaam_api.py speech.wav`.
+
+
+## Live microphone clients
+
+Start the local worker, then connect to
+`ws://localhost:12017/v1/audio/transcriptions/live?model=gigaam-v4-rnnt`.
+The worker maintains decoder state while PCM frames arrive and flushes the
+tail when the client finishes. Read the [live WebSocket protocol](../README.md#live-audio-input)
+for the PCM format and transcript snapshot events.

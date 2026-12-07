@@ -12,6 +12,12 @@ enum GigaAMTranscriptionService {
     struct Installation: Decodable, Equatable {
         let port: UInt16
         let token: String
+        let livePort: UInt16?
+
+        private enum CodingKeys: String, CodingKey {
+            case port, token
+            case livePort = "live_port"
+        }
 
         static func find() -> Self? {
             guard let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
@@ -24,6 +30,7 @@ enum GigaAMTranscriptionService {
                   let data = try? Data(contentsOf: descriptor), data.count <= 1024,
                   let worker = try? JSONDecoder().decode(Self.self, from: data),
                   worker.port >= 1024, worker.token.utf8.count == 64,
+                  worker.livePort.map({ $0 >= 1024 && $0 != worker.port }) ?? true,
                   worker.token.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) })
             else { return nil }
             return worker

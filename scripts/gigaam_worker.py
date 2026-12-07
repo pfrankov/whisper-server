@@ -8,8 +8,12 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 import secrets
 import signal
+from socketserver import StreamRequestHandler, TCPServer, ThreadingMixIn
+import struct
 import sys
 import tempfile
+from threading import BoundedSemaphore, Thread
+import time
 
 import numpy as np
 import torch
@@ -116,6 +120,105 @@ def make_handler(token, config, sessions):
     return Handler
 
 
+class LiveServer(ThreadingMixIn, TCPServer):
+    """Admit at most one live decoder so held sockets cannot accumulate inference state."""
+
+    daemon_threads = True
+    request_queue_size = 2
+
+    def __init__(self, address, handler):
+        self.slot = BoundedSemaphore(1)
+        super().__init__(address, handler)
+
+    def process_request(self, request, address):
+        if not self.slot.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, address)
+        except BaseException:
+            self.slot.release()
+            raise
+
+    def process_request_thread(self, request, address):
+        try:
+            super().process_request_thread(request, address)
+        finally:
+            self.slot.release()
+
+
+def make_live_handler(token, config, sessions):
+    class Handler(StreamRequestHandler):
+        def handle(self):
+            idle_timeout = 3
+            deadline = time.monotonic() + 630
+
+            def read(count):
+                self.request.settimeout(max(0.001, min(idle_timeout, deadline - time.monotonic())))
+                data = self.rfile.read(count)
+                if len(data) != count:
+                    raise EOFError
+                return data
+
+            def send(record):
+                data = json.dumps(record, ensure_ascii=True).encode("ascii")
+                if len(data) > 65536:
+                    raise ValueError("Transcript update exceeds the frame limit")
+                self.wfile.write(struct.pack("<I", len(data)) + data)
+
+            try:
+                key = token.encode("ascii")
+                client_nonce = read(32)
+                server_nonce = secrets.token_bytes(32)
+                nonces = client_nonce + server_nonce
+                server_proof = hmac.digest(key, b"gigaam-live-v1/server\0" + nonces, "sha256")
+                self.wfile.write(server_nonce + server_proof)
+                client_proof = hmac.digest(key, b"gigaam-live-v1/client\0" + nonces, "sha256")
+                if not secrets.compare_digest(read(32), client_proof):
+                    return
+            except (OSError, EOFError):
+                return
+
+            # Let the public WebSocket enforce its own 20-second idle deadline first.
+            idle_timeout = 25
+            try:
+                recognizer = OnnxGigaAMStreaming(config, sessions, future_context_ms=320)
+                send({"ready": True})
+                pending = bytearray()
+                received = 0
+
+                def recognize(packet):
+                    audio = torch.from_numpy(np.frombuffer(packet, dtype="<f4").copy())
+                    return recognizer.transcribe_partial(audio)["e2e"].text
+
+                while time.monotonic() < deadline:
+                    size, = struct.unpack("<I", read(4))
+                    if size == 0:
+                        tail = recognize(pending) if pending else ""
+                        tail += recognizer.flush()["e2e"].text
+                        send({"text": tail, "end": True})
+                        return
+                    received += size
+                    if size > PACKET_BYTES or size % 4 or received > MAX_AUDIO_BYTES:
+                        raise ValueError("Invalid live PCM frame")
+                    pending.extend(read(size))
+                    text = ""
+                    if len(pending) >= PACKET_BYTES:
+                        text = recognize(pending[:PACKET_BYTES])
+                        del pending[:PACKET_BYTES]
+                    send({"text": text})
+            except (EOFError, OSError):
+                return
+            except Exception:
+                print("GigaAM could not finish a live session.", file=sys.stderr, flush=True)
+                try:
+                    send({"error": True})
+                except OSError:
+                    pass
+
+    return Handler
+
+
 def main():
     os.umask(0o077)
     root = Path(sys.argv[1])
@@ -139,12 +242,16 @@ def main():
 
         signal.signal(signal.SIGTERM, stop)
         signal.signal(signal.SIGINT, stop)
-        with HTTPServer(("127.0.0.1", 0), make_handler(token, config, sessions)) as server:
+        with (
+            HTTPServer(("127.0.0.1", 0), make_handler(token, config, sessions)) as server,
+            LiveServer(("127.0.0.1", 0), make_live_handler(token, config, sessions)) as live,
+        ):
+            Thread(target=live.serve_forever, daemon=True).start()
             try:
                 with tempfile.NamedTemporaryFile(mode="w", dir=root, delete=False) as record:
                     path = Path(record.name)
                     try:
-                        json.dump({"port": server.server_port, "token": token}, record)
+                        json.dump({"port": server.server_port, "live_port": live.server_address[1], "token": token}, record)
                         record.flush()
                         path.replace(descriptor)
                     finally:
@@ -153,6 +260,7 @@ def main():
                 server.serve_forever()
             finally:
                 descriptor.unlink(missing_ok=True)
+                live.shutdown()
 
 
 if __name__ == "__main__":
