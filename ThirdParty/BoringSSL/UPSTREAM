@@ -1,0 +1,4 @@
+https://github.com/google/boringssl
+8eb25be6fa18d475291122887a7bccd3762ff236 (in swift-nio-ssl)
+0226f30467f540a3f62ef48d453f93927da199b6 (in swift-crypto)
+Their upstream LICENSE files are byte-identical.

@@ -151,7 +151,7 @@ final class ModelObserver: ObservableObject {
                 return
             }
 
-            if self.modelManager.selectedProvider == .fluid {
+            if self.modelManager.selectedProvider != .whisper {
                 self.menuBarService?.updateMetalStatus(isActive: false)
                 self.menuBarService?.hideDownloadProgress()
                 if self.serverCoordinator?.isRunning == false {

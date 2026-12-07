@@ -442,6 +442,7 @@ final class MenuBarService: ObservableObject {
             return modelManager.selectedFluidModelDescriptor.displayName
         }
 
+        if modelManager.selectedProvider == .tinyasr { return TinyASRService.name }
         return modelManager.selectedModelName ?? "Selected model"
     }
 
@@ -495,6 +496,10 @@ final class MenuBarService: ObservableObject {
                 && modelManager.selectedFluidModelDescriptor.id == descriptor.id) ? .on : .off
             submenu.addItem(fluidItem)
         }
+        let tinyASRItem = NSMenuItem(title: TinyASRService.name, action: #selector(selectTinyASR), keyEquivalent: "")
+        tinyASRItem.target = self
+        tinyASRItem.state = modelManager.selectedProvider == .tinyasr ? .on : .off
+        submenu.addItem(tinyASRItem)
         submenu.addItem(NSMenuItem.separator())
 
         if modelManager.availableModels.isEmpty {
@@ -683,6 +688,14 @@ final class MenuBarService: ObservableObject {
         print("🔄 Switching engine to FluidAudio model \(modelID)")
         serverCoordinator?.stopServer()
         modelManager.selectFluidModel(id: modelID)
+        refreshModelSelectionMenu()
+        serverCoordinator?.restartServer()
+    }
+
+    @objc private func selectTinyASR() {
+        guard modelManager.selectedProvider != .tinyasr else { return }
+        serverCoordinator?.stopServer()
+        modelManager.selectProvider(.tinyasr)
         refreshModelSelectionMenu()
         serverCoordinator?.restartServer()
     }
