@@ -473,6 +473,8 @@ final class VaporServer {
             return APIModelListResponse(object: "list", data: models)
         }
 
+        TinyASRLiveRoute.register(on: app)
+
         app.post("v1", "audio", "transcriptions") { [self] req async throws -> Response in
             
             struct WhisperRequest: Content {

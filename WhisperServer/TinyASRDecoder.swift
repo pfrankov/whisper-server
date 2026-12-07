@@ -71,6 +71,47 @@ final class TinyASRDecoder: @unchecked Sendable {
 
     deinit { tinyasr_free(model) }
 
+    /// One native session per connection; only the connection's worker calls it.
+    final class LiveSession: @unchecked Sendable {
+        private let owner: TinyASRDecoder
+        private let state: OpaquePointer
+
+        fileprivate init(decoder: TinyASRDecoder, language: Language) throws {
+            let session = language == .auto
+                ? tinyasr_session_new(decoder.model, nil, nil, nil, 0)
+                : language.rawValue.withCString { tinyasr_session_new(decoder.model, $0, nil, nil, 0) }
+            guard let session else { throw Failure.invalidAudio }
+            owner = decoder
+            state = session
+        }
+
+        deinit {
+            tinyasr_session_free(state)
+            withExtendedLifetime(owner) {}
+        }
+
+        func push(_ samples: [Float]) throws -> String {
+            try samples.withUnsafeBufferPointer {
+                try events(tinyasr_session_push(state, $0.baseAddress, $0.count))
+            }
+        }
+
+        func finish() throws -> String {
+            try events(tinyasr_session_finish(state))
+        }
+
+        private func events(_ raw: UnsafePointer<CChar>?) throws -> String {
+            // The result is borrowed until the next call; copy it on this worker.
+            guard let raw, let result = String(validatingUTF8: raw),
+                  result.first == "[", result.last == "]" else { throw Failure.invalidResponse }
+            return result
+        }
+    }
+
+    func liveSession(language: Language) throws -> LiveSession {
+        try LiveSession(decoder: self, language: language)
+    }
+
     /// Calls `emit` once for each committed piece, never for a revisable hypothesis.
     func decode(
         _ samples: [Float], language: Language, beam: UInt32 = 0, emit: (Piece) async throws -> Void
