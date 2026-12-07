@@ -89,6 +89,9 @@ uncompressed resources). TinyASR works offline on first use and preloads in the 
 Omit `language` for automatic selection, or choose `en`, `ru`, or `uk` for the fastest recognition.
 TinyASR supports all batch formats and text/JSON streaming, without speaker diarization.
 
+It emits committed text pieces after the upload, not revisable live microphone hypotheses.
+Selecting a model is optional; existing selections and defaults are unchanged.
+
 #### Live audio input (TinyASR)
 
 Connect to `ws://localhost:12017/v1/audio/transcriptions/live?language=en`.
@@ -110,11 +113,10 @@ directions at the same time. It uses the bundled TinyASR model and supports
 The existing LAN API-key requirement also applies at upgrade. Direct browser
 connections must be from the same loopback origin. For a web client hosted
 elsewhere, use an authenticated same-origin gateway, not an API key in the URL.
-The server bounds sessions, frame size, pending audio, and idle time; recordings
-are limited to 10 minutes per connection. The multipart API is unchanged.
-
-It emits committed text pieces after the upload, not revisable live microphone hypotheses.
-Selecting a model is optional; existing selections and defaults are unchanged.
+Limits: 4 live sessions at a time, 8 KiB per binary message (an even number of bytes),
+10 s of audio waiting for recognition, 20 s without client messages, and 10 minutes of
+audio per connection. Exceeding one closes the socket, after an `error` message
+(`busy`, `overloaded`, `audio_limit`) where possible. The multipart API is unchanged.
 
 ## Response formats
 

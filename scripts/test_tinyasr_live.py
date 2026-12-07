@@ -78,13 +78,39 @@ class Client:
         self.close()
 
 
+def check_overload(base):
+    """A burst far above real time must fill the 10 s backlog and end with an error frame."""
+    payload = os.urandom(8192)  # Noise, so voice activity detection cannot make recognition instant.
+    # One masked binary frame (a zero mask key leaves the payload as is); 200 of them are ~51 s of audio.
+    frame = bytes([0x82, 0x80 | 126]) + struct.pack("!H", len(payload)) + bytes(4) + payload
+    with Client(base) as client:
+        assert client.receive()["type"] == "ready"
+        try:
+            client.socket.sendall(frame * 200)
+        except OSError:
+            pass  # The server may already have stopped reading.
+        while (message := client.receive())["type"] == "transcript":
+            pass
+        assert message == {"type": "error", "code": "overloaded"}, message
+
+
 def check_live(base, fixture):
-    with Client(base, query="language=ja", status=400), Client(base, origin="https://example.test", status=403):
+    host = urllib.parse.urlsplit(base)
+    for origin in ("https://example.test", "null", f"http://localhost.example.test:{host.port}",
+                   f"{host.scheme}://{host.hostname}:{host.port + 1}"):
+        with Client(base, origin=origin, status=403):
+            pass
+    with Client(base, query="language=ja", status=400):
         pass
+    with Client(base) as odd:
+        assert odd.receive()["type"] == "ready"
+        odd.send(2, b"\x00\x00\x00")
+        assert odd.receive() == {"type": "error", "code": "invalid_message"}
     with Client(base) as bad:
         assert bad.receive()["type"] == "ready"
         bad.send(1, b'{"type":"unknown"}')
         assert bad.receive() == {"type": "error", "code": "invalid_message"}
+    check_overload(base)
 
     with wave.open(str(fixture)) as wav:
         assert (wav.getframerate(), wav.getnchannels(), wav.getsampwidth()) == (16000, 1, 2)
