@@ -2,20 +2,21 @@ import Foundation
 import AVFoundation
 import FluidAudio
 
-/// Transcription with NVIDIA Nemotron streaming ASR models (CoreML, via FluidAudio).
-///
-/// Nemotron is a cache-aware streaming model: audio is fed in fixed chunks and the
-/// encoder carries state between them. For the batch HTTP endpoint we feed the whole
-/// decoded file through the streaming manager and collect the final transcript.
+/// Transcription with NVIDIA Nemotron Core ML models via FluidAudio.
+/// The older models use cache-aware streaming managers for uploaded audio.
+/// Unified has a full-context batch encoder and a distinct incremental encoder.
 struct NemotronTranscriptionService {
     typealias TranscriptionResult = FluidTranscriptionService.TranscriptionResult
 
-    enum Variant: String {
+    enum Variant: String, CaseIterable {
         case english
         case multilingual
+        case unified
     }
 
-    /// Chunk tier used for both variants. 2240 ms is FluidAudio's recommended
+    static let unifiedModelID = "nemotron-labs-unified-asr-0.6b"
+
+    /// Chunk tier used for the two legacy streaming variants. 2240 ms is FluidAudio's recommended
     /// default: highest throughput at no accuracy cost vs the smaller tiers.
     private static let chunkMs = 2240
     private static let sampleRate = 16_000
@@ -26,9 +27,30 @@ struct NemotronTranscriptionService {
 
     static func variant(forModelID id: String) -> Variant? {
         let normalized = id.lowercased()
+        if normalized == unifiedModelID { return .unified }
         if normalized.contains("multilingual") || normalized.contains("3.5") { return .multilingual }
         if normalized.contains("nemotron") { return .english }
         return nil
+    }
+
+    /// The checkpoint uses ISO codes; accept the same locale spellings as the HTTP API.
+    static func unifiedLanguage(_ language: String?) -> NemotronUnifiedLanguage? {
+        let code = language?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        guard !code.isEmpty else { return .auto }
+        let locale = code.replacingOccurrences(of: "_", with: "-")
+        guard let primary = locale.split(separator: "-", omittingEmptySubsequences: false).first,
+              !primary.isEmpty else { return nil }
+        return NemotronUnifiedLanguage(rawValue: String(primary))
+    }
+
+    private static func makeUnifiedManager(language: NemotronUnifiedLanguage) -> UnifiedAsrManager {
+        UnifiedAsrManager(config: UnifiedConfig(family: .nemotronMultilingual(language)), encoderPrecision: .fp16)
+    }
+
+    static func prepareUnifiedModel() async throws {
+        let manager = makeUnifiedManager(language: .auto)
+        try await manager.loadModels(to: cacheBaseDirectory())
+        await manager.cleanup()
     }
 
     /// Base directory that FluidAudio managers append their repo folder to.
@@ -52,6 +74,8 @@ struct NemotronTranscriptionService {
         case .multilingual:
             return base.appendingPathComponent(
                 Repo.nemotronMultilingual.folderName, isDirectory: true)
+        case .unified:
+            return base.appendingPathComponent(Repo.nemotronUnified.folderName, isDirectory: true)
         }
     }
 
@@ -90,6 +114,9 @@ struct NemotronTranscriptionService {
                 (text, timings) = try await transcribeEnglish(samples: samples)
             case .multilingual:
                 (text, timings) = try await transcribeMultilingual(samples: samples, language: language)
+            case .unified:
+                guard let language = unifiedLanguage(language) else { return nil }
+                (text, timings) = try await transcribeUnified(samples: samples, language: language)
             }
 
             let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -121,6 +148,92 @@ struct NemotronTranscriptionService {
     }
 
     // MARK: - Variant runners
+
+    /// Full-context inference for batch requests and requests that require speaker attribution.
+    private static func transcribeUnified(
+        samples: [Float], language: NemotronUnifiedLanguage
+    ) async throws -> (String, [TokenTiming]) {
+        let manager = makeUnifiedManager(language: language)
+        do {
+            try await manager.loadModels(to: cacheBaseDirectory())
+            let result = try await manager.transcribeWithTimings(samples)
+            await manager.cleanup()
+            return (result.text, result.tokenTimings)
+        } catch {
+            await manager.cleanup()
+            throw error
+        }
+    }
+
+    /// Incremental text from the Unified streaming encoder after HTTP file upload.
+    /// The Core ML export uses 5.6s left, 160ms chunk and 400ms right context.
+    static func streamUnified(
+        at audioURL: URL, language requestedLanguage: String?, onDelta: (String) -> Void
+    ) async -> Bool {
+        guard let language = unifiedLanguage(requestedLanguage),
+              let samples = WhisperAudioConverter.convertToWhisperFormat(from: audioURL),
+              !samples.isEmpty else { return false }
+
+        let config = UnifiedConfig(chunkFrames: 2, rightFrames: 5, family: .nemotronMultilingual(language))
+        let manager = StreamingUnifiedAsrManager(config: config, encoderPrecision: .fp16)
+        do {
+            try await manager.loadModels(to: cacheBaseDirectory())
+            var emitted = ""
+            func emitNewText(_ snapshot: String) throws {
+                let previous = emitted.utf8
+                guard snapshot.utf8.starts(with: previous) else {
+                    throw NemotronServiceError.nonMonotonicStream
+                }
+                let delta = String(decoding: snapshot.utf8.dropFirst(previous.count), as: UTF8.self)
+                if !delta.isEmpty { onDelta(delta) }
+                emitted = snapshot
+            }
+            let feedSize = config.chunkSamples
+            func decode() async throws {
+                for start in stride(from: 0, to: samples.count, by: feedSize) {
+                    try Task.checkCancellation()
+                    let slice = samples[start..<min(start + feedSize, samples.count)]
+                    guard let buffer = makePCMBuffer(from: slice) else {
+                        throw NemotronServiceError.bufferAllocationFailed
+                    }
+                    try await manager.appendAudio(buffer)
+                    try await manager.processBufferedAudio()
+                    try emitNewText(await manager.getPartialTranscript())
+                    _ = await manager.consumeTokenTimings()
+                }
+                try emitNewText(try await manager.finish())
+            }
+
+            try await decode()
+            // Retry an empty decode with a one-chunk shift. Do not retry
+            // after sending any text or for an all-zero upload.
+            if emitted.isEmpty && samples.contains(where: { $0 != 0 }) {
+                try Task.checkCancellation()
+                try await manager.reset()
+                let preroll = [Float](repeating: 0, count: feedSize)
+                guard let buffer = makePCMBuffer(from: preroll[...]) else {
+                    throw NemotronServiceError.bufferAllocationFailed
+                }
+                try await manager.appendAudio(buffer)
+                try await decode()
+            }
+            await manager.cleanup()
+            if emitted.isEmpty {
+                logUnifiedStreamingFailure("no text emitted")
+                return false
+            }
+            return true
+        } catch {
+            await manager.cleanup()
+            logUnifiedStreamingFailure(String(describing: error))
+            return false
+        }
+    }
+
+    private static func logUnifiedStreamingFailure(_ reason: String) {
+        let message = "Nemotron Unified streaming failed: \(reason)\n"
+        try? FileHandle.standardError.write(contentsOf: Data(message.utf8))
+    }
 
     private static func transcribeEnglish(samples: [Float]) async throws -> (String, [TokenTiming]) {
         let manager = StreamingNemotronAsrManager(requestedChunkSize: .ms2240)
@@ -257,5 +370,6 @@ struct NemotronTranscriptionService {
 
     enum NemotronServiceError: Error {
         case bufferAllocationFailed
+        case nonMonotonicStream
     }
 }

@@ -14,7 +14,9 @@ PYTHON=python3.12 bash scripts/setup_gigaam.sh
 
 Setup installs an isolated Python environment, verifies the upstream checkpoint and
 tokenizers, and exports the 320 ms model to your Application Support directory. It
-needs an internet connection and several GB of free space. Inference is offline.
+needs an internet connection and several GB of free space temporarily. A fresh setup
+retains only the incremental ONNX graphs and the isolated Python environment (~2 GB
+on Apple Silicon). The source checkpoint is temporary. Inference is offline.
 Do not put API-facing or untrusted users in charge of the local model directory.
 
 ## Usage

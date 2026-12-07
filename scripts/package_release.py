@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import re
 import subprocess
 
 root = Path(os.environ['QA_ROOT'])
@@ -23,12 +24,34 @@ def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+
+def expected_app_version():
+    project = Path('WhisperServer.xcodeproj/project.pbxproj').read_text()
+    settings = [
+        block for block in re.findall(r'buildSettings = \{[^}]+\};', project)
+        if 'PRODUCT_BUNDLE_IDENTIFIER = pfrankov.WhisperServer;' in block
+    ]
+    versions = {re.search(r'\bMARKETING_VERSION = ([^;]+);', block).group(1).strip() for block in settings}
+    builds = {re.search(r'\bCURRENT_PROJECT_VERSION = ([^;]+);', block).group(1).strip() for block in settings}
+    assert len(versions) == len(builds) == 1, 'Inconsistent app versions in project.pbxproj'
+    version = next(iter(versions))
+    build = next(iter(builds))
+    source_info = plistlib.loads(Path('WhisperServer/Info.plist').read_bytes())
+    assert source_info['CFBundleVersion'] == build, 'Source plist and project build numbers differ'
+    return version, build
+
+
+expected_version, expected_build = expected_app_version()
+
+
 def inspect(bundle):
+    run('python3', 'scripts/prepare_tinyasr_assets.py',
+        str(bundle / 'Contents/Resources/TinyASRModels'), '--verify-only')
     run('codesign', '--verify', '--deep', '--strict', str(bundle))
     info = plistlib.loads((bundle / 'Contents/Info.plist').read_bytes())
     assert info['CFBundleIdentifier'] == 'pfrankov.WhisperServer'
-    assert info['CFBundleShortVersionString'] == '2.10.1'
-    assert info['CFBundleVersion'] == '12'
+    assert info['CFBundleShortVersionString'] == expected_version
+    assert info['CFBundleVersion'] == expected_build
     assert info['LSMinimumSystemVersion'] == '14.6'
     executable = bundle / 'Contents/MacOS/WhisperServer'
     framework = bundle / 'Contents/Frameworks/whisper.framework/whisper'
@@ -41,6 +64,12 @@ def inspect(bundle):
     return {'info': info, 'entitlements': plistlib.loads(actual),
             'executable_sha256': digest(executable), 'whisper_framework_sha256': digest(framework)}
 
+
+source_archive = Path(run(
+    'python3', 'scripts/package_corresponding_source.py', '--app', str(app), '--output', str(output),
+    '--swift-checkouts', str(root / 'DerivedData/SourcePackages/checkouts'),
+    '--whisper', str(root / 'whisper.cpp'), '--whisper-revision', os.environ['WHISPER_REVISION']
+).decode().strip())
 
 # Sign nested code first; the app alone receives its existing Release entitlements.
 run('codesign', '--force', '--sign', '-', str(app / 'Contents/Frameworks/whisper.framework'))
@@ -66,9 +95,10 @@ assert all(pin['state']['revision'] in actual for pin in pins), 'Resolved packag
 revision = run('git', '-C', str(root / 'whisper.cpp'), 'rev-parse', 'HEAD').decode().strip()
 assert revision == os.environ['WHISPER_REVISION']
 proof = dict(before, app_commit=run('git', 'rev-parse', 'HEAD').decode().strip(),
-             whisper_cpp_revision=revision, packages=pins, archive_sha256=digest(archive),
+             whisper_cpp_revision=revision, packages=pins, archive_sha256=digest(archive), source_archive_sha256=digest(source_archive),
              signing='ad-hoc; not notarized', architecture='arm64',
              validation='Extracted signature, entitlements, metadata and file hashes verified; API QA runs next.')
 (output / 'build-provenance.json').write_text(json.dumps(proof, indent=2) + '\n')
-(output / 'SHA256SUMS').write_text(digest(archive) + '  WhisperServer.zip\n')
+(output / 'SHA256SUMS').write_text(digest(archive) + '  WhisperServer.zip\n' +
+                                 digest(source_archive) + '  WhisperServer-source.zip\n')
 print(json.dumps(proof, indent=2))

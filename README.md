@@ -73,6 +73,8 @@ curl -X POST http://localhost:12017/v1/audio/transcriptions \
 | `parakeet-tdt-0.6b-v2` | English | English-only batch transcription and diarization |
 | `nemotron-speech-streaming-en-0.6b` | English | Low-latency streaming |
 | `nemotron-3.5-asr-streaming-multilingual-0.6b` | Multilingual | Low-latency multilingual streaming |
+| `nemotron-labs-unified-asr-0.6b` | 25 European languages | Batch and incremental Core ML transcription (including Russian) |
+| `tinyasr-en-ru-uk` | English, Russian, Ukrainian | Compact CPU model with incremental committed text |
 | `tiny-q5_1` | Multilingual | Fast Whisper transcription |
 | `large-v3-turbo-q5_0` | Multilingual | Balanced Whisper quality and speed |
 | `medium-q5_0` | Multilingual | Higher-quality Whisper transcription |
@@ -82,6 +84,41 @@ Select Parakeet v2 in the menu or pass `model=parakeet-tdt-0.6b-v2`. Parakeet v3
 Models are downloaded on first use and cached locally. For the multilingual Nemotron model, pass `language` as an ISO 639-1 code such as `en`, `de`, or `ru`; locale forms such as `de-DE` are also accepted. If omitted, the model uses automatic language selection. The English Nemotron model always transcribes as English.
 
 An optional local [GigaAM v4 RNN-T setup](docs/gigaam.md) adds Russian/English ONNX transcription without changing the default model.
+
+Select TinyASR in the menu or pass `model=tinyasr-en-ru-uk` (`tinyasr` is an alias).
+The engine and verified English, Russian and Ukrainian models ship inside the app (~39 MiB of
+uncompressed resources). TinyASR works offline on first use and preloads in the background.
+Omit `language` for automatic selection, or choose `en`, `ru`, or `uk` for the fastest recognition.
+TinyASR supports all batch formats and text/JSON streaming, without speaker diarization.
+
+It emits committed text pieces after the upload, not revisable live microphone hypotheses.
+Selecting a model is optional; existing selections and defaults are unchanged.
+
+#### Live audio input (TinyASR)
+
+Connect to `ws://localhost:12017/v1/audio/transcriptions/live?language=en`.
+Unlike the multipart endpoint, this WebSocket carries audio and text in both
+directions at the same time. It uses the bundled TinyASR model and supports
+`en`, `ru`, `uk`, and `auto`.
+
+1. Wait for the `ready` message. Send raw **16 kHz mono signed 16-bit little-endian PCM**
+   as binary messages (no WAV header). Use 20–100 ms per message at capture speed.
+2. While sending audio, read `{"type":"transcript","events":[…]}` messages.
+   Append the words from each `commit`. Replace the previous draft with the
+   concatenation of `open` and `tail` from each `partial`. Word times are in seconds
+   from the beginning of the audio. Optional `language` and `eou` events provide
+   additional information.
+3. When capture stops, send the text message `{"type":"finish"}`. Keep reading
+   until `{"type":"end"}`; any final commits come first. On `error` or disconnect,
+   open a new connection to start a new session.
+
+The existing LAN API-key requirement also applies at upgrade. Direct browser
+connections must be from the same loopback origin. For a web client hosted
+elsewhere, use an authenticated same-origin gateway, not an API key in the URL.
+Limits: 4 live sessions at a time, 8 KiB per binary message (an even number of bytes),
+10 s of audio waiting for recognition, 20 s without client messages, and 10 minutes of
+audio per connection. Exceeding one closes the socket, after an `error` message
+(`busy`, `overloaded`, `audio_limit`) where possible. The multipart API is unchanged.
 
 ## Response formats
 
@@ -187,6 +224,20 @@ curl -X POST http://localhost:12017/v1/audio/transcriptions \
   --no-buffer
 ```
 
+### Nemotron Labs Unified ASR
+
+Nemotron Labs Unified ASR is a separate selection under **Select Model**. It supports
+`language=ru` (or `ru-RU`) and auto-detection when omitted. The first use downloads
+the Core ML models for the chosen mode. Batch requests use the full-context encoder.
+`stream=true` uses the streaming encoder (160 ms chunk plus 400 ms right context)
+and emits incremental text after the file upload; it does not accept live microphone
+input. When diarization is requested, the API returns a single final result.
+
+```sh
+curl -fsS http://localhost:12017/v1/audio/transcriptions \
+  -F file=@speech.wav -F model=nemotron-labs-unified-asr-0.6b -F language=ru
+```
+
 ## FluidAudio diarization
 
 Add speaker labels (who is talking) when you use the FluidAudio provider. Diarization is off by default to stay compatible with the OpenAI Whisper API.
@@ -267,15 +318,24 @@ git clone https://github.com/pfrankov/whisper-server.git
 cd whisper-server
 ```
 
-2. Open the project in Xcode.
+2. Build the vendored TinyASR static library and stage the bundled models for Apple Silicon:
+```bash
+rustup toolchain install 1.91.1 --profile minimal --target aarch64-apple-darwin
+bash scripts/build_tinyasr.sh
+```
+   To build without network, set `TINYASR_ASSETS_DIR` to a directory with the two original pinned gzip files.
+   The project also uses the whisper.cpp SDK at revision `1da4dc82fa7996d4edda05890dca65aeceaafd6d`.
+   [The native build workflow](.github/workflows/parakeet-models.yml) records how it is built and packaged.
 
-3. Select your development team:
+3. Open the project in Xcode.
+
+4. Select your development team:
    - Click the project in Xcode
    - Select the WhisperServer target
   - Go to "Signing & Capabilities"
   - Choose your team
 
-4. Build and run:
+5. Build and run:
    - Press `Cmd + R` to build and run
    - Or use the menu: Product → Run
 
@@ -288,4 +348,6 @@ cd whisper-server
 - The model becomes selectable in the menu and is listed in `GET /v1/models`
 
 ## License
-MIT
+The combined app with TinyASR is distributed under [GPL-3.0-or-later](ThirdParty/TinyASR/LICENSE).
+Existing WhisperServer code remains available separately under the [MIT license](LICENSE).
+See [component notices and corresponding source](docs/distribution-licensing.md) for what applies to each part.

@@ -447,6 +447,7 @@ final class MenuBarService: NSObject, ObservableObject, NSMenuDelegate {
             return modelManager.selectedFluidModelDescriptor.displayName
         }
 
+        if modelManager.selectedProvider == .tinyasr { return TinyASRService.name }
         return modelManager.selectedModelName ?? "Selected model"
     }
 
@@ -504,6 +505,12 @@ final class MenuBarService: NSObject, ObservableObject, NSMenuDelegate {
             if group { submenu.addItem(makeGigaAMMenuItem()) }
             submenu.addItem(.separator())
         }
+        let tinyASRItem = NSMenuItem(title: TinyASRService.name, action: #selector(selectTinyASR), keyEquivalent: "")
+        tinyASRItem.target = self
+        tinyASRItem.representedObject = TinyASRService.id
+        tinyASRItem.state = modelManager.selectedProvider == .tinyasr ? .on : .off
+        submenu.addItem(tinyASRItem)
+        submenu.addItem(NSMenuItem.separator())
 
         submenu.addItem(.sectionHeader(title: "Whisper"))
         if modelManager.availableModels.isEmpty {
@@ -648,7 +655,8 @@ final class MenuBarService: NSObject, ObservableObject, NSMenuDelegate {
         "nemotron-speech-streaming-en-0.6b": "0.63",
         "nemotron-3.5-asr-streaming-multilingual-0.6b": "0.66",
         "nemotron-labs-unified-asr-0.6b": "2.4",
-        "gigaam-v4-rnnt": "3.5"
+        TinyASRService.id: "0.04",
+        GigaAMTranscriptionService.modelID: "2.0"
     ]
 
     static func modelMenuTitle(for modelID: String, fallback: String) -> String {
@@ -696,7 +704,7 @@ final class MenuBarService: NSObject, ObservableObject, NSMenuDelegate {
         case "nemotron-labs-unified-asr-0.6b":
             return "Both batch and streaming assets combined. Each mode uses about 1.2 GB."
         case "gigaam-v4-rnnt":
-            return "Approximate total includes ONNX, source weights and the Python environment."
+            return "Approximate total for the ONNX graphs and Python environment after fresh setup."
         default:
             return "Approximate disk space for installed model files."
         }
@@ -808,6 +816,14 @@ final class MenuBarService: NSObject, ObservableObject, NSMenuDelegate {
         print("🔄 Switching engine to FluidAudio model \(modelID)")
         serverCoordinator?.stopServer()
         modelManager.selectFluidModel(id: modelID)
+        refreshModelSelectionMenu()
+        serverCoordinator?.restartServer()
+    }
+
+    @objc private func selectTinyASR() {
+        guard modelManager.selectedProvider != .tinyasr else { return }
+        serverCoordinator?.stopServer()
+        modelManager.selectProvider(.tinyasr)
         refreshModelSelectionMenu()
         serverCoordinator?.restartServer()
     }

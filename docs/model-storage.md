@@ -13,12 +13,12 @@ not parameter counts, RAM requirements, or peak disk usage during installation.
 | Nemotron Streaming English | 0.63 | selected 2240 ms bundle, not other chunk tiers |
 | Nemotron 3.5 Streaming Multilingual | 0.66 | selected 2240 ms full-vocabulary pack; Latin adds up to ~0.61 GB |
 | Nemotron Labs Unified ASR | 2.4 | both fp16 encoders plus shared files; ~1.2 GB for either mode alone |
-| GigaAM v4 | 3.5 | ~1.93 GB of ONNX exports, ~0.49 GB of source assets and ~1.04 GB of Python packages |
+| TinyASR | 0.04 | bundled speech and VAD models, included in the app |
+| GigaAM v4 | 2.0 | incremental ONNX graphs and the Python environment (fresh setup) |
 
 Whisper estimates are from [the weight sizes and ZIP directories](https://huggingface.co/pfrankov/whisper-server/tree/main).
 The [FluidInference Core ML repositories](https://huggingface.co/FluidInference) list file sizes;
 the count excludes alternate precisions and exports the app does not load. Files shared
 between Unified modes are counted once. Any optional diarization models are separate.
-GigaAM was measured in the CPU verification environment; macOS Python package sizes
-can vary. These estimates exclude temporary downloads and local Core ML caches.
+GigaAM was measured on Apple Silicon; Python package sizes can vary. These estimates exclude temporary downloads and local Core ML caches.
 Imported Whisper models do not report a built-in estimate.

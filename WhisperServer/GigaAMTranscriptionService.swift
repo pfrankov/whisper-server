@@ -48,13 +48,40 @@ enum GigaAMTranscriptionService {
     static func transcribe(
         _ audio: URL,
         installation: Installation,
-        onDelta: @escaping (String) -> Void = { _ in }
+        onDelta: @escaping (String) throws -> Void = { _ in }
     ) async throws -> String {
-        try await withCheckedThrowingContinuation { continuation in
-            DispatchQueue.global(qos: .userInitiated).async {
-                continuation.resume(with: Result {
-                    try run(audio, installation: installation, onDelta: onDelta)
-                })
+        let worker = Worker()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                DispatchQueue.global(qos: .userInitiated).async {
+                    continuation.resume(with: Result {
+                        try run(audio, installation: installation, worker: worker, onDelta: onDelta)
+                    })
+                }
+            }
+        } onCancel: {
+            worker.stop()
+        }
+    }
+
+    private final class Worker: @unchecked Sendable {
+        private let lock = NSLock()
+        private var stopped = false
+        private var process: Process?
+
+        func start(_ process: Process) throws {
+            try lock.withLock {
+                guard !stopped else { throw CancellationError() }
+                try process.run()
+                self.process = process
+            }
+        }
+
+        func stop() {
+            lock.withLock {
+                guard !stopped else { return }
+                stopped = true
+                if let process, process.isRunning { process.terminate() }
             }
         }
     }
@@ -62,13 +89,15 @@ enum GigaAMTranscriptionService {
     private static func run(
         _ audio: URL,
         installation: Installation,
-        onDelta: (String) -> Void
+        worker: Worker,
+        onDelta: (String) throws -> Void
     ) throws -> String {
         // Decode with the existing native converter. The worker sees only local float32 PCM.
         let pcm = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".f32")
         defer { try? FileManager.default.removeItem(at: pcm) }
         guard let file = try? AVAudioFile(forReading: audio),
-              file.length > 0, file.processingFormat.sampleRate > 0,
+              file.length > 0, (1...384_000).contains(file.processingFormat.sampleRate),
+              (1...32).contains(file.processingFormat.channelCount),
               Double(file.length) / file.processingFormat.sampleRate <= 600,
               file.length <= Int64(UInt32.max),
               let samples = WhisperAudioConverter.convertToWhisperFormat(from: audio), !samples.isEmpty
@@ -83,15 +112,13 @@ enum GigaAMTranscriptionService {
         process.standardInput = FileHandle.nullDevice
         process.standardOutput = output
         process.standardError = FileHandle.nullDevice
-        try process.run()
+        try worker.start(process)
         try? output.fileHandleForWriting.close()
-        let timeout = DispatchWorkItem {
-            if process.isRunning { process.terminate() }
-        }
+        let timeout = DispatchWorkItem { worker.stop() }
         DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 600, execute: timeout)
         defer {
             timeout.cancel()
-            if process.isRunning { process.terminate() }
+            worker.stop()
             process.waitUntilExit()
         }
 
@@ -111,7 +138,7 @@ enum GigaAMTranscriptionService {
                 else { throw Failure.invalidWorkerOutput }
                 pending.removeFirst(record.count + 1)
                 transcript += delta
-                onDelta(delta)
+                try onDelta(delta)
             }
             guard pending.count <= 65_536 else { throw Failure.invalidWorkerOutput }
         }

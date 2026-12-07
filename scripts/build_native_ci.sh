@@ -16,26 +16,17 @@ git -C "$SDK_ROOT" remote add origin https://github.com/ggerganov/whisper.cpp.gi
 git -C "$SDK_ROOT" fetch --depth 1 origin "$WHISPER_REVISION"
 git -C "$SDK_ROOT" checkout --detach FETCH_HEAD
 test "$(git -C "$SDK_ROOT" rev-parse HEAD)" = "$WHISPER_REVISION"
-cd "$SDK_ROOT"
-# Reuse the upstream helpers and exact macOS build options without building iOS,
-# tvOS and visionOS slices that this macOS-only app cannot use.
-python3 - <<'PY'
-from pathlib import Path
-source = Path('build-xcframework.sh').read_text()
-common = source[:source.index('echo "Building for iOS simulator..."')]
-macos = source[source.index('echo "Building for macOS..."'):source.index('echo "Building for visionOS..."')]
-Path('build-ci-macos.sh').write_text(common + macos + '''
-setup_framework_structure "build-macos" ${MACOS_MIN_OS_VERSION} "macos"
-combine_static_libraries "build-macos" "Release" "macos" "false"
-xcodebuild -create-xcframework -framework "$(pwd)/build-macos/framework/whisper.framework" -output "$(pwd)/build-apple/whisper.xcframework"
-''')
-PY
-bash build-ci-macos.sh
+bash "$ROOT/scripts/build_whisper_sdk.sh" "$SDK_ROOT"
 cd "$ROOT"
+bash scripts/build_tinyasr.sh
 COMMON=(-project WhisperServer.xcodeproj -scheme WhisperServer -destination 'platform=macOS,arch=arm64' -derivedDataPath "$RUNNER_TEMP/whisper-build" -clonedSourcePackagesDirPath "$RUNNER_TEMP/whisper-packages" -onlyUsePackageVersionsFromResolvedFile CODE_SIGNING_ALLOWED=NO)
 xcodebuild test "${COMMON[@]}" -only-testing:WhisperServerTests -skip-testing:WhisperServerUITests
 xcodebuild build "${COMMON[@]}" -configuration Release ARCHS=arm64 ONLY_ACTIVE_ARCH=YES
 APP="$RUNNER_TEMP/whisper-build/Build/Products/Release/WhisperServer.app"
+python3 scripts/prepare_tinyasr_assets.py "$APP/Contents/Resources/TinyASRModels" --verify-only
+python3 scripts/package_corresponding_source.py --app "$APP" --output "$RUNNER_TEMP/whisper-artifact" \
+    --swift-checkouts "$RUNNER_TEMP/whisper-packages/checkouts" --whisper "$SDK_ROOT" \
+    --whisper-revision "$WHISPER_REVISION"
 codesign --force --sign - "$APP/Contents/Frameworks/whisper.framework"
 codesign --force --sign - --entitlements WhisperServer/WhisperServerRelease.entitlements "$APP"
 codesign --verify --deep --strict "$APP"
@@ -86,4 +77,5 @@ proof = {
 (pathlib.Path(os.environ['RUNNER_TEMP']) / 'whisper-artifact/build-provenance.json').write_text(json.dumps(proof, indent=2) + '\n')
 PY
 ditto -c -k --sequesterRsrc --keepParent "$APP" "$RUNNER_TEMP/whisper-artifact/WhisperServer.zip"
-shasum -a 256 "$RUNNER_TEMP/whisper-artifact/WhisperServer.zip"
+(cd "$RUNNER_TEMP/whisper-artifact" && shasum -a 256 WhisperServer.zip WhisperServer-source.zip > SHA256SUMS)
+cat "$RUNNER_TEMP/whisper-artifact/SHA256SUMS"

@@ -162,6 +162,38 @@ final class ParakeetModelTests: XCTestCase {
         }
     }
 
+    func testParakeetGateSharesOnlyTheInFlightLoad() async throws {
+        let gate = FluidTranscriptionService.ParakeetLoadGate<Int>()
+        let cache = URL(fileURLWithPath: "/parakeet-test")
+        let calls = LoadCounter()
+        let results = try await withThrowingTaskGroup(of: Int.self, returning: [Int].self) { group in
+            for _ in 0..<8 {
+                group.addTask {
+                    try await gate.load(at: cache) {
+                        let value = await calls.next()
+                        try await Task.sleep(nanoseconds: 200_000_000)
+                        return value
+                    }
+                }
+            }
+            var results: [Int] = []
+            for try await value in group { results.append(value) }
+            return results
+        }
+        XCTAssertEqual(results, Array(repeating: 1, count: 8))
+        let reloaded = try await gate.load(at: cache) { await calls.next() }
+        XCTAssertEqual(reloaded, 2)
+    }
+
+    private actor LoadCounter {
+        private var value = 0
+
+        func next() -> Int {
+            value += 1
+            return value
+        }
+    }
+
     private actor PreparationGate {
         var calls: [String] = []
         private var continuation: CheckedContinuation<Void, Never>?

@@ -22,7 +22,7 @@ final class ModelManager: @unchecked Sendable {
 
     // MARK: - Properties
 
-    enum Provider: String { case whisper, fluid, gigaam }
+    enum Provider: String { case whisper, fluid, tinyasr, gigaam }
 
     enum ModelPreparationError: LocalizedError {
         case modelsDirectoryUnavailable
@@ -613,8 +613,9 @@ final class ModelManager: @unchecked Sendable {
 
     /// Returns true if any Nemotron model cache directory contains downloaded files.
     func isNemotronModelDownloaded() -> Bool {
-        NemotronTranscriptionService.isModelDownloaded(.english)
-            || NemotronTranscriptionService.isModelDownloaded(.multilingual)
+        NemotronTranscriptionService.Variant.allCases.contains {
+            NemotronTranscriptionService.isModelDownloaded($0)
+        }
     }
 
     /// Removes the FluidAudio model caches (Parakeet and Nemotron). Models re-download on next use.
@@ -628,10 +629,9 @@ final class ModelManager: @unchecked Sendable {
 
     /// Keep filesystem work independent of model preparation and user preferences.
     static func deleteDownloadedFluidModelCaches(parakeetDirectories: [URL], nemotronBaseDirectory: URL) throws {
-        let directories = parakeetDirectories + [
-            NemotronTranscriptionService.cacheDirectory(for: .english, baseDirectory: nemotronBaseDirectory),
-            NemotronTranscriptionService.cacheDirectory(for: .multilingual, baseDirectory: nemotronBaseDirectory)
-        ]
+        let directories = parakeetDirectories + NemotronTranscriptionService.Variant.allCases.map {
+            NemotronTranscriptionService.cacheDirectory(for: $0, baseDirectory: nemotronBaseDirectory)
+        }
         let fileManager = FileManager.default
 
         for dir in directories where fileManager.fileExists(atPath: dir.path) {
@@ -651,6 +651,8 @@ final class ModelManager: @unchecked Sendable {
             case .multilingual:
                 _ = try await StreamingNemotronMultilingualAsrManager.downloadVariant(
                     languageCode: "auto", chunkMs: 2240, to: baseDir)
+            case .unified:
+                try await NemotronTranscriptionService.prepareUnifiedModel()
             }
         } else {
             _ = try await FluidTranscriptionService.loadParakeetModel(descriptor)
@@ -674,14 +676,16 @@ final class ModelManager: @unchecked Sendable {
             return
         }
 
-        if selectedProvider == .fluid {
+        if selectedProvider != .whisper {
+            let isTinyASR = selectedProvider == .tinyasr
+            let providerName = isTinyASR ? "TinyASR" : "FluidAudio"
             whisperPreparationTask?.cancel()
             whisperPreparationTask = nil
 
             let preparationID = UUID()
             fluidPreparationID = preparationID
             isModelReady = false
-            currentStatus = "Preparing FluidAudio model..."
+            currentStatus = "Preparing \(providerName) model..."
             downloadProgress = nil
 
             let descriptor = selectedFluidModelDescriptor
@@ -691,11 +695,15 @@ final class ModelManager: @unchecked Sendable {
                 await previousFluidTask?.value
                 do {
                     try Task.checkCancellation()
-                    try await self.prepareFluidModel(descriptor)
+                    if isTinyASR {
+                        try await TinyASRService.prepare()
+                    } else {
+                        try await self.prepareFluidModel(descriptor)
+                    }
                     try Task.checkCancellation()
                     await MainActor.run {
                         guard self.fluidPreparationID == preparationID else { return }
-                        self.currentStatus = "FluidAudio model ready"
+                        self.currentStatus = "\(providerName) model ready"
                         self.isModelReady = true
                         self.downloadProgress = nil
                         self.fluidPreparationID = nil
@@ -710,7 +718,7 @@ final class ModelManager: @unchecked Sendable {
                         self.downloadProgress = nil
                         self.fluidPreparationID = nil
                         self.fluidPreparationTask = nil
-                        self.currentStatus = cancelled ? "Ready" : "Error preparing FluidAudio model: \(error.localizedDescription)"
+                        self.currentStatus = cancelled ? "Ready" : "Error preparing \(providerName) model: \(error.localizedDescription)"
                         if !cancelled {
                             NotificationCenter.default.post(name: .modelPreparationFailed, object: self)
                         }

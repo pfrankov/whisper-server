@@ -7,6 +7,8 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		F39C57B2AF5B4D7AB136B793 /* TinyASRModels in Resources */ = {isa = PBXBuildFile; fileRef = F39C57B2AF5B4D7AB136B794 /* TinyASRModels */; };
+		F39C57B2AF5B4D7AB136B792 /* TinyASR.xcframework in Frameworks */ = {isa = PBXBuildFile; fileRef = F39C57B2AF5B4D7AB136B791 /* TinyASR.xcframework */; };
 		8D121C872DF89FC200F25B13 /* Vapor in Frameworks */ = {isa = PBXBuildFile; productRef = 8D121C862DF89FC200F25B13 /* Vapor */; };
 		8D223B2E2E75EB4E00DF9D06 /* FluidAudio in Frameworks */ = {isa = PBXBuildFile; productRef = 8D223B2D2E75EB4E00DF9D06 /* FluidAudio */; };
 		8D28D83B2D93739300079B61 /* whisper.xcframework in Frameworks */ = {isa = PBXBuildFile; fileRef = 8D28D83A2D93739300079B61 /* whisper.xcframework */; };
@@ -45,6 +47,8 @@
 /* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFileReference section */
+		F39C57B2AF5B4D7AB136B794 /* TinyASRModels */ = {isa = PBXFileReference; lastKnownFileType = folder; name = TinyASRModels; path = ".build/tinyasr/TinyASRModels"; sourceTree = "<group>"; };
+		F39C57B2AF5B4D7AB136B791 /* TinyASR.xcframework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.xcframework; name = TinyASR.xcframework; path = ".build/tinyasr/TinyASR.xcframework"; sourceTree = "<group>"; };
 		8D28D83A2D93739300079B61 /* whisper.xcframework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.xcframework; name = whisper.xcframework; path = "../../calls/whisper.cpp/build-apple/whisper.xcframework"; sourceTree = "<group>"; };
 		8DE541C52D919CCF0015BF48 /* WhisperServer.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = WhisperServer.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		8DE541D62D919CD10015BF48 /* WhisperServerTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = WhisperServerTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -75,6 +79,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				8D28D83B2D93739300079B61 /* whisper.xcframework in Frameworks */,
+				F39C57B2AF5B4D7AB136B792 /* TinyASR.xcframework in Frameworks */,
 				8D223B2E2E75EB4E00DF9D06 /* FluidAudio in Frameworks */,
 				8D121C872DF89FC200F25B13 /* Vapor in Frameworks */,
 			);
@@ -101,6 +106,8 @@
 			isa = PBXGroup;
 			children = (
 				8D28D83A2D93739300079B61 /* whisper.xcframework */,
+				F39C57B2AF5B4D7AB136B794 /* TinyASRModels */,
+				F39C57B2AF5B4D7AB136B791 /* TinyASR.xcframework */,
 			);
 			name = Frameworks;
 			sourceTree = "<group>";
@@ -253,6 +260,7 @@
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				F39C57B2AF5B4D7AB136B793 /* TinyASRModels in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -441,7 +449,7 @@
 				CODE_SIGN_ENTITLEMENTS = WhisperServer/WhisperServer.entitlements;
 				CODE_SIGN_STYLE = Manual;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 12;
+				CURRENT_PROJECT_VERSION = 14;
 				DEAD_CODE_STRIPPING = YES;
 				DEVELOPMENT_ASSET_PATHS = "\"WhisperServer/Preview Content\"";
 				DEVELOPMENT_TEAM = "";
@@ -455,7 +463,7 @@
 					"@executable_path/../Frameworks",
 				);
 				MACOSX_DEPLOYMENT_TARGET = 14.6;
-				MARKETING_VERSION = 2.10.1;
+				MARKETING_VERSION = 2.12.0;
 				PRODUCT_BUNDLE_IDENTIFIER = pfrankov.WhisperServer;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				PROVISIONING_PROFILE_SPECIFIER = "";
@@ -474,7 +482,7 @@
 				CODE_SIGN_ENTITLEMENTS = WhisperServer/WhisperServerRelease.entitlements;
 				CODE_SIGN_STYLE = Manual;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 12;
+				CURRENT_PROJECT_VERSION = 14;
 				DEAD_CODE_STRIPPING = YES;
 				DEVELOPMENT_ASSET_PATHS = "\"WhisperServer/Preview Content\"";
 				DEVELOPMENT_TEAM = "";
@@ -488,7 +496,7 @@
 					"@executable_path/../Frameworks",
 				);
 				MACOSX_DEPLOYMENT_TARGET = 14.6;
-				MARKETING_VERSION = 2.10.1;
+				MARKETING_VERSION = 2.12.0;
 				PRODUCT_BUNDLE_IDENTIFIER = pfrankov.WhisperServer;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				PROVISIONING_PROFILE_SPECIFIER = "";
@@ -619,8 +627,8 @@
 			isa = XCRemoteSwiftPackageReference;
 			repositoryURL = "https://github.com/FluidInference/FluidAudio";
 			requirement = {
-				kind = upToNextMajorVersion;
-				minimumVersion = 0.15.5;
+				kind = exactVersion;
+				version = 0.18.4;
 			};
 		};
 /* End XCRemoteSwiftPackageReference section */

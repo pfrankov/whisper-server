@@ -86,6 +86,13 @@ final class VaporServer {
 
             // Start without blocking the current thread
             try app.start()
+            Task(priority: .utility) {
+                do {
+                    try await TinyASRService.prepare()
+                } catch {
+                    print("TinyASR preload failed: \(error.localizedDescription)")
+                }
+            }
             DispatchQueue.main.async {
                 self.isRunning = true
                 if hostname == "0.0.0.0" {
@@ -284,14 +291,22 @@ final class VaporServer {
         writer(buffer)
     }
 
-    /// Finishes the streaming response, optionally emitting SSE end event, then executes cleanup
-    private func finishStream(req: Request, useSSE: Bool, writer: (String) -> Void, end: () -> Void, cleanup: @escaping () -> Void) {
-        if useSSE {
-            let endEvent = "event: end\ndata: \n\n"
-            writer(endEvent)
+    /// Finishes the body and releases request resources on the event loop.
+    private func finishStream(
+        req: Request, useSSE: Bool, writer: any BodyStreamWriter,
+        upload: URL, releaseQueue: @escaping () -> Void
+    ) {
+        req.eventLoop.execute {
+            if useSSE {
+                let endEvent = "event: end\ndata: \n\n"
+                var buffer = req.byteBufferAllocator.buffer(capacity: endEvent.utf8.count)
+                buffer.writeString(endEvent)
+                writer.write(.buffer(buffer), promise: nil)
+            }
+            writer.write(.end, promise: nil)
+            releaseQueue()
+            try? FileManager.default.removeItem(at: upload)
         }
-        end()
-        cleanup()
     }
 
     /// Encodes a JSON object to String (UTF-8). Returns nil on failure.
@@ -323,46 +338,148 @@ final class VaporServer {
         cleanup: @escaping () -> Void
     ) -> Response {
         let useSSE = supportsSSE(req)
-        let body = Response.Body(stream: { streamWriter in
-            let write: (String) -> Void = { text in
-                var buffer = req.byteBufferAllocator.buffer(capacity: text.utf8.count)
-                buffer.writeString(text)
-                streamWriter.write(.buffer(buffer), promise: nil)
+        let body = Response.Body(managedAsyncStream: { writer in
+            defer { cleanup() }
+            let allocator = ByteBufferAllocator()
+            func write(_ value: String) async throws {
+                var buffer = allocator.buffer(capacity: value.utf8.count)
+                buffer.writeString(value)
+                try await writer.write(.buffer(buffer))
             }
-            let emit: (String) -> Void = { text in
-                self.writeChunk(text, req: req, useSSE: useSSE) {
-                    streamWriter.write(.buffer($0), promise: nil)
-                }
-            }
-            if useSSE { write(":ok\n\n") }
-            Task {
+
+            if useSSE { try await write(":ok\n\n") }
+            let (deltas, output) = AsyncThrowingStream<String, Error>.makeStream()
+            let worker = Task {
                 do {
                     _ = try await GigaAMTranscriptionService.transcribe(audio, installation: installation) { delta in
-                        let output = format == .json
-                            ? (self.jsonString(["text": delta]) ?? "{}") + "\n"
-                            : delta
-                        req.eventLoop.execute { emit(output) }
+                        if case .terminated = output.yield(delta) { throw CancellationError() }
                     }
+                    output.finish()
                 } catch {
-                    let message = "GigaAM inference failed. Check the audio and local installation."
-                    req.eventLoop.execute {
-                        if useSSE {
-                            write("event: error\n")
-                            emit(self.jsonString(["error": message]) ?? "{}")
-                        } else if format == .json {
-                            emit((self.jsonString(["error": message]) ?? "{}") + "\n")
-                        } else {
-                            emit("\n" + message + "\n")
-                        }
-                    }
-                }
-                req.eventLoop.execute {
-                    self.finishStream(
-                        req: req, useSSE: useSSE, writer: write,
-                        end: { streamWriter.write(.end, promise: nil) }, cleanup: cleanup
-                    )
+                    output.finish(throwing: error)
                 }
             }
+
+            var writeFailed = false
+            do {
+                for try await delta in deltas {
+                    let chunk = format == .json
+                        ? (self.jsonString(["text": delta]) ?? "{}") + (useSSE ? "" : "\n")
+                        : delta
+                    do {
+                        try await write(self.wrapForSSE(chunk, enabled: useSSE))
+                    } catch {
+                        writeFailed = true
+                        throw error
+                    }
+                }
+            } catch {
+                output.finish()
+                worker.cancel()
+                await worker.value
+                if writeFailed || error is CancellationError || Task.isCancelled { throw error }
+                req.logger.warning("GigaAM streaming failed")
+                let message = "GigaAM could not transcribe the audio."
+                let failure = self.jsonString(["error": message]) ?? "{}"
+                if useSSE {
+                    try await write("event: error\n" + self.formatSSEData(failure))
+                } else {
+                    try await write((format == .json ? failure : message) + "\n")
+                }
+            }
+            if Task.isCancelled {
+                output.finish()
+                worker.cancel()
+            }
+            await worker.value
+            try Task.checkCancellation()
+            if useSSE { try await write("event: end\ndata: \n\n") }
+        })
+        return Response(status: .ok, headers: buildHeaders(useSSE: useSSE, format: format), body: body)
+    }
+
+    private func tinyASRBatch(
+        upload: URL, language: TinyASRDecoder.Language, format: WhisperSubtitleFormatter.ResponseFormat
+    ) async throws -> Response {
+        let progress = ProgressTracker(modelName: TinyASRService.name)
+        var segments: [WhisperSubtitleFormatter.TranscriptionSegment] = []
+        let duration = try await TinyASRService.transcribe(at: upload, language: language) { piece in
+            segments.append(.init(startTime: piece.start, endTime: piece.end, text: piece.text))
+        }
+        progress.markComplete()
+        let transcript = segments.map(\.text).joined(separator: " ")
+        let output: String
+        switch format {
+        case .text: output = transcript
+        case .srt: output = WhisperTranscriptionService.formatAsSRT(segments: segments)
+        case .vtt: output = WhisperTranscriptionService.formatAsVTT(segments: segments)
+        case .json, .verboseJson:
+            let result = FluidTranscriptionService.TranscriptionResult(
+                text: transcript, segments: segments, duration: duration, speakerSegments: []
+            )
+            let encoded = format == .json
+                ? jsonString(["text": transcript]) : verboseJSON(for: result, includeDiarization: false)
+            guard let encoded else { throw Abort(.internalServerError, reason: "Could not encode TinyASR output") }
+            output = encoded
+        }
+        var headers = HTTPHeaders()
+        headers.add(name: "Content-Type", value: contentType(for: format))
+        return Response(status: .ok, headers: headers, body: .init(string: output))
+    }
+
+    private func tinyASRStream(
+        req: Request, upload: URL, language: TinyASRDecoder.Language,
+        format: WhisperSubtitleFormatter.ResponseFormat, releaseQueue: @escaping () -> Void
+    ) -> Response {
+        let useSSE = supportsSSE(req)
+        let body = Response.Body(managedAsyncStream: { writer in
+            defer {
+                try? FileManager.default.removeItem(at: upload)
+                releaseQueue()
+            }
+            let progress = ProgressTracker(modelName: TinyASRService.name)
+            let allocator = ByteBufferAllocator()
+            var writeFailed = false
+            func write(_ value: String) async throws {
+                var buffer = allocator.buffer(capacity: value.utf8.count)
+                buffer.writeString(value)
+                do {
+                    try await writer.write(.buffer(buffer))
+                } catch {
+                    writeFailed = true
+                    throw error
+                }
+            }
+
+            if useSSE { try await write(":ok\n\n") }
+            var isFirst = true
+            do {
+                _ = try await TinyASRService.transcribe(at: upload, language: language) { piece in
+                    let delta = isFirst ? piece.text : " " + piece.text
+                    isFirst = false
+                    if format == .json {
+                        guard let json = self.jsonString(["text": delta]) else {
+                            throw Abort(.internalServerError, reason: "Could not encode TinyASR output")
+                        }
+                        try await write(self.wrapForSSE(useSSE ? json : json + "\n", enabled: useSSE))
+                    } else {
+                        try await write(self.wrapForSSE(delta, enabled: useSSE))
+                    }
+                }
+                progress.markComplete()
+            } catch {
+                // A disconnected or canceled writer cannot receive error/terminal frames.
+                if writeFailed || error is CancellationError || Task.isCancelled { throw error }
+                req.logger.warning("TinyASR streaming failed")
+                let failure = #"{"error":"TinyASR could not transcribe the audio"}"#
+                if useSSE {
+                    try await write("event: error\n" + self.formatSSEData(failure))
+                } else {
+                    try await write((format == .json ? failure : "TinyASR could not transcribe the audio") + "\n")
+                }
+            }
+
+            if useSSE { try await write("event: end\ndata: \n\n") }
         })
         return Response(status: .ok, headers: buildHeaders(useSSE: useSSE, format: format), body: body)
     }
@@ -414,7 +531,13 @@ final class VaporServer {
                 )
             }
 
-            var models = whisperModels + fluidModels
+            let tinyASR = APIModelResource(
+                id: TinyASRService.id, object: "model", ownedBy: "tinyasr", created: 0,
+                provider: ModelManager.Provider.tinyasr.rawValue, name: TinyASRService.name,
+                type: "audio.transcription", aliases: [TinyASRService.alias], supportsStreaming: true,
+                isDefault: currentProvider == .tinyasr
+            )
+            var models = whisperModels + fluidModels + [tinyASR]
             if GigaAMTranscriptionService.Installation.find() != nil {
                 models.append(APIModelResource(
                     id: GigaAMTranscriptionService.modelID,
@@ -432,6 +555,8 @@ final class VaporServer {
             return APIModelListResponse(object: "list", data: models)
         }
 
+        TinyASRLiveRoute.register(on: app)
+
         app.post("v1", "audio", "transcriptions") { [self] req async throws -> Response in
             
             struct WhisperRequest: Content {
@@ -440,7 +565,7 @@ final class VaporServer {
                 var prompt: String?
                 var response_format: String?
                 var stream: Bool?
-                var model: String?    // optional model identifier; resolves across Whisper and FluidAudio catalogs
+                var model: String?    // optional model identifier; when absent, use the selected provider
                 var diarize: Bool?
             }
             
@@ -539,13 +664,37 @@ final class VaporServer {
 
             let includeDiarization = (whisperReq.diarize == true)
 
-            // Early preflight: ensure the requested model (if any) exists across Fluid and Whisper catalogs
-            let isKnownFluid = (normalizedModelID != nil) && (FluidTranscriptionService.modelDescriptor(for: normalizedModelID!) != nil)
-            let isKnownWhisper = (normalizedModelID != nil) && (modelManager.availableModels.contains {
-                $0.id.caseInsensitiveCompare(normalizedModelID!) == .orderedSame ||
-                $0.name.caseInsensitiveCompare(normalizedModelID!) == .orderedSame
-            })
-            if let requested = normalizedModelID, !(isKnownFluid || isKnownWhisper) {
+            let useTinyASR = normalizedModelID.map(TinyASRService.matches)
+                ?? (modelManager.selectedProvider == .tinyasr)
+            if useTinyASR {
+                shouldCleanupTempFileOnExit = true
+                guard let language = TinyASRDecoder.Language.parse(whisperReq.language) else {
+                    throw Abort(.badRequest, reason: "TinyASR supports English, Russian and Ukrainian")
+                }
+                guard !includeDiarization else {
+                    throw Abort(.badRequest, reason: "TinyASR does not support speaker diarization")
+                }
+                if isStreaming {
+                    guard responseFormat == .text || responseFormat == .json else {
+                        throw Abort(.badRequest, reason: "TinyASR streams text and JSON only")
+                    }
+                    shouldCleanupTempFileOnExit = false
+                    shouldReleaseQueueOnExit = false
+                    return tinyASRStream(
+                        req: req, upload: tempFileURL, language: language, format: responseFormat,
+                        releaseQueue: releaseQueue
+                    )
+                }
+                return try await tinyASRBatch(upload: tempFileURL, language: language, format: responseFormat)
+            }
+
+            // Resolve Fluid IDs and aliases once, before falling back to the Whisper catalog.
+            let requestedFluidModel = normalizedModelID.flatMap { FluidTranscriptionService.modelDescriptor(for: $0) }
+            if let requested = normalizedModelID, requestedFluidModel == nil,
+               !modelManager.availableModels.contains(where: {
+                   $0.id.caseInsensitiveCompare(requested) == .orderedSame ||
+                   $0.name.caseInsensitiveCompare(requested) == .orderedSame
+               }) {
                 let errorBody = "{\"error\": \"Model '\(requested)' is not available\"}"
                 var headers = HTTPHeaders()
                 headers.add(name: "Content-Type", value: self.contentType(for: .json))
@@ -557,8 +706,7 @@ final class VaporServer {
             var whisperModelID: String? = nil
             var fluidModelDescriptor: FluidTranscriptionService.ModelDescriptor?
 
-            if let normalizedModelID,
-               let descriptor = FluidTranscriptionService.modelDescriptor(for: normalizedModelID) {
+            if let descriptor = requestedFluidModel {
                 provider = .fluid
                 fluidModelDescriptor = descriptor
             } else if normalizedModelID == nil,
@@ -589,10 +737,16 @@ final class VaporServer {
                 }
             }
 
-            var fluidLanguage = whisperReq.language
+            let fluidLanguage = whisperReq.language
             if provider == .fluid {
                 if fluidModelDescriptor == nil {
                     fluidModelDescriptor = self.modelManager.selectedFluidModelDescriptor
+                }
+                if fluidModelDescriptor?.id == NemotronTranscriptionService.unifiedModelID,
+                   NemotronTranscriptionService.unifiedLanguage(fluidLanguage) == nil {
+                    // Streaming has not started; let the route's defer remove the upload.
+                    shouldCleanupTempFileOnExit = true
+                    throw Abort(.badRequest, reason: "Unsupported language for Nemotron Labs Unified ASR")
                 }
             }
 
@@ -680,53 +834,24 @@ final class VaporServer {
                                 }
                             },
                             onCompletion: {
-                                req.eventLoop.execute {
-                                    // Streaming completed
-                                    self.finishStream(
-                                        req: req,
-                                        useSSE: useSSE,
-                                        writer: { str in
-                                            var buffer = req.byteBufferAllocator.buffer(capacity: str.utf8.count)
-                                            buffer.writeString(str)
-                                            streamWriter.write(.buffer(buffer), promise: nil)
-                                        },
-                                        end: {
-                                            streamWriter.write(.end, promise: nil)
-                                        },
-                                        cleanup: {
-                                            releaseQueue()
-                                            try? FileManager.default.removeItem(at: tempFileURL)
-                                        }
-                                    )
-                                }
+                                self.finishStream(
+                                    req: req, useSSE: useSSE, writer: streamWriter,
+                                    upload: tempFileURL, releaseQueue: releaseQueue
+                                )
                             }
                         )
                         if !success {
-                            req.eventLoop.execute {
-                                self.finishStream(
-                                    req: req,
-                                    useSSE: useSSE,
-                                    writer: { str in
-                                        var buffer = req.byteBufferAllocator.buffer(capacity: str.utf8.count)
-                                        buffer.writeString(str)
-                                        streamWriter.write(.buffer(buffer), promise: nil)
-                                    },
-                                    end: {
-                                        streamWriter.write(.end, promise: nil)
-                                    },
-                                    cleanup: {
-                                        releaseQueue()
-                                        try? FileManager.default.removeItem(at: tempFileURL)
-                                    }
-                                )
-                            }
+                            self.finishStream(
+                                req: req, useSSE: useSSE, writer: streamWriter,
+                                upload: tempFileURL, releaseQueue: releaseQueue
+                            )
                         }
                     })
                     let headers = self.buildHeaders(useSSE: useSSE, format: responseFormat)
                     return Response(status: .ok, headers: headers, body: body)
                 case .json, .text:
                     // Streaming contract: send chunks as they are ready.
-                    // For FluidAudio we will send a single chunk when final result is ready, then close.
+                    // Most FluidAudio models send one final chunk; Unified can supply text deltas.
                     let body = Response.Body(stream: { streamWriter in
                         if useSSE {
                             let prelude = ":ok\n\n"
@@ -762,73 +887,54 @@ final class VaporServer {
                                     }
                                 },
                                 onCompletion: {
-                                    req.eventLoop.execute {
-                                        // Regular streaming completed
-                                        self.finishStream(
-                                            req: req,
-                                            useSSE: useSSE,
-                                            writer: { str in
-                                                var buffer = req.byteBufferAllocator.buffer(capacity: str.utf8.count)
-                                                buffer.writeString(str)
-                                                streamWriter.write(.buffer(buffer), promise: nil)
-                                            },
-                                            end: {
-                                                streamWriter.write(.end, promise: nil)
-                                            },
-                                            cleanup: {
-                                                releaseQueue()
-                                                try? FileManager.default.removeItem(at: tempFileURL)
-                                            }
-                                        )
-                                    }
+                                    self.finishStream(
+                                        req: req, useSSE: useSSE, writer: streamWriter,
+                                        upload: tempFileURL, releaseQueue: releaseQueue
+                                    )
                                 }
                             )
                             if !success {
-                                req.eventLoop.execute {
-                                    self.finishStream(
-                                        req: req,
-                                        useSSE: useSSE,
-                                        writer: { str in
-                                            var buffer = req.byteBufferAllocator.buffer(capacity: str.utf8.count)
-                                            buffer.writeString(str)
-                                            streamWriter.write(.buffer(buffer), promise: nil)
-                                        },
-                                    end: {
-                                        streamWriter.write(.end, promise: nil)
-                                    },
-                                    cleanup: {
-                                        releaseQueue()
-                                        try? FileManager.default.removeItem(at: tempFileURL)
-                                    }
+                                self.finishStream(
+                                    req: req, useSSE: useSSE, writer: streamWriter,
+                                    upload: tempFileURL, releaseQueue: releaseQueue
                                 )
                             }
-                            }
                         case .fluid:
-                            // Do the work asynchronously, then emit a single chunk
                             Task {
-                            let descriptor = fluidModelDescriptor ?? self.modelManager.selectedFluidModelDescriptor
-                            let activeModelName = progressModelName ?? descriptor.displayName
-                            let progressTracker = ProgressTracker(modelName: activeModelName)
-                            let selectedLanguage = fluidLanguage
+                                let descriptor = fluidModelDescriptor ?? self.modelManager.selectedFluidModelDescriptor
+                                let activeModelName = progressModelName ?? descriptor.displayName
+                                let progressTracker = ProgressTracker(modelName: activeModelName)
+                                let selectedLanguage = fluidLanguage
                                 defer {
+                                    self.finishStream(
+                                        req: req, useSSE: useSSE, writer: streamWriter,
+                                        upload: tempFileURL, releaseQueue: releaseQueue
+                                    )
+                                }
+
+                                func writeFluidChunk(_ output: String) {
                                     req.eventLoop.execute {
-                                        self.finishStream(
-                                            req: req,
-                                            useSSE: useSSE,
-                                            writer: { str in
-                                                var buffer = req.byteBufferAllocator.buffer(capacity: str.utf8.count)
-                                                buffer.writeString(str)
-                                                streamWriter.write(.buffer(buffer), promise: nil)
-                                            },
-                                            end: {
-                                                streamWriter.write(.end, promise: nil)
-                                            },
-                                            cleanup: {
-                                                releaseQueue()
-                                                try? FileManager.default.removeItem(at: tempFileURL)
-                                            }
-                                        )
+                                        self.writeChunk(output, req: req, useSSE: useSSE) { buffer in
+                                            streamWriter.write(.buffer(buffer), promise: nil)
+                                        }
                                     }
+                                }
+
+                                if descriptor.id == NemotronTranscriptionService.unifiedModelID,
+                                   !includeDiarization {
+                                    let ok = await NemotronTranscriptionService.streamUnified(
+                                        at: tempFileURL, language: selectedLanguage
+                                    ) { delta in
+                                        let output = responseFormat == .json
+                                            ? (self.jsonString(["text": delta]) ?? "") + "\n" : delta
+                                        writeFluidChunk(output)
+                                    }
+                                    if ok {
+                                        progressTracker.markComplete()
+                                    } else {
+                                        writeFluidChunk("{\"error\":\"Nemotron Unified streaming failed\"}\n")
+                                    }
+                                    return
                                 }
 
                                 if let result = await FluidTranscriptionService.transcribeAudio(
@@ -860,18 +966,10 @@ final class VaporServer {
                                     }
                                     progressTracker.markComplete()
 
-                                    req.eventLoop.execute {
-                                        self.writeChunk(output, req: req, useSSE: useSSE) { buffer in
-                                            streamWriter.write(.buffer(buffer), promise: nil)
-                                        }
-                                    }
+                                    writeFluidChunk(output)
                                 } else {
                                     let errorJSON = "{\"error\": \"Transcription failed\"}\n"
-                                    req.eventLoop.execute {
-                                        self.writeChunk(errorJSON, req: req, useSSE: useSSE) { buffer in
-                                            streamWriter.write(.buffer(buffer), promise: nil)
-                                        }
-                                    }
+                                    writeFluidChunk(errorJSON)
                                 }
                             }
                         }

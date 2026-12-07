@@ -20,6 +20,7 @@ trap 'rmdir "$root/.setup-lock"' EXIT
 
 "$root/venv/bin/python" - "$root" <<'PY'
 import hashlib
+import json
 import os
 from pathlib import Path
 import shutil
@@ -47,8 +48,6 @@ checksums = {
     "v4_rnnt_raw_tokenizer.model": "dcbe2598d1b374065091832970593a06065d498a43fbb1787de73e180d0556bc",
 }
 base_url = "https://cdn.chatwm.opensmodel.sberdevices.ru/GigaAM"
-weights = root / "weights"
-weights.mkdir(exist_ok=True)
 
 
 def verify(path, expected):
@@ -57,20 +56,33 @@ def verify(path, expected):
             raise SystemExit(f"Invalid GigaAM checksum: {path}")
 
 
-for filename, expected in checksums.items():
-    target = weights / filename
-    if target.is_file():
-        verify(target, expected)
-        continue
-    with TemporaryDirectory(prefix="download-", dir=weights) as staging:
-        temporary = Path(staging) / filename
+def download_verified_weights(weights):
+    for filename, expected in checksums.items():
+        target = weights / filename
         print(f"Downloading {filename}...", flush=True)
-        with urlopen(f"{base_url}/{filename}", timeout=60) as source, temporary.open("wb") as output:
+        with urlopen(f"{base_url}/{filename}", timeout=60) as source, target.open("wb") as output:
             shutil.copyfileobj(source, output)
-        verify(temporary, expected)
-        os.replace(temporary, target)
+        verify(target, expected)
+
+
+def retain_streaming_graphs(directory, prefix):
+    # The upload API uses the incremental encoder, not the separate whole-file graph.
+    files_to_remove = set()
+    for path in (directory / f"{prefix}.streaming.json", directory / "streaming.json"):
+        manifest = json.loads(path.read_text(encoding="utf-8"))
+        for key in ("whole", "advance"):
+            graph = manifest.pop(key, None)
+            if graph:
+                files_to_remove.add(Path(graph["file"]).name)
+        path.write_text(json.dumps(manifest), encoding="utf-8")
+    for filename in files_to_remove:
+        (directory / filename).unlink()
+
 
 with TemporaryDirectory(prefix="export-", dir=root) as staging:
+    weights = Path(staging) / "weights"
+    weights.mkdir()
+    download_verified_weights(weights)
     exported = Path(staging) / "onnx"
     exported.mkdir()
     model = gigaam.load_model(
@@ -79,6 +91,7 @@ with TemporaryDirectory(prefix="export-", dir=root) as staging:
     )
     prefix = model.to_onnx(str(exported), dynamic_context=False)
     del model
+    retain_streaming_graphs(exported, prefix)
     sessions, config = load_onnx(
         exported, prefix, provider="CPUExecutionProvider", num_threads=2
     )

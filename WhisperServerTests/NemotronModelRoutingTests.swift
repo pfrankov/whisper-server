@@ -8,6 +8,7 @@ final class NemotronModelRoutingTests: XCTestCase {
         XCTAssertTrue(ids.contains("parakeet-tdt-0.6b-v3"))
         XCTAssertTrue(ids.contains("nemotron-speech-streaming-en-0.6b"))
         XCTAssertTrue(ids.contains("nemotron-3.5-asr-streaming-multilingual-0.6b"))
+        XCTAssertTrue(ids.contains("nemotron-labs-unified-asr-0.6b"))
     }
 
     func testDefaultModelRemainsParakeet() {
@@ -39,6 +40,23 @@ final class NemotronModelRoutingTests: XCTestCase {
             .multilingual
         )
         XCTAssertNil(NemotronTranscriptionService.variant(forModelID: "parakeet-tdt-0.6b-v3"))
+    }
+
+    func testLabsUnifiedAliasesUseTheDistinctTranscriptionBackend() throws {
+        for id in ["nemotron-labs-unified-asr-0.6b", "Nemotron-Unified", "nemotron-labs-unified-asr-0.6b-coreml"] {
+            let descriptor = try XCTUnwrap(FluidTranscriptionService.modelDescriptor(for: id))
+            XCTAssertEqual(descriptor.id, "nemotron-labs-unified-asr-0.6b")
+            XCTAssertEqual(NemotronTranscriptionService.variant(forModelID: descriptor.id), .unified)
+        }
+    }
+
+    func testLabsUnifiedMapsLocaleToModelLanguageWithoutSilentlyFallingBack() {
+        XCTAssertEqual(NemotronTranscriptionService.unifiedLanguage(nil), .auto)
+        XCTAssertEqual(NemotronTranscriptionService.unifiedLanguage("  "), .auto)
+        XCTAssertEqual(NemotronTranscriptionService.unifiedLanguage(" RU-ru "), .ru)
+        XCTAssertEqual(NemotronTranscriptionService.unifiedLanguage("en_US"), .en)
+        XCTAssertNil(NemotronTranscriptionService.unifiedLanguage("ja"))
+        XCTAssertNil(NemotronTranscriptionService.unifiedLanguage("-ru"))
     }
 
     func testNemotronCacheDirectoriesMatchDownloaders() {
