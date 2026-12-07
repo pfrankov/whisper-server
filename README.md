@@ -88,6 +88,31 @@ The engine and verified English, Russian and Ukrainian models ship inside the ap
 uncompressed resources). TinyASR works offline on first use and preloads in the background.
 Omit `language` for automatic selection, or choose `en`, `ru`, or `uk` for the fastest recognition.
 TinyASR supports all batch formats and text/JSON streaming, without speaker diarization.
+
+#### Live audio input (TinyASR)
+
+Connect to `ws://localhost:12017/v1/audio/transcriptions/live?language=en`.
+Unlike the multipart endpoint, this WebSocket carries audio and text in both
+directions at the same time. It uses the bundled TinyASR model and supports
+`en`, `ru`, `uk`, and `auto`.
+
+1. Wait for the `ready` message. Send raw **16 kHz mono signed 16-bit little-endian PCM**
+   as binary messages (no WAV header). Use 20–100 ms per message at capture speed.
+2. While sending audio, read `{"type":"transcript","events":[…]}` messages.
+   Append the words from each `commit`. Replace the previous draft with the
+   concatenation of `open` and `tail` from each `partial`. Word times are in seconds
+   from the beginning of the audio. Optional `language` and `eou` events provide
+   additional information.
+3. When capture stops, send the text message `{"type":"finish"}`. Keep reading
+   until `{"type":"end"}`; any final commits come first. On `error` or disconnect,
+   open a new connection to start a new session.
+
+The existing LAN API-key requirement also applies at upgrade. Direct browser
+connections must be from the same loopback origin. For a web client hosted
+elsewhere, use an authenticated same-origin gateway, not an API key in the URL.
+The server bounds sessions, frame size, pending audio, and idle time; recordings
+are limited to 10 minutes per connection. The multipart API is unchanged.
+
 It emits committed text pieces after the upload, not revisable live microphone hypotheses.
 Selecting a model is optional; existing selections and defaults are unchanged.
 

@@ -1,0 +1,139 @@
+"""Exercise the native TinyASR WebSocket with real-time paced PCM, without dependencies."""
+import base64
+import hashlib
+import json
+import os
+import socket
+import struct
+import sys
+import threading
+import time
+import urllib.parse
+import wave
+
+
+class Client:
+    def __init__(self, base, query="language=en", *, origin=None, status=101):
+        url = urllib.parse.urlsplit(base)
+        self.socket = socket.create_connection((url.hostname, url.port), timeout=12)
+        self.stream = self.socket.makefile("rb")
+        try:
+            key = base64.b64encode(os.urandom(16)).decode()
+            request = (
+                f"GET /v1/audio/transcriptions/live?{query} HTTP/1.1\r\nHost: {url.netloc}\r\n"
+                "Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n"
+                f"Sec-WebSocket-Key: {key}\r\n"
+            )
+            if origin:
+                request += f"Origin: {origin}\r\n"
+            self.socket.sendall((request + "\r\n").encode())
+            line = self.stream.readline().decode().strip()
+            assert line.split()[1] == str(status), line
+            headers = {}
+            while (line := self.stream.readline()) not in (b"\r\n", b""):
+                name, value = line.decode().split(":", 1)
+                headers[name.lower()] = value.strip()
+            if status == 101:
+                expected = base64.b64encode(
+                    hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()
+                ).decode()
+                assert headers["sec-websocket-accept"] == expected
+        except BaseException:
+            self.close()
+            raise
+
+    def send(self, opcode, data):
+        mask = os.urandom(4)
+        header = bytes([0x80 | opcode])
+        if len(data) < 126:
+            header += bytes([0x80 | len(data)])
+        else:
+            header += struct.pack("!BH", 0x80 | 126, len(data))
+        self.socket.sendall(header + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(data)))
+
+    def receive(self):
+        while True:
+            first, count = self.stream.read(2)
+            assert first & 0x80 and not count & 0x80
+            if count == 126:
+                count = struct.unpack("!H", self.stream.read(2))[0]
+            elif count == 127:
+                count = struct.unpack("!Q", self.stream.read(8))[0]
+            payload = self.stream.read(count)
+            opcode = first & 15
+            if opcode == 9:
+                self.send(10, payload)
+                continue
+            assert opcode == 1, (opcode, payload)
+            return json.loads(payload)
+
+    def close(self):
+        self.socket.close()
+        self.stream.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.close()
+
+
+def check_live(base, fixture):
+    with Client(base, query="language=ja", status=400), Client(base, origin="https://example.test", status=403):
+        pass
+    with Client(base) as bad:
+        assert bad.receive()["type"] == "ready"
+        bad.send(1, b'{"type":"unknown"}')
+        assert bad.receive() == {"type": "error", "code": "invalid_message"}
+
+    with wave.open(str(fixture)) as wav:
+        assert (wav.getframerate(), wav.getnchannels(), wav.getsampwidth()) == (16000, 1, 2)
+        pcm = wav.readframes(wav.getnframes())
+
+    with Client(base, origin=base) as client:
+        assert client.receive() == {"type": "ready", "sample_rate": 16000, "encoding": "pcm_s16le", "channels": 1}
+        start = time.monotonic()
+        chunk_bytes = 3200  # 100 ms of 16 kHz, mono, signed 16-bit PCM.
+        audio_send_finished = threading.Event()
+        errors = []
+
+        def send_audio():
+            try:
+                for offset in range(0, len(pcm), chunk_bytes):
+                    deadline = start + (offset + chunk_bytes) / 32000
+                    time.sleep(max(0, deadline - time.monotonic()))
+                    client.send(2, pcm[offset:offset + chunk_bytes])
+                audio_send_finished.set()
+                client.send(1, b'{"type":"finish"}')
+            except BaseException as error:
+                errors.append(error)
+
+        sender = threading.Thread(target=send_audio, daemon=True)
+        sender.start()
+        partial_before_end = None
+        words = []
+        count = 0
+        while (message := client.receive())["type"] != "end":
+            assert message["type"] == "transcript", message
+            for event in message["events"]:
+                if event["type"] == "partial" and event.get("open", []) + event.get("tail", []):
+                    if not audio_send_finished.is_set() and partial_before_end is None:
+                        partial_before_end = time.monotonic() - start
+                if event["type"] == "commit":
+                    words.extend(word["text"] for word in event["words"])
+                count += 1
+        sender.join(timeout=1)
+        assert not sender.is_alive() and not errors, errors
+        assert partial_before_end is not None, "No partial text arrived while audio was still being uploaded"
+        final_text = " ".join(words).lower()
+        assert "ask not" in final_text and "your country" in final_text, final_text
+        print(f"TinyASR live: partial after {partial_before_end * 1000:.0f} ms while audio continued, {count} events; final text and end verified.", flush=True)
+
+    with Client(base) as empty:
+        assert empty.receive()["type"] == "ready"
+        empty.send(1, b'{"type":"finish"}')
+        assert empty.receive()["type"] == "end"
+
+
+if __name__ == "__main__":
+    check_live(sys.argv[1], sys.argv[2])

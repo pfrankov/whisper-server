@@ -18,6 +18,12 @@ enum TinyASRService {
         try Task.checkCancellation()
     }
 
+    static func liveSession(language: TinyASRDecoder.Language) async throws -> TinyASRDecoder.LiveSession {
+        let decoder = try await store.decoder()
+        try Task.checkCancellation()
+        return try decoder.liveSession(language: language)
+    }
+
     static func transcribe(
         at audioURL: URL, language: TinyASRDecoder.Language, emit: (TinyASRDecoder.Piece) async throws -> Void
     ) async throws -> TimeInterval {

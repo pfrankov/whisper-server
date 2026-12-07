@@ -13,6 +13,8 @@ import wave
 import uuid
 import xml.etree.ElementTree as ET
 
+from test_tinyasr_live import check_live
+
 unified_model = 'nemotron-labs-unified-asr-0.6b'
 
 
@@ -406,6 +408,7 @@ with (evidence / 'app.log').open('w') as log:
         if configuration == 'Distribution':
             startup_stream = timed_stream(12017, reference.read_bytes(), 'tinyasr')
         check_tinyasr(base, catalog, reference, evidence)
+        check_live(base, reference)
         # Existing validators cover all five formats, SSE/chunked and opt-in diarization.
         env = dict(os.environ, TEST_AUDIO=str(audio), FLUID_MODELS_OVERRIDE=','.join(models))
         with (evidence / 'api-suite.log').open('w') as output:

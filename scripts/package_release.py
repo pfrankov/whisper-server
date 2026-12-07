@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import re
 import subprocess
 
 root = Path(os.environ['QA_ROOT'])
@@ -23,14 +24,34 @@ def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+
+def expected_app_version():
+    project = Path('WhisperServer.xcodeproj/project.pbxproj').read_text()
+    settings = [
+        block for block in re.findall(r'buildSettings = \{[^}]+\};', project)
+        if 'PRODUCT_BUNDLE_IDENTIFIER = pfrankov.WhisperServer;' in block
+    ]
+    versions = {re.search(r'\bMARKETING_VERSION = ([^;]+);', block).group(1).strip() for block in settings}
+    builds = {re.search(r'\bCURRENT_PROJECT_VERSION = ([^;]+);', block).group(1).strip() for block in settings}
+    assert len(versions) == len(builds) == 1, 'Inconsistent app versions in project.pbxproj'
+    version = next(iter(versions))
+    build = next(iter(builds))
+    source_info = plistlib.loads(Path('WhisperServer/Info.plist').read_bytes())
+    assert source_info['CFBundleVersion'] == build, 'Source plist and project build numbers differ'
+    return version, build
+
+
+expected_version, expected_build = expected_app_version()
+
+
 def inspect(bundle):
     run('python3', 'scripts/prepare_tinyasr_assets.py',
         str(bundle / 'Contents/Resources/TinyASRModels'), '--verify-only')
     run('codesign', '--verify', '--deep', '--strict', str(bundle))
     info = plistlib.loads((bundle / 'Contents/Info.plist').read_bytes())
     assert info['CFBundleIdentifier'] == 'pfrankov.WhisperServer'
-    assert info['CFBundleShortVersionString'] == '2.11.0'
-    assert info['CFBundleVersion'] == '13'
+    assert info['CFBundleShortVersionString'] == expected_version
+    assert info['CFBundleVersion'] == expected_build
     assert info['LSMinimumSystemVersion'] == '14.6'
     executable = bundle / 'Contents/MacOS/WhisperServer'
     framework = bundle / 'Contents/Frameworks/whisper.framework/whisper'
