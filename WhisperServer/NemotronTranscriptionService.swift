@@ -165,6 +165,10 @@ struct NemotronTranscriptionService {
         }
     }
 
+    static func unifiedStreamingConfig(language: NemotronUnifiedLanguage) -> UnifiedConfig {
+        UnifiedConfig(chunkFrames: 2, rightFrames: 5, family: .nemotronMultilingual(language))
+    }
+
     /// Incremental text from the Unified streaming encoder after HTTP file upload.
     /// The Core ML export uses 5.6s left, 160ms chunk and 400ms right context.
     static func streamUnified(
@@ -174,7 +178,7 @@ struct NemotronTranscriptionService {
               let samples = WhisperAudioConverter.convertToWhisperFormat(from: audioURL),
               !samples.isEmpty else { return false }
 
-        let config = UnifiedConfig(chunkFrames: 2, rightFrames: 5, family: .nemotronMultilingual(language))
+        let config = unifiedStreamingConfig(language: language)
         let manager = StreamingUnifiedAsrManager(config: config, encoderPrecision: .fp16)
         do {
             try await manager.loadModels(to: cacheBaseDirectory())
@@ -255,8 +259,8 @@ struct NemotronTranscriptionService {
     /// dropped otherwise (verified against FluidAudio's own CLI). For batch files
     /// we prime the session with 2 chunks of leading silence and flush the tail
     /// with 1 more, then shift token timings back by the lead-in.
-    private static let multilingualLeadPadChunks = 2
-    private static let multilingualTailPadChunks = 1
+    static let multilingualLeadPadChunks = 2
+    static let multilingualTailPadChunks = 1
 
     private static func transcribeMultilingual(
         samples: [Float],
@@ -335,7 +339,7 @@ struct NemotronTranscriptionService {
 
     /// Maps request languages ("de", "de-DE", nil) onto the FLEURS-style codes the
     /// multilingual manager expects; nil/empty means model-side auto-detection.
-    private static func normalizedLanguageCode(_ language: String?) -> String {
+    static func normalizedLanguageCode(_ language: String?) -> String {
         guard let language = language?.trimmingCharacters(in: .whitespacesAndNewlines), !language.isEmpty else {
             return "auto"
         }

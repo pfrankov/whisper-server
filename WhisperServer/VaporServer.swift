@@ -168,6 +168,7 @@ final class VaporServer {
         let type: String
         let aliases: [String]?
         let supportsStreaming: Bool
+        let supportsLiveStreaming: Bool
         let isDefault: Bool?
 
         enum CodingKeys: String, CodingKey {
@@ -180,6 +181,7 @@ final class VaporServer {
             case type
             case aliases
             case supportsStreaming = "supports_streaming"
+            case supportsLiveStreaming = "supports_live_streaming"
             case isDefault = "default"
         }
     }
@@ -487,6 +489,7 @@ final class VaporServer {
                     type: "audio.transcription",
                     aliases: nil,
                     supportsStreaming: true,
+                    supportsLiveStreaming: false,
                     isDefault: isDefault
                 )
             }
@@ -506,6 +509,7 @@ final class VaporServer {
                     type: "audio.transcription",
                     aliases: aliases,
                     supportsStreaming: true,
+                    supportsLiveStreaming: descriptor.parakeetVersion == nil,
                     isDefault: isDefault
                 )
             }
@@ -514,10 +518,11 @@ final class VaporServer {
                 id: TinyASRService.id, object: "model", ownedBy: "tinyasr", created: 0,
                 provider: ModelManager.Provider.tinyasr.rawValue, name: TinyASRService.name,
                 type: "audio.transcription", aliases: [TinyASRService.alias], supportsStreaming: true,
+                supportsLiveStreaming: true,
                 isDefault: currentProvider == .tinyasr
             )
             var models = whisperModels + fluidModels + [tinyASR]
-            if GigaAMTranscriptionService.Installation.find() != nil {
+            if let installation = GigaAMTranscriptionService.Installation.find() {
                 models.append(APIModelResource(
                     id: GigaAMTranscriptionService.modelID,
                     object: "model",
@@ -528,13 +533,14 @@ final class VaporServer {
                     type: "audio.transcription",
                     aliases: nil,
                     supportsStreaming: true,
+                    supportsLiveStreaming: installation.livePort != nil,
                     isDefault: currentProvider == .gigaam
                 ))
             }
             return APIModelListResponse(object: "list", data: models)
         }
 
-        TinyASRLiveRoute.register(on: app)
+        ASRLiveRoute.register(on: app)
 
         app.post("v1", "audio", "transcriptions") { [self] req async throws -> Response in
             

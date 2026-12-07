@@ -94,31 +94,44 @@ TinyASR supports all batch formats and text/JSON streaming, without speaker diar
 It emits committed text pieces after the upload, not revisable live microphone hypotheses.
 Selecting a model is optional; existing selections and defaults are unchanged.
 
-#### Live audio input (TinyASR)
+#### Live audio input
 
 Connect to `ws://localhost:12017/v1/audio/transcriptions/live?language=en`.
-Unlike the multipart endpoint, this WebSocket carries audio and text in both
-directions at the same time. It uses the bundled TinyASR model and supports
-`en`, `ru`, `uk`, and `auto`.
+Unlike the multipart endpoint, the WebSocket carries audio and text in both
+directions at the same time. If `model` is omitted, it still uses TinyASR
+(`en`, `ru`, `uk` or `auto`), independent of the menu's batch selection.
 
-1. Wait for the `ready` message. Send raw **16 kHz mono signed 16-bit little-endian PCM**
+Other models can be selected explicitly:
+
+| `model` | Before connecting |
+| --- | --- |
+| `nemotron-labs-unified-asr-0.6b` | Run an ordinary multipart request with this model and `stream=true` to prepare its separate streaming encoder. Use an explicit language when known. |
+| `nemotron-speech-streaming-en-0.6b` | Prepare the model via an ordinary multipart request. English only. |
+| `nemotron-3.5-asr-streaming-multilingual-0.6b` | Prepare the model via an ordinary multipart request with the same language. |
+| `gigaam-v4-rnnt` | Run the [local GigaAM worker](docs/gigaam.md) from this version. Russian and English are recognized automatically. |
+
+`GET /v1/models` distinguishes live capability (`supports_live_streaming`) from
+streamed responses to an uploaded file (`supports_streaming`). Live connections
+do not initiate a model download. Missing preparation returns HTTP 503; supported
+models can also be cold and need a moment to load before `ready`.
+
+1. Wait for `ready`. Send raw **16 kHz mono signed 16-bit little-endian PCM**
    as binary messages (no WAV header). Use 20–100 ms per message at capture speed.
-2. While sending audio, read `{"type":"transcript","events":[…]}` messages.
-   Append the words from each `commit`. Replace the previous draft with the
-   concatenation of `open` and `tail` from each `partial`. Word times are in seconds
-   from the beginning of the audio. Optional `language` and `eou` events provide
-   additional information.
-3. When capture stops, send the text message `{"type":"finish"}`. Keep reading
-   until `{"type":"end"}`; any final commits come first. On `error` or disconnect,
-   open a new connection to start a new session.
+2. While sending audio, read `{"type":"transcript","events":[…]}`.
+   For TinyASR, append the words in each `commit` and replace the draft with
+   `open` plus `tail` in each `partial`. Word times are in seconds from the
+   start. For the other models, an event `{"type":"snapshot","text":"…"}`
+   **replaces** the displayed transcript; do not concatenate snapshots.
+3. When capture stops, send `{"type":"finish"}`. Keep reading until
+   `{"type":"end"}`; the last transcript update comes first. On error or
+   disconnect, open a new connection to start a new session.
 
 The existing LAN API-key requirement also applies at upgrade. Direct browser
 connections must be from the same loopback origin. For a web client hosted
 elsewhere, use an authenticated same-origin gateway, not an API key in the URL.
-Limits: 4 live sessions at a time, 8 KiB per binary message (an even number of bytes),
-10 s of audio waiting for recognition, 20 s without client messages, and 10 minutes of
-audio per connection. Exceeding one closes the socket, after an `error` message
-(`busy`, `overloaded`, `audio_limit`) where possible. The multipart API is unchanged.
+Limits: 4 live sessions in total, at most 1 non-TinyASR session, 8 KiB per binary
+message (an even number of bytes), 10 s of queued audio, 20 s without client messages
+once ready, and 10 minutes of audio per connection. The multipart API is unchanged.
 
 ## Response formats
 
