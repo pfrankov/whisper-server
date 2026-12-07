@@ -330,6 +330,53 @@ final class VaporServer {
         return paths
     }
 
+    private func streamGigaAM(
+        _ req: Request,
+        audio: URL,
+        installation: GigaAMTranscriptionService.Installation,
+        format: WhisperSubtitleFormatter.ResponseFormat,
+        cleanup: @escaping () -> Void
+    ) -> Response {
+        let useSSE = supportsSSE(req)
+        let body = Response.Body(managedAsyncStream: { writer in
+            defer { cleanup() }
+            let allocator = ByteBufferAllocator()
+            func write(_ value: String) async throws {
+                var buffer = allocator.buffer(capacity: value.utf8.count)
+                buffer.writeString(value)
+                try await writer.write(.buffer(buffer))
+            }
+
+            if useSSE { try await write(":ok\n\n") }
+            var writeFailed = false
+            do {
+                _ = try await GigaAMTranscriptionService.transcribe(audio, installation: installation) { delta in
+                    let chunk = format == .json
+                        ? (self.jsonString(["text": delta]) ?? "{}") + (useSSE ? "" : "\n")
+                        : delta
+                    do {
+                        try await write(self.wrapForSSE(chunk, enabled: useSSE))
+                    } catch {
+                        writeFailed = true
+                        throw error
+                    }
+                }
+            } catch {
+                if writeFailed || error is CancellationError || Task.isCancelled { throw error }
+                req.logger.warning("GigaAM streaming failed")
+                let message = "GigaAM could not transcribe the audio."
+                let failure = self.jsonString(["error": message]) ?? "{}"
+                if useSSE {
+                    try await write("event: error\n" + self.formatSSEData(failure))
+                } else {
+                    try await write((format == .json ? failure : message) + "\n")
+                }
+            }
+            if useSSE { try await write("event: end\ndata: \n\n") }
+        })
+        return Response(status: .ok, headers: buildHeaders(useSSE: useSSE, format: format), body: body)
+    }
+
     private func tinyASRBatch(
         upload: URL, language: TinyASRDecoder.Language, format: WhisperSubtitleFormatter.ResponseFormat
     ) async throws -> Response {
@@ -469,7 +516,21 @@ final class VaporServer {
                 type: "audio.transcription", aliases: [TinyASRService.alias], supportsStreaming: true,
                 isDefault: currentProvider == .tinyasr
             )
-            let models = whisperModels + fluidModels + [tinyASR]
+            var models = whisperModels + fluidModels + [tinyASR]
+            if GigaAMTranscriptionService.Installation.find() != nil {
+                models.append(APIModelResource(
+                    id: GigaAMTranscriptionService.modelID,
+                    object: "model",
+                    ownedBy: "ai-sage",
+                    created: 0,
+                    provider: "gigaam",
+                    name: GigaAMTranscriptionService.displayName,
+                    type: "audio.transcription",
+                    aliases: nil,
+                    supportsStreaming: true,
+                    isDefault: currentProvider == .gigaam
+                ))
+            }
             return APIModelListResponse(object: "list", data: models)
         }
 
@@ -483,12 +544,13 @@ final class VaporServer {
                 var prompt: String?
                 var response_format: String?
                 var stream: Bool?
-                var model: String?    // optional model identifier; resolves across Whisper and FluidAudio catalogs
+                var model: String?    // optional model identifier; when absent, use the selected provider
                 var diarize: Bool?
             }
             
             let whisperReq = try req.content.decode(WhisperRequest.self)
-            
+            let requestedModelID = whisperReq.model?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let normalizedModelID = (requestedModelID?.isEmpty ?? true) ? nil : requestedModelID
             await self.transcriptionQueue.waitTurn()
             var queueReleased = false
             let releaseQueue: () -> Void = {
@@ -505,10 +567,21 @@ final class VaporServer {
                 }
             }
             
+            // Capture the implicit provider once after acquiring the request's queue turn.
+            let selectedProvider = modelManager.selectedProvider
+            let isGigaAM = normalizedModelID?.lowercased() == GigaAMTranscriptionService.modelID
+                || (normalizedModelID == nil && selectedProvider == .gigaam)
+            if isGigaAM, whisperReq.file.data.readableBytes > GigaAMTranscriptionService.maximumUploadBytes {
+                throw Abort(.payloadTooLarge, reason: "GigaAM supports uploads up to 32 MiB.")
+            }
+
             // Generate a temporary file path
             let tempDir = FileManager.default.temporaryDirectory
             let fileName = whisperReq.file.filename
-            let tempFileURL = tempDir.appendingPathComponent(UUID().uuidString + "-" + fileName)
+            let tempName = isGigaAM
+                ? UUID().uuidString + "." + URL(fileURLWithPath: fileName).pathExtension
+                : UUID().uuidString + "-" + fileName
+            let tempFileURL = tempDir.appendingPathComponent(tempName)
 
             // Write the file buffer to the temporary path
             try await req.fileio.writeFile(whisperReq.file.data, at: tempFileURL.path)
@@ -516,8 +589,8 @@ final class VaporServer {
             // Ensure temp file is cleaned on early error paths; disabled for streaming below
             var shouldCleanupTempFileOnExit = true
             let isStreaming = (whisperReq.stream == true)
-            if isStreaming {
-                // Streaming responses manage cleanup on completion
+            if isStreaming && !isGigaAM {
+                // Existing streaming responses manage cleanup on completion
                 shouldCleanupTempFileOnExit = false
             }
             defer {
@@ -533,12 +606,49 @@ final class VaporServer {
                 try? FileManager.default.removeItem(at: tempFileURL)
                 throw error
             }
-            let requestedModelID = whisperReq.model?.trimmingCharacters(in: .whitespacesAndNewlines)
-            let normalizedModelID = (requestedModelID?.isEmpty ?? true) ? nil : requestedModelID
+            if isGigaAM {
+                guard responseFormat == .text || responseFormat == .json,
+                      whisperReq.diarize != true,
+                      whisperReq.prompt?.isEmpty != false else {
+                    throw Abort(.badRequest, reason: "GigaAM supports text/json without prompt or diarization.")
+                }
+                if let language = whisperReq.language?.lowercased(), !language.isEmpty,
+                   !["ru", "ru-ru", "en", "en-us", "en-gb"].contains(language) {
+                    throw Abort(.badRequest, reason: "GigaAM supports Russian and English.")
+                }
+                guard let installation = GigaAMTranscriptionService.Installation.find() else {
+                    throw Abort(.serviceUnavailable, reason: "GigaAM worker is not running. See docs/gigaam.md.")
+                }
+                if isStreaming {
+                    shouldReleaseQueueOnExit = false
+                    shouldCleanupTempFileOnExit = false
+                    return self.streamGigaAM(
+                        req, audio: tempFileURL, installation: installation, format: responseFormat,
+                        cleanup: {
+                            try? FileManager.default.removeItem(at: tempFileURL)
+                            releaseQueue()
+                        }
+                    )
+                }
+                do {
+                    let text = try await GigaAMTranscriptionService.transcribe(tempFileURL, installation: installation)
+                    let body = responseFormat == .json ? (self.jsonString(["text": text]) ?? "{}") : text
+                    var headers = HTTPHeaders()
+                    headers.add(name: "Content-Type", value: self.contentType(for: responseFormat))
+                    return Response(status: .ok, headers: headers, body: .init(string: body))
+                } catch GigaAMTranscriptionService.Failure.invalidAudio {
+                    throw Abort(.badRequest, reason: "GigaAM requires valid audio up to 10 minutes long.")
+                } catch GigaAMTranscriptionService.Failure.workerUnavailable {
+                    throw Abort(.serviceUnavailable, reason: "GigaAM worker is not reachable.")
+                } catch {
+                    throw Abort(.internalServerError, reason: "GigaAM inference failed. Check the local installation.")
+                }
+            }
+
             let includeDiarization = (whisperReq.diarize == true)
 
             let useTinyASR = normalizedModelID.map(TinyASRService.matches)
-                ?? (modelManager.selectedProvider == .tinyasr)
+                ?? (selectedProvider == .tinyasr)
             if useTinyASR {
                 shouldCleanupTempFileOnExit = true
                 guard let language = TinyASRDecoder.Language.parse(whisperReq.language) else {
@@ -583,7 +693,7 @@ final class VaporServer {
                 provider = .fluid
                 fluidModelDescriptor = descriptor
             } else if normalizedModelID == nil,
-                      modelManager.selectedProvider == .fluid {
+                      selectedProvider == .fluid {
                 provider = .fluid
             } else {
                 provider = .whisper
