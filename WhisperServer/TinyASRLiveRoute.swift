@@ -7,6 +7,9 @@ import Vapor
 enum TinyASRLiveRoute {
     private static let maxAudioBytes = 8192
     private static let maxSamples = 16_000 * 60 * 10
+    /// Audio waiting for inference; bounded by duration, not message count, so 20 ms frames get the same slack.
+    private static let maxPendingSamples = 16_000 * 10
+    private static let maxPendingMessages = 1024
     private static let sessions = SessionLimit()
 
     private enum Input: Sendable { case audio(ByteBuffer), finish, invalid }
@@ -24,6 +27,30 @@ enum TinyASRLiveRoute {
         }
 
         func leave() { lock.withLock { count -= 1 } }
+    }
+
+    private final class Backlog: @unchecked Sendable {
+        private let lock = NSLock()
+        private var samples = 0
+        private var overflowed = false
+
+        func add(_ count: Int) -> Bool {
+            lock.withLock {
+                guard !overflowed, samples + count <= maxPendingSamples else { return false }
+                samples += count
+                return true
+            }
+        }
+
+        func remove(_ count: Int) { lock.withLock { samples -= count } }
+
+        /// True only for the first overflow, so the error is sent once.
+        func overflow() -> Bool {
+            lock.withLock {
+                defer { overflowed = true }
+                return !overflowed
+            }
+        }
     }
 
     private final class Activity: @unchecked Sendable {
@@ -104,14 +131,24 @@ enum TinyASRLiveRoute {
             return
         }
 
-        let (input, continuation) = AsyncStream<Input>.makeStream(bufferingPolicy: .bufferingOldest(24))
+        let (input, continuation) = AsyncStream<Input>.makeStream(
+            bufferingPolicy: .bufferingOldest(maxPendingMessages)
+        )
         let activity = Activity()
+        let backlog = Backlog()
+        let overflow: @Sendable () -> Void = {
+            guard backlog.overflow() else { return }
+            continuation.finish()
+            socket.send(#"{"type":"error","code":"overloaded"}"#)
+            socket.close(code: .policyViolation, promise: nil)
+        }
         let submit: @Sendable (Input) -> Void = { message in
+            let samples: Int
+            if case .audio(let data) = message { samples = data.readableBytes / 2 } else { samples = 0 }
+            guard backlog.add(samples) else { return overflow() }
             switch continuation.yield(message) {
             case .enqueued: activity.received()
-            case .dropped:
-                continuation.finish()
-                socket.close(code: .policyViolation, promise: nil)
+            case .dropped: overflow()
             case .terminated: break
             @unknown default: break
             }
@@ -129,7 +166,10 @@ enum TinyASRLiveRoute {
         }
 
         let worker = Task(priority: .userInitiated) {
-            defer { sessions.leave() }
+            defer {
+                continuation.finish()
+                sessions.leave()
+            }
             do {
                 let session = try await TinyASRService.liveSession(language: language)
                 try await socket.send(#"{"type":"ready","sample_rate":16000,"encoding":"pcm_s16le","channels":1}"#)
@@ -145,6 +185,7 @@ enum TinyASRLiveRoute {
                             return
                         }
                         let events = try session.push(decodePCM(data))
+                        backlog.remove(data.readableBytes / 2)
                         try Task.checkCancellation()
                         try await sendEvents(events, to: socket)
                     case .finish:

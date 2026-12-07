@@ -79,8 +79,17 @@ class Client:
 
 
 def check_live(base, fixture):
-    with Client(base, query="language=ja", status=400), Client(base, origin="https://example.test", status=403):
+    host = urllib.parse.urlsplit(base)
+    for origin in ("https://example.test", "null", f"http://localhost.example.test:{host.port}",
+                   f"{host.scheme}://{host.hostname}:{host.port + 1}"):
+        with Client(base, origin=origin, status=403):
+            pass
+    with Client(base, query="language=ja", status=400):
         pass
+    with Client(base) as odd:
+        assert odd.receive()["type"] == "ready"
+        odd.send(2, b"\x00\x00\x00")
+        assert odd.receive() == {"type": "error", "code": "invalid_message"}
     with Client(base) as bad:
         assert bad.receive()["type"] == "ready"
         bad.send(1, b'{"type":"unknown"}')

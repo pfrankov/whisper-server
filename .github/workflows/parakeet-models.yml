@@ -11,6 +11,7 @@ on:
       - 'WhisperServer.xcodeproj/**'
       - 'test_api.sh'
       - 'scripts/test_parakeet_native.py'
+      - 'scripts/test_tinyasr_live.py'
       - 'scripts/fixtures/nemotron-ru.txt'
       - 'scripts/package_release.py'
       - 'scripts/package_corresponding_source.py'
