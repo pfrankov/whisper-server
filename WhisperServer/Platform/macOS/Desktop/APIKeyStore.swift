@@ -164,14 +164,18 @@ struct APIKeyAuthMiddleware: AsyncMiddleware {
         // push arbitrarily large `Authorization` headers through the full
         // constant-time compare and waste event-loop cycles. Our tokens are
         // 67 chars (`ws-` + 64 hex); 128 is a comfortable upper bound.
-        guard let bearer = request.headers.bearerAuthorization,
-              bearer.token.utf8.count <= 128,
-              let expected = APIKeyStore.shared.current(),
-              Self.constantTimeEqual(bearer.token, expected) else {
+        guard Self.hasValidBearer(request) else {
             throw Abort(.unauthorized, reason: "Missing or invalid API key")
         }
 
         return try await next.respond(to: request)
+    }
+
+    private static func hasValidBearer(_ request: Request) -> Bool {
+        guard let bearer = request.headers.bearerAuthorization,
+              bearer.token.utf8.count <= 128,
+              let expected = APIKeyStore.shared.current() else { return false }
+        return constantTimeEqual(bearer.token, expected)
     }
 
     private static func isLoopback(_ address: SocketAddress?) -> Bool {

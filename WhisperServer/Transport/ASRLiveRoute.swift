@@ -1,4 +1,5 @@
 import Foundation
+import NIOCore
 import NIOHTTP1
 import NIOWebSocket
 import Vapor
@@ -10,61 +11,8 @@ enum ASRLiveRoute {
     /// Audio waiting for inference; bounded by duration, not message count, so 20 ms frames get the same slack.
     private static let maxPendingSamples = 16_000 * 10
     private static let maxPendingMessages = 1024
-    private static let sessions = SessionLimit()
 
     private enum Input: Sendable { case audio(ByteBuffer), finish, invalid }
-
-    private enum Selection: Sendable {
-        case tiny(TinyASRDecoder.Language)
-        case nemotron(NemotronTranscriptionService.Variant, String?)
-        case gigaam(GigaAMTranscriptionService.Installation)
-
-        var heavy: Bool {
-            if case .tiny = self { return false }
-            return true
-        }
-
-        func createSession() async throws -> any LiveASRSession {
-            switch self {
-            case .tiny(let language):
-                return TinySession(try await TinyASRService.liveSession(language: language))
-            case .nemotron(let variant, let language):
-                return try await NemotronLiveSession.make(variant: variant, language: language)
-            case .gigaam(let installation):
-                return try await GigaAMLiveSession.make(installation: installation)
-            }
-        }
-    }
-
-    private actor TinySession: LiveASRSession {
-        let session: TinyASRDecoder.LiveSession
-        init(_ session: TinyASRDecoder.LiveSession) { self.session = session }
-        func push(_ samples: [Float]) throws -> LiveASRUpdate { .tinyEvents(try session.push(samples)) }
-        func finish() throws -> LiveASRUpdate { .tinyEvents(try session.finish()) }
-        func close() {}
-    }
-
-    private final class SessionLimit: @unchecked Sendable {
-        private let lock = NSLock()
-        private var count = 0
-        private var heavyInUse = false
-
-        func enter(heavy: Bool) -> Bool {
-            lock.withLock {
-                guard count < 4, !heavy || !heavyInUse else { return false }
-                count += 1
-                if heavy { heavyInUse = true }
-                return true
-            }
-        }
-
-        func leave(heavy: Bool) {
-            lock.withLock {
-                count -= 1
-                if heavy { heavyInUse = false }
-            }
-        }
-    }
 
     private final class Backlog: @unchecked Sendable {
         private let lock = NSLock()
@@ -96,8 +44,12 @@ enum ASRLiveRoute {
         private var last = ContinuousClock.now
         private var readyAt: ContinuousClock.Instant?
         let heavy: Bool
+        let cold: Bool
 
-        init(heavy: Bool) { self.heavy = heavy }
+        init(heavy: Bool, cold: Bool) {
+            self.heavy = heavy
+            self.cold = cold
+        }
         func received() { lock.withLock { last = .now } }
         func ready() {
             lock.withLock {
@@ -109,89 +61,107 @@ enum ASRLiveRoute {
         var isExpired: Bool {
             lock.withLock {
                 let now = ContinuousClock.now
-                if heavy && readyAt == nil { return now - start >= .seconds(90) }
+                if heavy && readyAt == nil { return now - start >= .seconds(cold ? 600 : 90) }
                 let sessionStart = heavy ? (readyAt ?? start) : start
                 return now - last >= .seconds(20) || now - sessionStart >= .seconds(630)
             }
         }
     }
 
+    /// Allow a normal WebSocket closing handshake, but never let a stalled
+    /// write or an unacknowledged close retain the socket indefinitely.
+    final class Connection: @unchecked Sendable {
+        let socket: WebSocket
+        private let channel: Channel
+        private let lock = NSLock()
+        private var closing = false
+
+        init(socket: WebSocket, channel: Channel) {
+            self.socket = socket
+            self.channel = channel
+        }
+
+        func boundClosingHandshake() {
+            let first = lock.withLock {
+                guard !closing else { return false }
+                closing = true
+                return true
+            }
+            guard first else { return }
+            let timeout = channel.eventLoop.scheduleTask(in: .seconds(2)) { [channel] in
+                channel.close(promise: nil)
+            }
+            channel.closeFuture.whenComplete { _ in timeout.cancel() }
+        }
+    }
+
     private struct BoundedUpgrade: Upgrader {
-        let selection: Selection
+        let maxFrameBytes: Int
+        let connected: @Sendable (Connection) -> Void
 
         func applyUpgrade(req: Request, res: Response) -> HTTPServerProtocolUpgrader {
             var configuration = WebSocket.Configuration()
-            configuration.maxAccumulatedFrameSize = maxAudioBytes
+            configuration.maxAccumulatedFrameSize = maxFrameBytes
             configuration.maxAccumulatedFrameCount = 32
             let limits = configuration
             return NIOWebSocketServerUpgrader(
-                maxFrameSize: maxAudioBytes, automaticErrorHandling: true,
+                maxFrameSize: maxFrameBytes, automaticErrorHandling: true,
                 shouldUpgrade: { channel, _ in channel.eventLoop.makeSucceededFuture([:]) },
                 upgradePipelineHandler: { channel, _ in
-                    WebSocket.server(on: channel, config: limits) { socket in
-                        connect(socket, selection: selection)
-                    }
+                    WebSocket.server(on: channel, config: limits) { socket in connected(Connection(socket: socket, channel: channel)) }
                 }
             )
         }
     }
 
-    static func register(on app: Application) {
+    static func register(on app: Application, catalog: LiveModelCatalog, sessions: LiveSessionLimit) {
         app.get("v1", "audio", "transcriptions", "live") { request -> Response in
-            guard request.headers[.upgrade].contains(where: { $0.lowercased() == "websocket" }) else {
-                throw Abort(.upgradeRequired, reason: "WebSocket upgrade required")
+            try authorizeUpgrade(request)
+            let selection = try selectModel(request, catalog: catalog)
+            guard selection.downloadsMissingAssets || selection.available else {
+                throw Abort(.serviceUnavailable, reason: "The bundled model or external worker is unavailable")
             }
-            let origins = request.headers[.origin]
-            let hosts = request.headers[.host]
-            // Don't let a cross-site page use a loopback service through the browser,
-            // or rely on a user-controlled DNS name for the loopback check.
-            if !origins.isEmpty {
-                guard origins.count == 1, hosts.count == 1,
-                      browserOriginAllowed(origins[0], authority: hosts[0]) else {
-                    throw Abort(.forbidden, reason: "Browser origin is not allowed")
-                }
-            }
-            let selection = try selectModel(request)
-            let response = Response(status: .switchingProtocols)
-            response.upgrader = BoundedUpgrade(selection: selection)
-            return response
+            return upgrade(maxFrameBytes: maxAudioBytes) { connect($0, selection: selection, sessions: sessions) }
         }
     }
 
-    private static func selectModel(_ request: Request) throws -> Selection {
-        let model = request.query[String.self, at: "model"]?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let language = request.query[String.self, at: "language"]
-        if model == nil || model == "" || model.map(TinyASRService.matches) == true {
-            guard let parsed = TinyASRDecoder.Language.parse(language) else {
-                throw Abort(.badRequest, reason: "TinyASR live supports en, ru, uk, or auto")
-            }
-            return .tiny(parsed)
+    static func authorizeUpgrade(_ request: Request) throws {
+        guard request.headers[.upgrade].contains(where: { $0.lowercased() == "websocket" }) else {
+            throw Abort(.upgradeRequired, reason: "WebSocket upgrade required")
         }
+        let origins = request.headers[.origin]
+        let hosts = request.headers[.host]
+        // Do not allow cross-site pages or attacker-chosen DNS names to reach loopback.
+        if !origins.isEmpty {
+            guard origins.count == 1, hosts.count == 1,
+                  browserOriginAllowed(origins[0], authority: hosts[0]) else {
+                throw Abort(.forbidden, reason: "Browser origin is not allowed")
+            }
+        }
+    }
 
-        if model?.lowercased() == GigaAMTranscriptionService.modelID {
-            let code = language?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            guard code == nil || ["", "auto", "en", "en-us", "en-gb", "ru", "ru-ru"].contains(code ?? "") else {
-                throw Abort(.badRequest, reason: "GigaAM live supports Russian and English")
-            }
-            guard let installation = GigaAMTranscriptionService.Installation.find(),
-                  installation.livePort != nil else {
-                throw Abort(.serviceUnavailable, reason: "Start the GigaAM worker with live support first")
-            }
-            return .gigaam(installation)
-        }
+    static func upgrade(maxFrameBytes: Int, connected: @escaping @Sendable (Connection) -> Void) -> Response {
+        let response = Response(status: .switchingProtocols)
+        response.upgrader = BoundedUpgrade(maxFrameBytes: maxFrameBytes, connected: connected)
+        return response
+    }
 
-        if let model, let descriptor = FluidTranscriptionService.modelDescriptor(for: model),
-           descriptor.parakeetVersion == nil,
-           let variant = NemotronTranscriptionService.variant(forModelID: descriptor.id) {
-            guard NemotronLiveSession.supports(variant: variant, language: language) else {
-                throw Abort(.badRequest, reason: "Unsupported language for the selected live model")
+    private static func selectModel(_ request: Request, catalog: LiveModelCatalog) throws -> LiveModel {
+        if let diarize = request.query[String.self, at: "diarize"]?.lowercased() {
+            guard diarize == "false" else {
+                throw Abort(.badRequest, reason: "Live audio does not support diarization; omit diarize or set it to false")
             }
-            guard NemotronLiveSession.isAvailable(variant: variant, language: language) else {
-                throw Abort(.serviceUnavailable, reason: "Prepare the selected Nemotron model before opening live audio")
-            }
-            return .nemotron(variant, language)
         }
-        throw Abort(.badRequest, reason: "The selected model does not support live audio")
+        if let format = request.query[String.self, at: "response_format"],
+           format.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() != "json" {
+            throw Abort(.badRequest, reason: "Live audio emits JSON events only")
+        }
+        if let prompt = request.query[String.self, at: "prompt"], !prompt.isEmpty {
+            throw Abort(.badRequest, reason: "Live audio does not support prompt")
+        }
+        return try catalog.resolve(
+            request.query[String.self, at: "model"], request.query[String.self, at: "language"]
+        )
     }
 
     private static func browserOriginAllowed(_ origin: String, authority: String) -> Bool {
@@ -206,8 +176,10 @@ enum ASRLiveRoute {
         return authority.lowercased() == expected
     }
 
-    private static func connect(_ socket: WebSocket, selection: Selection) {
+    private static func connect(_ connection: Connection, selection: LiveModel, sessions: LiveSessionLimit) {
+        let socket = connection.socket
         guard sessions.enter(heavy: selection.heavy) else {
+            connection.boundClosingHandshake()
             socket.send(#"{"type":"error","code":"busy"}"#)
             socket.close(code: .policyViolation, promise: nil)
             return
@@ -216,7 +188,7 @@ enum ASRLiveRoute {
         let (input, continuation) = AsyncStream<Input>.makeStream(
             bufferingPolicy: .bufferingOldest(maxPendingMessages)
         )
-        let activity = Activity(heavy: selection.heavy)
+        let activity = Activity(heavy: selection.heavy, cold: selection.downloadsMissingAssets && !selection.available)
         let backlog = Backlog()
         let worker = Task(priority: .userInitiated) {
             defer {
@@ -225,10 +197,12 @@ enum ASRLiveRoute {
             }
             do {
                 let session = try await selection.createSession()
-                await recognize(input, with: session, socket: socket, backlog: backlog, activity: activity)
+                await recognize(
+                    input, with: session, connection: connection, backlog: backlog, activity: activity
+                )
                 await session.close()
             } catch {
-                await sendFailure(to: socket)
+                await sendFailure(to: connection)
             }
         }
         let overflow: @Sendable () -> Void = {
@@ -236,6 +210,7 @@ enum ASRLiveRoute {
             // Stop recognition: buffered audio would otherwise keep running and write after the Close frame.
             worker.cancel()
             continuation.finish()
+            connection.boundClosingHandshake()
             socket.send(#"{"type":"error","code":"overloaded"}"#)
             socket.close(code: .policyViolation, promise: nil)
         }
@@ -269,6 +244,7 @@ enum ASRLiveRoute {
                 if activity.isExpired {
                     worker.cancel()
                     continuation.finish()
+                    connection.boundClosingHandshake()
                     try? await socket.close(code: .policyViolation)
                     return
                 }
@@ -283,8 +259,9 @@ enum ASRLiveRoute {
 
     private static func recognize(
         _ input: AsyncStream<Input>, with session: any LiveASRSession,
-        socket: WebSocket, backlog: Backlog, activity: Activity
+        connection: Connection, backlog: Backlog, activity: Activity
     ) async {
+        let socket = connection.socket
         do {
             try Task.checkCancellation()
             activity.ready()
@@ -297,6 +274,7 @@ enum ASRLiveRoute {
                 case .audio(let data):
                     received += data.readableBytes / 2
                     guard received <= maxSamples else {
+                        connection.boundClosingHandshake()
                         try await socket.send(#"{"type":"error","code":"audio_limit"}"#)
                         try await socket.close(code: .policyViolation)
                         return
@@ -311,22 +289,26 @@ enum ASRLiveRoute {
                         try Task.checkCancellation()
                         try await sendUpdate(update, lastSnapshot: &lastSnapshot, socket: socket)
                     }
+                    connection.boundClosingHandshake()
                     try await socket.send(#"{"type":"end"}"#)
                     try await socket.close(code: .normalClosure)
                     return
                 case .invalid:
+                    connection.boundClosingHandshake()
                     try await socket.send(#"{"type":"error","code":"invalid_message"}"#)
                     try await socket.close(code: .policyViolation)
                     return
                 }
             }
         } catch {
-            await sendFailure(to: socket)
+            await sendFailure(to: connection)
         }
     }
 
-    private static func sendFailure(to socket: WebSocket) async {
+    private static func sendFailure(to connection: Connection) async {
+        let socket = connection.socket
         guard !Task.isCancelled, !socket.isClosed else { return }
+        connection.boundClosingHandshake()
         try? await socket.send(#"{"type":"error","code":"recognition_failed"}"#)
         try? await socket.close(code: .unexpectedServerError)
     }

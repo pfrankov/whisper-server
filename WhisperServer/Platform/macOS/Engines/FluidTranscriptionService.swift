@@ -7,12 +7,20 @@ struct FluidTranscriptionService {
         let id: String
         let displayName: String
         let parakeetVersion: AsrModelVersion?
+        let cohereModel: CohereAsrConfig.Model?
+        var supportsLiveStreaming: Bool {
+            cohereModel == .transcribe2Nano || NemotronTranscriptionService.variant(forModelID: id) != nil
+        }
         private let matchingIdentifiers: Set<String>
 
-        init(id: String, displayName: String, parakeetVersion: AsrModelVersion? = nil, aliases: [String] = []) {
+        init(
+            id: String, displayName: String, parakeetVersion: AsrModelVersion? = nil,
+            cohereModel: CohereAsrConfig.Model? = nil, aliases: [String] = []
+        ) {
             self.id = id
             self.displayName = displayName
             self.parakeetVersion = parakeetVersion
+            self.cohereModel = cohereModel
             var identifiers = Set<String>()
             identifiers.insert(id.lowercased())
             for alias in aliases {
@@ -37,6 +45,11 @@ struct FluidTranscriptionService {
         let segments: [TranscriptionSegment]
         let duration: TimeInterval
         let speakerSegments: [SpeakerSegment]
+
+        // Only call after the recognizer successfully returned empty text, never on its error path.
+        static func empty(duration: TimeInterval, allowed: Bool) -> Self? {
+            allowed ? Self(text: "", segments: [], duration: duration, speakerSegments: []) : nil
+        }
     }
 
     struct SpeakerSegment {
@@ -97,7 +110,14 @@ struct FluidTranscriptionService {
         )
     ]
 
-    static var availableModels: [ModelDescriptor] { availableModelsInternal }
+    private static let cohereModels: [ModelDescriptor] = [
+        ModelDescriptor(
+            id: "cohere-transcribe-2.0-nano", displayName: "Cohere Transcribe 2 Nano", cohereModel: .transcribe2Nano
+        ),
+        ModelDescriptor(id: "cohere-transcribe-2.0", displayName: "Cohere Transcribe 2", cohereModel: .transcribe2)
+    ]
+
+    static let availableModels = availableModelsInternal + cohereModels
 
     static var defaultModel: ModelDescriptor {
         guard let model = availableModelsInternal.first else {
@@ -109,20 +129,15 @@ struct FluidTranscriptionService {
     static func modelDescriptor(for rawIdentifier: String) -> ModelDescriptor? {
         let normalized = rawIdentifier.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !normalized.isEmpty else { return nil }
-        return availableModelsInternal.first { $0.matches(normalized) }
+        return availableModels.first { $0.matches(normalized) }
     }
 
     static var availableModelIDs: [String] {
-        availableModelsInternal.map { $0.id }
+        availableModels.map { $0.id }
     }
 
     static func cacheDirectory(for version: AsrModelVersion = .v3, baseDirectory: URL? = nil) -> URL {
-        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
-        let bundleID = Bundle.main.bundleIdentifier ?? "WhisperServer"
-        let base = appSupport
-            .appendingPathComponent(bundleID, isDirectory: true)
-            .appendingPathComponent("Models", isDirectory: true)
-            .appendingPathComponent("FluidAudio", isDirectory: true)
+        let base = NemotronTranscriptionService.cacheBaseDirectory()
         let defaultLeaf = AsrModels.defaultCacheDirectory(for: version).lastPathComponent
         return (baseDirectory ?? base).appendingPathComponent(defaultLeaf, isDirectory: true)
     }
@@ -142,9 +157,9 @@ struct FluidTranscriptionService {
 
     // Menu startup and HTTP can load the same cold cache simultaneously.
     // Share only the in-flight work, not the completed model for future requests.
-    private static let parakeetLoads = ParakeetLoadGate<AsrModels>()
+    private static let parakeetLoads = ModelLoadGate<AsrModels>()
 
-    actor ParakeetLoadGate<Value: Sendable> {
+    actor ModelLoadGate<Value: Sendable> {
         private var inFlight: [URL: Task<Value, Error>] = [:]
 
         func load(at directory: URL, perform: @Sendable @escaping () async throws -> Value) async throws -> Value {
@@ -177,12 +192,7 @@ struct FluidTranscriptionService {
     }
 
     static func diarizerCacheDirectory() -> URL {
-        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
-        let bundleID = Bundle.main.bundleIdentifier ?? "WhisperServer"
-        return appSupport
-            .appendingPathComponent(bundleID, isDirectory: true)
-            .appendingPathComponent("Models", isDirectory: true)
-            .appendingPathComponent("FluidAudio", isDirectory: true)
+        NemotronTranscriptionService.cacheBaseDirectory()
             .appendingPathComponent("speaker-diarization-coreml", isDirectory: true)
     }
 
@@ -227,26 +237,30 @@ struct FluidTranscriptionService {
         at audioURL: URL,
         language: String?,
         model: ModelDescriptor = FluidTranscriptionService.defaultModel,
-        includeDiarization: Bool = false
+        includeDiarization: Bool = false,
+        allowEmpty: Bool = false
     ) async -> TranscriptionResult? {
         if let variant = NemotronTranscriptionService.variant(forModelID: model.id) {
             return await NemotronTranscriptionService.transcribeAudio(
                 at: audioURL, language: language, variant: variant,
-                includeDiarization: includeDiarization)
+                includeDiarization: includeDiarization, allowEmpty: allowEmpty)
         }
         do {
             let models = try await loadParakeetModel(model)
             let asrManager = AsrManager(config: .default)
             try await asrManager.loadModels(models)
 
-            guard let asrResult = try await runTranscription(using: asrManager, audioURL: audioURL) else {
+            guard let asrResult = try await runTranscription(
+                using: asrManager, audioURL: audioURL, allowEmpty: allowEmpty
+            ) else {
                 return nil
             }
 
             return await makeTranscriptionResult(
                 from: asrResult,
                 audioURL: audioURL,
-                includeDiarization: includeDiarization
+                includeDiarization: includeDiarization,
+                allowEmpty: allowEmpty
             )
         } catch {
             print("❌ FluidAudio transcription failed: \(error)")
@@ -259,9 +273,12 @@ struct FluidTranscriptionService {
     private static func makeTranscriptionResult(
         from asrResult: ASRResult,
         audioURL: URL,
-        includeDiarization: Bool
+        includeDiarization: Bool,
+        allowEmpty: Bool
     ) async -> TranscriptionResult? {
-        guard let trimmedText = extractTrimmedText(from: asrResult) else { return nil }
+        guard let trimmedText = extractTrimmedText(from: asrResult) else {
+            return TranscriptionResult.empty(duration: asrResult.duration, allowed: allowEmpty)
+        }
 
         let segments = buildSegments(
             from: asrResult.tokenTimings ?? [],
@@ -289,7 +306,9 @@ struct FluidTranscriptionService {
         return trimmed.isEmpty ? nil : trimmed
     }
 
-    private static func runTranscription(using asrManager: AsrManager, audioURL: URL) async throws -> ASRResult? {
+    private static func runTranscription(
+        using asrManager: AsrManager, audioURL: URL, allowEmpty: Bool = false
+    ) async throws -> ASRResult? {
         if
             let samples = WhisperAudioConverter.convertToWhisperFormat(from: audioURL),
             !samples.isEmpty
@@ -315,8 +334,12 @@ struct FluidTranscriptionService {
 
         var fileState = try TdtDecoderState()
         let fileResult = try await asrManager.transcribe(audioURL, decoderState: &fileState)
-        guard extractTrimmedText(from: fileResult) != nil else { return nil }
+        guard allowEmpty || extractTrimmedText(from: fileResult) != nil else { return nil }
         return fileResult
+    }
+
+    static func detectSpeakerTurns(samples: [Float]) async throws -> [TimedSpeakerSegment] {
+        try await FluidDiarizerCoordinator.shared.diarize(samples: samples)?.segments ?? []
     }
 
     static func runDiarization(

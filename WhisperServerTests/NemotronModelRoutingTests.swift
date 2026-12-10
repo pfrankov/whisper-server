@@ -73,4 +73,26 @@ final class NemotronModelRoutingTests: XCTestCase {
             base.appendingPathComponent(Repo.nemotronMultilingual.folderName, isDirectory: true)
         )
     }
+
+    func testLiveStatusDoesNotTreatLatinCacheAsFullVocabulary() throws {
+        let manager = FileManager.default
+        let root = manager.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let latin = root.appendingPathComponent(Repo.nemotronMultilingual.folderName)
+            .appendingPathComponent("latin/2240ms")
+        try manager.createDirectory(at: latin, withIntermediateDirectories: true)
+        defer { try? manager.removeItem(at: root) }
+        typealias Names = ModelNames.NemotronMultilingualStreaming
+        for name in [Names.encoderV2File, Names.decoderFile, Names.jointFile, Names.tokenizer] {
+            try Data([1]).write(to: latin.appendingPathComponent(name))
+        }
+        try Data(#"{"chunk_mel_frames":224}"#.utf8).write(to: latin.appendingPathComponent(Names.metadata))
+        XCTAssertTrue(NemotronLiveSession.isAvailable(variant: .multilingual, language: "en", baseDirectory: root))
+        XCTAssertFalse(NemotronLiveSession.isAvailable(variant: .multilingual, language: "ru", baseDirectory: root))
+        XCTAssertFalse(NemotronLiveSession.isAvailable(variant: .multilingual, language: nil, baseDirectory: root))
+        XCTAssertFalse(manager.fileExists(
+            atPath: root.appendingPathComponent(Repo.nemotronMultilingual.folderName)
+                .appendingPathComponent("multilingual").path
+        ))
+    }
+
 }

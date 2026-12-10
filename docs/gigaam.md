@@ -34,12 +34,13 @@ clicking the model opens worker setup instructions without changing your selecti
 
 ```sh
 curl -fsSN http://localhost:12017/v1/audio/transcriptions \
-  -H 'Accept: text/event-stream' \
   -F file=@speech.wav -F model=gigaam-v4-rnnt -F response_format=json -F stream=true
 ```
 
 Streaming sends incremental text deltas in order; concatenate them without
-adding spaces. SSE ends with `event: end`; a failed stream emits `event: error`
+adding spaces. SSE sends `transcript.text.delta` with a `delta` string and ends with
+`transcript.text.done` with the full text; a failed stream emits a terminal
+`error` object
 first. Without SSE, streaming JSON is newline-delimited. Omit `stream=true`
 for a single JSON or plain text response. Audio is uploaded first; this endpoint
 does not stream microphone frames over the network. The 320 ms model context is
