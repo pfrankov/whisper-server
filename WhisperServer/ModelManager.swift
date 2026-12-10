@@ -243,6 +243,7 @@ final class ModelManager: @unchecked Sendable {
             directoriesToRemove.append(modelsDir)
         }
         directoriesToRemove.append(contentsOf: FluidTranscriptionService.parakeetCacheDirectories())
+        directoriesToRemove.append(CohereTranscriptionService.cacheBaseDirectory())
 
         for directory in Set(directoriesToRemove) {
             if fileManager.fileExists(atPath: directory.path) {
@@ -618,18 +619,21 @@ final class ModelManager: @unchecked Sendable {
         }
     }
 
-    /// Removes the FluidAudio model caches (Parakeet and Nemotron). Models re-download on next use.
+    /// Removes the FluidAudio ASR caches. Models re-download on next use.
     func deleteDownloadedFluidModel() throws {
         try Self.deleteDownloadedFluidModelCaches(
             parakeetDirectories: FluidTranscriptionService.parakeetCacheDirectories(),
-            nemotronBaseDirectory: NemotronTranscriptionService.cacheBaseDirectory()
+            nemotronBaseDirectory: NemotronTranscriptionService.cacheBaseDirectory(),
+            cohereDirectories: [CohereTranscriptionService.cacheBaseDirectory()]
         )
         NotificationCenter.default.post(name: .modelManagerDidUpdate, object: self)
     }
 
     /// Keep filesystem work independent of model preparation and user preferences.
-    static func deleteDownloadedFluidModelCaches(parakeetDirectories: [URL], nemotronBaseDirectory: URL) throws {
-        let directories = parakeetDirectories + NemotronTranscriptionService.Variant.allCases.map {
+    static func deleteDownloadedFluidModelCaches(
+        parakeetDirectories: [URL], nemotronBaseDirectory: URL, cohereDirectories: [URL] = []
+    ) throws {
+        let directories = parakeetDirectories + cohereDirectories + NemotronTranscriptionService.Variant.allCases.map {
             NemotronTranscriptionService.cacheDirectory(for: $0, baseDirectory: nemotronBaseDirectory)
         }
         let fileManager = FileManager.default
@@ -643,17 +647,10 @@ final class ModelManager: @unchecked Sendable {
     // MARK: - Model Preparation (Checking & Downloading) - To be implemented
 
     private static func prepareFluidModel(_ descriptor: FluidTranscriptionService.ModelDescriptor) async throws {
-        if let variant = NemotronTranscriptionService.variant(forModelID: descriptor.id) {
-            let baseDir = NemotronTranscriptionService.cacheBaseDirectory()
-            switch variant {
-            case .english:
-                try await ModelHub.download(NemotronChunkSize.ms2240.repo, to: baseDir)
-            case .multilingual:
-                _ = try await StreamingNemotronMultilingualAsrManager.downloadVariant(
-                    languageCode: "auto", chunkMs: 2240, to: baseDir)
-            case .unified:
-                try await NemotronTranscriptionService.prepareUnifiedModel()
-            }
+        if let cohere = descriptor.cohereModel {
+            _ = try await CohereTranscriptionService.load(cohere)
+        } else if let variant = NemotronTranscriptionService.variant(forModelID: descriptor.id) {
+            try await NemotronTranscriptionService.prepareForMenu(variant)
         } else {
             _ = try await FluidTranscriptionService.loadParakeetModel(descriptor)
         }
@@ -824,18 +821,7 @@ final class ModelManager: @unchecked Sendable {
         defer { resetPreparing() }
 
         try Task.checkCancellation()
-        let filesExist: Bool
-        do {
-            filesExist = try await checkModelFilesExist(model: model, directory: modelsDir)
-        } catch {
-            await MainActor.run {
-                self.currentStatus = "Error checking model files: \(error.localizedDescription)"
-                self.downloadProgress = nil
-                self.isModelReady = false
-                NotificationCenter.default.post(name: .modelPreparationFailed, object: self)
-            }
-            throw error
-        }
+        let filesExist = checkModelFilesExist(model: model, directory: modelsDir)
         try Task.checkCancellation()
 
         if filesExist, let paths = getPaths(for: model, directory: modelsDir) {
@@ -855,6 +841,9 @@ final class ModelManager: @unchecked Sendable {
         }
         try Task.checkCancellation()
 
+        if OfflineQA.configuration != nil {
+            throw ModelPreparationError.modelVerificationFailed
+        }
         do {
             try await downloadAndPrepareModel(model: model, directory: modelsDir)
         } catch {
@@ -881,7 +870,14 @@ final class ModelManager: @unchecked Sendable {
         return preparedPaths
     }
 
-    private func checkModelFilesExist(model: Model, directory: URL) async throws -> Bool {
+    func localWhisperPaths(modelID: String) -> (binPath: URL, encoderDir: URL)? {
+        guard let model = availableModels.first(where: { $0.id == modelID }),
+              let directory = modelsDirectory,
+              checkModelFilesExist(model: model, directory: directory, reportMissing: false) else { return nil }
+        return getPaths(for: model, directory: directory)
+    }
+
+    private func checkModelFilesExist(model: Model, directory: URL, reportMissing: Bool = true) -> Bool {
         for fileInfo in model.files {
             var isDirectory: ObjCBool = false
 
@@ -892,7 +888,7 @@ final class ModelManager: @unchecked Sendable {
                 let existsInMain = fileManager.fileExists(atPath: mainURL.path, isDirectory: &isDirectory) && isDirectory.boolValue
                 let existsInUser = (userURL != nil) && fileManager.fileExists(atPath: userURL!.path, isDirectory: &isDirectory) && isDirectory.boolValue
                 if !(existsInMain || existsInUser) {
-                    print("Missing unzipped directory in main/user: \(mainURL.path) / \(userURL?.path ?? "nil")")
+                    if reportMissing { print("Missing unzipped directory in main/user: \(mainURL.path) / \(userURL?.path ?? "nil")") }
                     return false
                 }
             } else if fileInfo.type == "mlmodelc" {
@@ -901,7 +897,7 @@ final class ModelManager: @unchecked Sendable {
                 let existsInMain = fileManager.fileExists(atPath: mainURL.path, isDirectory: &isDirectory) && isDirectory.boolValue
                 let existsInUser = (userURL != nil) && fileManager.fileExists(atPath: userURL!.path, isDirectory: &isDirectory) && isDirectory.boolValue
                 if !(existsInMain || existsInUser) {
-                    print("Missing Core ML bundle in main/user: \(mainURL.path) / \(userURL?.path ?? "nil")")
+                    if reportMissing { print("Missing Core ML bundle in main/user: \(mainURL.path) / \(userURL?.path ?? "nil")") }
                     return false
                 }
             } else { // For .bin and other regular files
@@ -912,7 +908,7 @@ final class ModelManager: @unchecked Sendable {
                     exists = fileManager.fileExists(atPath: userURL.path, isDirectory: &isDirectory) && !isDirectory.boolValue
                 }
                 if !exists {
-                    print("Missing file in main/user: \(mainURL.path)")
+                    if reportMissing { print("Missing file in main/user: \(mainURL.path)") }
                     return false
                 }
             }

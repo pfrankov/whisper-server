@@ -18,6 +18,18 @@ enum TinyASRService {
         try Task.checkCancellation()
     }
 
+    static var isResident: Bool {
+        get async { await store.isResident }
+    }
+
+    static var hasBundledAssets: Bool {
+        guard let directory = Bundle.main.resourceURL?.appendingPathComponent("TinyASRModels") else { return false }
+        let sizes = ["en-ru-uk.tzf": 38_257_705, "silero_vad.onnx": 2_204_103]
+        return sizes.allSatisfy { name, size in
+            (try? directory.appendingPathComponent(name).resourceValues(forKeys: [.fileSizeKey]).fileSize) == size
+        }
+    }
+
     static func liveSession(language: TinyASRDecoder.Language) async throws -> TinyASRDecoder.LiveSession {
         let decoder = try await store.decoder()
         try Task.checkCancellation()
@@ -47,6 +59,7 @@ enum TinyASRService {
     private actor Store {
         private var loaded: TinyASRDecoder?
         private var loading: Task<TinyASRDecoder, Error>?
+        var isResident: Bool { loaded != nil }
 
         func decoder() async throws -> TinyASRDecoder {
             try Task.checkCancellation()

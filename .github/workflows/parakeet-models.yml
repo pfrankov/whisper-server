@@ -4,19 +4,31 @@ on:
   pull_request:
     paths:
       - 'WhisperServer/**'
+      - 'ASRCore/**'
       - 'WhisperServerTests/**'
       - 'ThirdParty/TinyASR/**'
       - 'scripts/build_tinyasr.sh'
+      - 'scripts/build_whisper_sdk.sh'
       - 'scripts/prepare_tinyasr_assets.py'
       - 'WhisperServer.xcodeproj/**'
       - 'test_api.sh'
       - 'scripts/test_parakeet_native.py'
+      - 'scripts/test_openai_*.py'
+      - 'scripts/openai_sse_contract.py'
+      - 'scripts/generate_asr_api_schema.py'
+      - 'docs/api/**'
+      - 'docs/openai-realtime-transcription.md'
       - 'scripts/test_tinyasr_live.py'
+      - 'scripts/test_live_models.py'
       - 'scripts/fixtures/nemotron-ru.txt'
       - 'scripts/package_release.py'
       - 'scripts/package_corresponding_source.py'
       - 'docs/distribution-licensing.md'
       - '.github/workflows/parakeet-models.yml'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -24,9 +36,10 @@ permissions:
 jobs:
   native-parakeet:
     if: github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: macos-15
+    runs-on: xcode-27
     timeout-minutes: 60
     env:
+      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
       WHISPER_REVISION: 1da4dc82fa7996d4edda05890dca65aeceaafd6d
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4
@@ -45,23 +58,10 @@ jobs:
           git rev-parse HEAD > "$QA_ROOT/evidence/head.txt"
           cp WhisperServer.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved "$QA_ROOT/evidence/Package.resolved"
           git clone --filter=blob:none --no-checkout https://github.com/ggml-org/whisper.cpp.git "$QA_ROOT/whisper.cpp"
-          cd "$QA_ROOT/whisper.cpp"
-          git checkout --detach "$WHISPER_REVISION"
-          test "$(git rev-parse HEAD)" = "$WHISPER_REVISION"
-          # Reuse upstream's helpers and macOS build, omitting its unrelated mobile builds.
-          python3 - <<'PY'
-          from pathlib import Path
-          source = Path('build-xcframework.sh').read_text()
-          helpers = source.split('echo "Building for iOS simulator..."')[0]
-          macos = source.split('echo "Building for macOS..."')[1].split('echo "Building for visionOS..."')[0]
-          Path('build-macos-qa.sh').write_text(helpers + macos + '''
-          setup_framework_structure "build-macos" ${MACOS_MIN_OS_VERSION} "macos"
-          combine_static_libraries "build-macos" "Release" "macos" "false"
-          xcodebuild -create-xcframework -framework "$PWD/build-macos/framework/whisper.framework" -output "$PWD/build-apple/whisper.xcframework"
-          ''')
-          PY
-          bash build-macos-qa.sh 2>&1 | tee "$QA_ROOT/evidence/sdk-build.log"
-          shasum -a 256 build-apple/whisper.xcframework/macos-arm64_x86_64/whisper.framework/whisper | tee "$QA_ROOT/evidence/sdk-sha256.txt"
+          git -C "$QA_ROOT/whisper.cpp" checkout --detach "$WHISPER_REVISION"
+          test "$(git -C "$QA_ROOT/whisper.cpp" rev-parse HEAD)" = "$WHISPER_REVISION"
+          bash scripts/build_whisper_sdk.sh "$QA_ROOT/whisper.cpp" 2>&1 | tee "$QA_ROOT/evidence/sdk-build.log"
+          shasum -a 256 "$QA_ROOT/whisper.cpp"/build-apple/whisper.xcframework/macos-arm64_x86_64/whisper.framework/whisper | tee "$QA_ROOT/evidence/sdk-sha256.txt"
       - name: Build pinned TinyASR static library
         shell: bash
         run: |
@@ -81,6 +81,14 @@ jobs:
             CODE_SIGNING_ALLOWED=NO CODE_SIGN_ENTITLEMENTS= \
             2>&1 | tee "$QA_ROOT/evidence/xcode-test.log"
           cmp "$QA_ROOT/evidence/Package.resolved" WhisperServer.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved
+      - name: Prepare independent API consumers
+        run: |
+          python3 scripts/generate_asr_api_schema.py --check
+          python3 -m venv "$QA_ROOT/api-sdk"
+          "$QA_ROOT/api-sdk/bin/python" -m pip install "openai[realtime]==2.26.0" websockets==15.0.1 jsonschema==4.26.0 openapi-spec-validator==0.7.2
+          "$QA_ROOT/api-sdk/bin/python" scripts/generate_asr_api_schema.py --check --validate
+          "$QA_ROOT/api-sdk/bin/python" -m openapi_spec_validator docs/api/whisper-server.openapi.json
+          echo "OPENAI_SDK_TEST_PYTHON=$QA_ROOT/api-sdk/bin/python" >> "$GITHUB_ENV"
       - name: Ordinary Debug Parakeet API scenarios
         run: python3 scripts/test_parakeet_native.py api Debug
       - name: Build Release app
@@ -104,5 +112,16 @@ jobs:
         with:
           name: parakeet-native-evidence
           path: ${{ runner.temp }}/parakeet-qa/evidence/
+          if-no-files-found: warn
+          retention-days: 7
+
+      - name: Save verified API schema release candidates
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: whisper-server-api-schemas
+          path: |
+            ${{ runner.temp }}/parakeet-qa/distribution/whisper-server.openapi.json
+            ${{ runner.temp }}/parakeet-qa/distribution/whisper-server-events.schema.json
           if-no-files-found: warn
           retention-days: 7

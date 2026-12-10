@@ -5,7 +5,7 @@
 
 set -euo pipefail
 
-SERVER_URL="http://localhost:12017"
+SERVER_URL="${SERVER_URL:-http://localhost:12017}"
 TEST_AUDIO="${TEST_AUDIO:-jfk.wav}"
 
 # Colors for output
@@ -18,7 +18,7 @@ NC='\033[0m'
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 MODELS_JSON_PATH="$SCRIPT_DIR/WhisperServer/Models.json"
-FLUID_SOURCE_PATH="$SCRIPT_DIR/WhisperServer/FluidTranscriptionService.swift"
+FLUID_SOURCE_PATH="$SCRIPT_DIR/WhisperServer/Platform/macOS/Engines/FluidTranscriptionService.swift"
 
 WHISPER_MODELS=()
 if [ -f "$MODELS_JSON_PATH" ]; then
@@ -70,7 +70,7 @@ with open(path, 'r', encoding='utf-8') as handle:
 pattern = re.compile(r'ModelDescriptor\(\s*id:\s*"([^"]+)"', re.DOTALL)
 seen = set()
 for model_id in pattern.findall(contents):
-    if model_id not in seen:
+    if not model_id.startswith("cohere-transcribe-2.0") and model_id not in seen:
         print(model_id)
         seen.add(model_id)
 PY
@@ -452,6 +452,8 @@ except Exception as exc:
 
 err = data.get("error")
 reason = data.get("reason")
+if isinstance(err, dict) and err.get("message") and err.get("type"):
+    sys.exit(0)
 if isinstance(err, str) and err.strip():
     sys.exit(0)
 if isinstance(err, bool) and err:
@@ -504,124 +506,22 @@ validate_vtt_plain() {
     return 0
 }
 
-validate_chunked_text() {
-    local content="$LAST_BODY"
-    if [ -z "${content//[[:space:]]/}" ]; then
-        printf 'Chunked fallback body is empty\n' >&2
-        return 1
-    fi
-    if [[ $content == *"event:"* ]] || [[ $content == *"data:"* ]]; then
-        printf 'Chunked fallback unexpectedly contains SSE framing\n' >&2
-        return 1
-    fi
-    return 0
-}
-
 validate_sse_stream() {
     local expected="$1"
-    BODY="$LAST_BODY" python3 - "$expected" <<'PY'
-import json, os, sys
-body = os.environ.get("BODY", "")
-expected = sys.argv[1]
-if not body.endswith("\n"):
-    print("SSE body must end with newline", file=sys.stderr)
-    sys.exit(1)
-lines = body.splitlines()
-if not lines or lines[0].strip() != ':ok':
-    print("SSE missing ':ok' prelude", file=sys.stderr)
-    sys.exit(1)
-if len(lines) < 3 or lines[1] != "":
-    print("SSE prelude missing blank line", file=sys.stderr)
-    sys.exit(1)
-found_end = False
-data_lines = []
-for line in lines[2:]:
-    if not line:
-        continue
-    if line.startswith('event: end'):
-        found_end = True
-        continue
-    if found_end:
-        if line != 'data: ':
-            print("Unexpected content after end event", file=sys.stderr)
-            sys.exit(1)
-    else:
-        if not line.startswith('data: '):
-            print(f"Unexpected line before end event: {line}", file=sys.stderr)
-            sys.exit(1)
-        data_lines.append(line[6:])
-if not found_end:
-    print("SSE missing end event", file=sys.stderr)
-    sys.exit(1)
-filtered = [payload for payload in data_lines if payload.strip()]
-if not filtered:
-    print("SSE stream contains no meaningful data events", file=sys.stderr)
-    sys.exit(1)
-if expected == 'text':
-    for idx, payload in enumerate(filtered):
-        if payload.lstrip().startswith('{'):
-            print("Text SSE payload unexpectedly JSON", file=sys.stderr)
-            sys.exit(1)
-elif expected in ('json', 'json_with_speakers', 'json_no_speakers'):
-    found_speakers = False
-    for payload in filtered:
-        try:
-            obj = json.loads(payload)
-        except Exception as exc:
-            print(f"JSON SSE payload decode failed: {exc}", file=sys.stderr)
-            sys.exit(1)
-        if 'text' not in obj:
-            print("JSON SSE payload missing 'text'", file=sys.stderr)
-            sys.exit(1)
-        if 'speaker_segments' in obj:
-            segments = obj['speaker_segments']
-            if not isinstance(segments, list):
-                print("'speaker_segments' is not a list in SSE payload", file=sys.stderr)
-                sys.exit(1)
-            found_speakers = True
-    if expected == 'json_with_speakers' and not found_speakers:
-        print("Expected 'speaker_segments' in SSE payload", file=sys.stderr)
-        sys.exit(1)
-    if expected == 'json_no_speakers' and found_speakers:
-        print("Unexpected 'speaker_segments' in SSE payload", file=sys.stderr)
-        sys.exit(1)
-elif expected == 'srt':
-    joined = "\n".join(filtered)
-    if '-->' not in joined:
-        print("SRT SSE payload missing timestamp", file=sys.stderr)
-        sys.exit(1)
-elif expected == 'vtt':
-    if not filtered[0].startswith('WEBVTT'):
-        print("VTT SSE payload missing WEBVTT header", file=sys.stderr)
-        sys.exit(1)
-    if not any('-->' in payload for payload in filtered):
-        print("VTT SSE payload missing timestamp", file=sys.stderr)
-        sys.exit(1)
-elif expected == 'verbose_json':
-    for payload in filtered:
-        try:
-            obj = json.loads(payload)
-        except Exception as exc:
-            print(f"Verbose JSON SSE decode failed: {exc}", file=sys.stderr)
-            sys.exit(1)
-        for key in ('start', 'end', 'text'):
-            if key not in obj:
-                print(f"Verbose JSON SSE missing '{key}'", file=sys.stderr)
-                sys.exit(1)
-else:
-    print(f"Unknown SSE expectation '{expected}'", file=sys.stderr)
-    sys.exit(1)
-sys.exit(0)
-PY
+    BODY="$LAST_BODY" PYTHONPATH="${SCRIPT_DIR:-.}/scripts${PYTHONPATH:+:$PYTHONPATH}" python3 - "$expected" <<'PYTHON'
+import os, sys
+from openai_sse_contract import read_stream
+events = read_stream(os.environ["BODY"].rstrip("\n") + "\n\n")
+assert events[-1]["text"].strip(), events
+speakers = [e for e in events if e["type"] == "transcript.text.segment"]
+assert bool(speakers) == (sys.argv[1] == "speakers"), events
+PYTHON
 }
 
-validate_sse_text() { validate_sse_stream "text"; }
-validate_sse_json() { validate_sse_stream "json"; }
-validate_sse_json_no_speakers() { validate_sse_stream "json_no_speakers"; }
-validate_sse_json_with_speakers() { validate_sse_stream "json_with_speakers"; }
-validate_sse_srt() { validate_sse_stream "srt"; }
-validate_sse_vtt() { validate_sse_stream "vtt"; }
-validate_sse_verbose() { validate_sse_stream "verbose_json"; }
+validate_sse_text() { validate_sse_stream "transcript"; }
+validate_sse_json() { validate_sse_stream "transcript"; }
+validate_sse_json_no_speakers() { validate_sse_stream "transcript"; }
+validate_sse_json_with_speakers() { validate_sse_stream "speakers"; }
 
 validate_json_text_payload() {
     local payload="$1"
@@ -805,47 +705,6 @@ run_http_test_with_headers() {
     echo ""
 }
 
-run_chunked_test() {
-    local name="$1"
-    local expected_ct="$2"
-    local validator="$3"
-    shift 3
-    local command
-    command=$(render_command "$@")
-    echo -e "${BLUE}🌊 Testing: $name${NC}"
-    echo -e "${YELLOW}Command: $command${NC}"
-    if ! run_curl_with_headers "$@"; then
-        record_fail "$name" "curl failed: $CURL_ERROR"
-        echo ""
-        return
-    fi
-    if [ "$LAST_STATUS" != "200" ]; then
-        record_fail "$name" "Expected HTTP 200, got $LAST_STATUS"
-        echo ""
-        return
-    fi
-    if ! ensure_content_type "$expected_ct"; then
-        record_fail "$name" "Unexpected Content-Type"
-        echo "   Headers: $LAST_HEADERS"
-        echo ""
-        return
-    fi
-    if ! ensure_not_sse_header; then
-        record_fail "$name" "Received SSE headers"
-        echo "   Headers: $LAST_HEADERS"
-        echo ""
-        return
-    fi
-    if ! $validator; then
-        record_fail "$name" "Body validation failed"
-        echo "   Response: $LAST_BODY"
-        echo ""
-        return
-    fi
-    record_pass "$name"
-    echo ""
-}
-
 run_sse_test() {
     local name="$1"
     local validator="$2"
@@ -883,103 +742,108 @@ run_sse_test() {
 
 run_concurrent_requests_test() {
     local name="$1"
-    local model="$2"
-    local -a curl_args=(-sS -w '\n%{http_code}' -X POST "$SERVER_URL/v1/audio/transcriptions" -F "file=@$TEST_AUDIO" -F "response_format=json")
-    if [ -n "$model" ]; then
-        curl_args+=(-F "model=$model")
-    fi
-
-    local command
-    command=$(render_command "${curl_args[@]}")
     echo -e "${BLUE}🤝 Testing: $name${NC}"
-    echo -e "${YELLOW}Command (twice in parallel): $command${NC}"
+    if python3 - "$SERVER_URL" "$TEST_AUDIO" "$2" <<'PY'
+import http.client
+import json
+import select
+from pathlib import Path
+import sys
+import time
+from urllib.parse import urlsplit
+from uuid import uuid4
 
-    local tmp1 tmp2
-    tmp1=$(mktemp)
-    tmp2=$(mktemp)
+origin, audio, model = sys.argv[1:]
+url = urlsplit(origin)
+connection = http.client.HTTPSConnection if url.scheme == "https" else http.client.HTTPConnection
+endpoint = f"{url.path.rstrip('/')}/v1/audio/transcriptions"
+boundary = uuid4().hex
+content_type = f"multipart/form-data; boundary={boundary}"
+held_id = f"upload-admission-held-{boundary}"
+probe_id = f"upload-admission-probe-{boundary}"
+end = f"--{boundary}--\r\n".encode()
 
-    set +e
-    (curl "${curl_args[@]}" >"$tmp1" 2>&1) &
-    local pid1=$!
-    (curl "${curl_args[@]}" >"$tmp2" 2>&1) &
-    local pid2=$!
+def field(name, value, extra=""):
+    return f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"{extra}\r\n\r\n'.encode() + value + b"\r\n"
 
-    wait "$pid1"
-    local exit1=$?
-    wait "$pid2"
-    local exit2=$?
-    set -e
+body = field("file", Path(audio).read_bytes(), '; filename="sample.wav"')
+body += field("response_format", b"json")
+if model:
+    body += field("model", model.encode())
+body += end
 
-    local raw1="" raw2=""
-    [ -f "$tmp1" ] && raw1=$(cat "$tmp1")
-    [ -f "$tmp2" ] && raw2=$(cat "$tmp2")
+def probe():
+    client = connection(url.hostname, url.port, timeout=5)
+    try:
+        # Valid multipart framing without an audio file: cheap rejection when idle.
+        client.request("POST", endpoint, end, {"Content-Type": content_type, "X-Request-ID": probe_id})
+        response = client.getresponse()
+        return response.status, json.loads(response.read())
+    finally:
+        client.close()
 
-    if [ $exit1 -ne 0 ]; then
-        record_fail "$name" "First curl exited with $exit1"
-        if [ -n "$raw1" ]; then
-            echo "   Output: $raw1"
-        fi
-        rm -f "$tmp1" "$tmp2"
-        echo ""
-        return
+def chunk(data):
+    return f"{len(data):x}\r\n".encode() + data + b"\r\n"
+
+def try_overlap():
+    held = connection(url.hostname, url.port, timeout=90)
+    try:
+        held.putrequest("POST", endpoint)
+        held.putheader("Content-Type", content_type)
+        held.putheader("X-Request-ID", held_id)
+        # One complete HTTP chunk, no request terminator.
+        held.putheader("Transfer-Encoding", "chunked")
+        split = min(32 * 1024, len(body) - 1)
+        held.endheaders(chunk(body[:split]))
+        peer = held.sock.getpeername()
+
+        # The probe itself briefly reserves the slot. If it gets there first,
+        # the held connection returns 429; discard that attempt, never pass it.
+        if select.select([held.sock], [], [], 0.1)[0]:
+            response = held.getresponse()
+            raise AssertionError(f"{held_id}: HTTP {response.status} before probing")
+        deadline = time.monotonic() + 10
+        while True:
+            status, payload = probe()
+            if select.select([held.sock], [], [], 0.1 if status != 429 else 0)[0]:
+                response = held.getresponse()
+                result = json.loads(response.read())
+                assert response.status == 429 and result["error"]["code"] == "rate_limit_exceeded", (
+                    held_id, response.status, result
+                )
+                return False
+            if status == 429:
+                assert payload["error"]["code"] == "rate_limit_exceeded", payload
+                break
+            assert status == 400, (status, payload)
+            assert time.monotonic() < deadline, (
+                f"Incomplete upload {held_id} did not exclude {probe_id}; "
+                f"peer={peer}, last probe HTTP {status}: {payload}"
+            )
+
+        held.send(chunk(body[split:]) + b"0\r\n\r\n")
+        response = held.getresponse()
+        result = json.loads(response.read())
+        assert response.status == 200 and result["text"].strip(), (response.status, result)
+        status, payload = probe()
+        assert status == 400 and payload["error"]["type"] == "invalid_request_error", (status, payload)
+        return True
+    finally:
+        held.close()
+
+for attempt in range(5):
+    if try_overlap():
+        break
+    print(f"Held upload was rejected by the racing probe (attempt {attempt + 1})")
+else:
+    raise AssertionError(f"{held_id}: held upload lost all admission attempts")
+
+PY
+    then
+        record_pass "$name"
+    else
+        record_fail "$name" "Expected typed HTTP 429 during upload, then a successful transcript and a released slot"
     fi
-    if [ $exit2 -ne 0 ]; then
-        record_fail "$name" "Second curl exited with $exit2"
-        if [ -n "$raw2" ]; then
-            echo "   Output: $raw2"
-        fi
-        rm -f "$tmp1" "$tmp2"
-        echo ""
-        return
-    fi
-
-    local status1 status2 body1 body2
-    status1="${raw1##*$'\n'}"
-    body1="${raw1%$'\n'$status1}"
-    status2="${raw2##*$'\n'}"
-    body2="${raw2%$'\n'$status2}"
-
-    if [[ ! "$status1" =~ ^[0-9]{3}$ ]]; then
-        record_fail "$name" "First response missing HTTP status"
-        echo "   Output: $raw1"
-        rm -f "$tmp1" "$tmp2"
-        echo ""
-        return
-    fi
-    if [[ ! "$status2" =~ ^[0-9]{3}$ ]]; then
-        record_fail "$name" "Second response missing HTTP status"
-        echo "   Output: $raw2"
-        rm -f "$tmp1" "$tmp2"
-        echo ""
-        return
-    fi
-
-    if [ "$status1" != "200" ] || [ "$status2" != "200" ]; then
-        record_fail "$name" "Expected both HTTP 200, got $status1 and $status2"
-        echo "   Response 1: $body1"
-        echo "   Response 2: $body2"
-        rm -f "$tmp1" "$tmp2"
-        echo ""
-        return
-    fi
-
-    if ! validate_json_text_payload "$body1"; then
-        record_fail "$name" "First response failed validation"
-        echo "   Response: $body1"
-        rm -f "$tmp1" "$tmp2"
-        echo ""
-        return
-    fi
-    if ! validate_json_text_payload "$body2"; then
-        record_fail "$name" "Second response failed validation"
-        echo "   Response: $body2"
-        rm -f "$tmp1" "$tmp2"
-        echo ""
-        return
-    fi
-
-    rm -f "$tmp1" "$tmp2"
-    record_pass "$name"
     echo ""
 }
 
@@ -1117,20 +981,6 @@ run_whisper_suite() {
             -F "response_format=verbose_json" \
             -F "model=$CURRENT_MODEL"
 
-        run_chunked_test "Chunked SRT streaming" "application/x-subrip" validate_srt_plain \
-            -X POST "$SERVER_URL/v1/audio/transcriptions" \
-            -F "file=@$TEST_AUDIO" \
-            -F "response_format=srt" \
-            -F "stream=true" \
-            -F "model=$CURRENT_MODEL"
-
-        run_chunked_test "Chunked VTT streaming" "text/vtt" validate_vtt_plain \
-            -X POST "$SERVER_URL/v1/audio/transcriptions" \
-            -F "file=@$TEST_AUDIO" \
-            -F "response_format=vtt" \
-            -F "stream=true" \
-            -F "model=$CURRENT_MODEL"
-
         run_sse_test "SSE Text" validate_sse_text \
             -H "Accept: text/event-stream" \
             -X POST "$SERVER_URL/v1/audio/transcriptions" \
@@ -1147,31 +997,7 @@ run_whisper_suite() {
             -F "stream=true" \
             -F "model=$CURRENT_MODEL"
 
-        run_sse_test "SSE SRT" validate_sse_srt \
-            -H "Accept: text/event-stream" \
-            -X POST "$SERVER_URL/v1/audio/transcriptions" \
-            -F "file=@$TEST_AUDIO" \
-            -F "response_format=srt" \
-            -F "stream=true" \
-            -F "model=$CURRENT_MODEL"
-
-        run_sse_test "SSE VTT" validate_sse_vtt \
-            -H "Accept: text/event-stream" \
-            -X POST "$SERVER_URL/v1/audio/transcriptions" \
-            -F "file=@$TEST_AUDIO" \
-            -F "response_format=vtt" \
-            -F "stream=true" \
-            -F "model=$CURRENT_MODEL"
-
-        run_sse_test "SSE Verbose JSON" validate_sse_verbose \
-            -H "Accept: text/event-stream" \
-            -X POST "$SERVER_URL/v1/audio/transcriptions" \
-            -F "file=@$TEST_AUDIO" \
-            -F "response_format=verbose_json" \
-            -F "stream=true" \
-            -F "model=$CURRENT_MODEL"
-
-        run_chunked_test "Chunked text fallback" "text/plain; charset=utf-8" validate_chunked_text \
+        run_sse_test "SSE without Accept negotiation" validate_sse_text \
             -H "Accept: application/json" \
             -X POST "$SERVER_URL/v1/audio/transcriptions" \
             -F "file=@$TEST_AUDIO" \
@@ -1247,7 +1073,7 @@ run_fluid_suite() {
         -F "response_format=json" \
         -F "model=$CURRENT_MODEL"
 
-    run_http_test "Fluid prompt parameter" 200 validate_json_text_no_speakers \
+    run_http_test "Fluid rejects unsupported prompt" 400 validate_json_error \
         -X POST "$SERVER_URL/v1/audio/transcriptions" \
         -F "file=@$TEST_AUDIO" \
         -F "prompt=This is a test" \
@@ -1298,7 +1124,7 @@ run_fluid_suite() {
         -F "stream=true" \
         -F "model=$CURRENT_MODEL"
 
-    run_chunked_test "Fluid chunked fallback" "text/plain; charset=utf-8" validate_chunked_text \
+    run_sse_test "Fluid SSE without Accept negotiation" validate_sse_text \
         -H "Accept: application/json" \
         -X POST "$SERVER_URL/v1/audio/transcriptions" \
         -F "file=@$TEST_AUDIO" \
@@ -1344,7 +1170,7 @@ run_fluid_suite() {
 
 run_negative_tests() {
     printf "%b=== NEGATIVE CASES ===%b\n" "$BLUE" "$NC"
-    run_http_test "Unknown model" 400 validate_json_error \
+    run_http_test "Unknown model" 404 validate_json_error \
         -X POST "$SERVER_URL/v1/audio/transcriptions" \
         -F "file=@$TEST_AUDIO" \
         -F "model=definitely-not-real"
@@ -1373,6 +1199,10 @@ fi
 
 if [ ${#FLUID_MODELS[@]} -gt 0 ] && should_run_group "fluid"; then
     for model in "${FLUID_MODELS[@]}"; do
+        # Cohere uses a dedicated native test suite.
+        case "$model" in
+            cohere-transcribe-2.0*) continue ;;
+        esac
         run_fluid_suite "$model"
     done
 fi

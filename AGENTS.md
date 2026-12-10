@@ -1,7 +1,8 @@
 # Repository Guidelines
 
 ## Project Structure & Module Organization
-- `WhisperServer/`: Swift sources (e.g., `WhisperServerApp.swift`, `VaporServer.swift`, `WhisperTranscriptionService.swift`, `ModelManager.swift`, `Assets.xcassets/`).
+- `WhisperServer/`: the macOS app and transport adapters. Apple platform code and model engines live in `Platform/macOS/`.
+- `ASRCore/`: platform-independent ASR behavior and tests; macOS builds the same source files.
 - `WhisperServer.xcodeproj/`: Xcode project and build settings.
 - `test_api.sh`: Curl-based API smoke/streaming tests.
 - `jfk.wav`: Sample audio used by tests.
@@ -14,7 +15,7 @@
 - App icon generation: `./GenerateAppIcon.sh` (uses `icon.png`).
 
 ## Coding Style & Naming Conventions
-- Swift 5, 4-space indentation, keep lines readable (~120 cols).
+- Swift (Xcode 27.2+), 4-space indentation, keep lines readable (~120 cols).
 - Types: PascalCase; methods/properties: lowerCamelCase; one primary type per file named after the type.
 - Prefer `guard` for early exits; avoid force-unwraps; keep async work off the main thread.
 - Do not commit model binaries: `.gitignore` excludes `*.bin`, `*.mlmodelc`.
@@ -24,7 +25,8 @@
  - Limit logging to actionable or error information; avoid verbose debug prints in production paths.
 
 ## Testing Guidelines
-- Primary: run the app, then `./test_api.sh` to validate JSON/text/SRT/VTT and streaming (SSE/chunked).
+- Primary: run the app, then `./test_api.sh` to validate JSON/text/SRT/VTT and file SSE.
+- Run portable tests with `swift test --package-path ASRCore` (no model weights or running app); keep real model/API tests in macOS CI.
 - Manual checks: use `curl` with `-F file=@jfk.wav` and `response_format` (`json|text|srt|vtt|verbose_json`).
 - If adding Xcode tests, follow `test[Component][Behavior]()` naming and keep tests independent of network state.
 
@@ -39,11 +41,11 @@
 - Large Whisper models live outside the repo; configure via the app UI; never commit model files.
 
 ## Platform Assumptions
-- Target platform is modern macOS only. Cross‑platform fallbacks and conditional compilation are not required.
+- The app ships on Apple Silicon with macOS 27 or later. Keep the ASR core independent of Apple frameworks and model SDKs; add platform-specific behavior at the adapters. See [the portability map](docs/portability.md).
 
 ## Server & API Conventions
 - Vapor route handlers should use async/await.
-- Prefer streaming SSE for incremental results; always terminate SSE with an explicit `end` event.
+- Prefer streaming SSE for incremental results; end file SSE with exactly one `transcript.text.done` or `error` event. The native WebSocket uses its own `end` message.
 - Ensure temporary files are cleaned up after each request (success or failure).
 
 ## Crash Safety Practices

@@ -9,6 +9,11 @@ enum GigaAMTranscriptionService {
     static let displayName = "GigaAM v4 RNN-T"
     static let maximumUploadBytes = 32 * 1024 * 1024
 
+    static func supportsLanguage(_ language: String?) -> Bool {
+        guard let language else { return true }
+        return ["auto", "ru", "ru-ru", "en", "en-us", "en-gb"].contains(language)
+    }
+
     struct Installation: Decodable, Equatable {
         let port: UInt16
         let token: String

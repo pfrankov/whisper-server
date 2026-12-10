@@ -24,7 +24,7 @@ struct WhisperTranscriptionService {
         let segmentCount: (OpaquePointer) -> Int32
 
         static let live = ChunkDependencies(
-            usesIsolatedContext: { WhisperTranscriptionService.resetContextBetweenChunks },
+            usesIsolatedContext: { false },
             acquireSharedContext: { WhisperContextManager.acquireContext(modelPaths: $0) },
             releaseSharedContext: { WhisperContextManager.releaseContext() },
             createIsolatedContext: { WhisperContextManager.createIsolatedContext(modelPaths: $0) },
@@ -67,46 +67,6 @@ struct WhisperTranscriptionService {
         let progressValue = Double(processedChunks) / Double(totalChunks)
         reportTranscriptionProgress(progress: progressValue, isProcessing: isProcessing, modelName: modelName)
     }
-    
-    // MARK: Audio Processing Constants
-    private static let defaultMaxChunkDuration = 30.0 // Only used for traditional chunking when VAD is disabled
-    
-    /// Maximum chunk duration in seconds (only used for traditional chunking when VAD is disabled)
-    public static var maxChunkDuration: Double = defaultMaxChunkDuration
-    
-    /// Overlap between chunks in seconds to avoid cutting words
-    public static var chunkOverlap: Double = 0 // 0 seconds by default (no overlap)
-    
-    /// Whether to reset Whisper context between chunks for memory isolation
-    /// When true: Each chunk gets a completely isolated context (prevents state interference, uses more memory)
-    /// When false: All chunks share the same context (faster, uses less memory, but may have state interference)
-    public static var resetContextBetweenChunks: Bool {
-        get {
-            contextIsolationLock.lock(); defer { contextIsolationLock.unlock() }
-            return contextIsolationEnabled
-        }
-        set {
-            contextIsolationLock.lock(); defer { contextIsolationLock.unlock() }
-            contextIsolationEnabled = newValue
-        }
-    }
-    private static let contextIsolationLock = NSLock()
-    private static var contextIsolationEnabled = false
-    
-    /// Whether to use Voice Activity Detection for smart chunking
-    public static var useVADChunking: Bool = true
-    
-    /// Whether to remove leading silence from chunks to prevent hallucinations
-    public static var removeLeadingSilence: Bool = true
-    
-    /// Energy threshold for VAD (0.0-1.0, lower = more sensitive)
-    public static var vadEnergyThreshold: Float = 0.02
-    
-    /// Minimum speech duration in seconds
-    public static var vadMinSpeechDuration: Double = 0.3
-    
-    /// Minimum silence duration in seconds to split chunks
-    public static var vadMinSilenceDuration: Double = 0.5
     
     // MARK: - Delegation to Component Modules
     
@@ -153,89 +113,10 @@ struct WhisperTranscriptionService {
         WhisperContextManager.setInactivityTimeout(seconds: seconds)
     }
     
-    /// Performs context check and initialization without performing transcription
-    /// - Returns: True if initialization was successful
-    static func preloadModelForShaderCaching(modelBinPath: URL? = nil, modelEncoderDir: URL? = nil) -> Bool {
-        // Get model paths either from parameters or from the model manager
-        var finalModelPaths: (binPath: URL, encoderDir: URL)?
-        if let binPath = modelBinPath, let encoderDir = modelEncoderDir {
-            finalModelPaths = (binPath, encoderDir)
-        } else {
-            // Fallback to getting paths from a temporary ModelManager instance
-            let modelManager = ModelManager()
-            finalModelPaths = modelManager.getPathsForSelectedModel()
-        }
+    static func preloadModelForShaderCaching(modelBinPath: URL, modelEncoderDir: URL) -> Bool {
+        WhisperContextManager.preloadModelForShaderCaching(modelPaths: (modelBinPath, modelEncoderDir))
+    }
 
-        return WhisperContextManager.preloadModelForShaderCaching(modelPaths: finalModelPaths)
-    }
-    
-    /// Configures context isolation behavior for chunk processing
-    /// - Parameter enabled: When true, each chunk gets a completely isolated context (prevents state interference, uses more memory)
-    ///                     When false, all chunks share the same context (faster, uses less memory, but may have state interference)
-    static func setContextIsolationEnabled(_ enabled: Bool) {
-        resetContextBetweenChunks = enabled
-    }
-    
-    /// Gets the current context isolation setting
-    /// - Returns: True if context isolation is enabled, false otherwise
-    static func isContextIsolationEnabled() -> Bool {
-        return resetContextBetweenChunks
-    }
-    
-    /// Configures audio chunking parameters (only affects traditional chunking when VAD is disabled)
-    /// - Parameters:
-    ///   - maxDuration: Maximum duration for traditional chunks when VAD is disabled (minimum 10 seconds)
-    ///   - overlap: Overlap between traditional chunks in seconds (will be clamped to minimum 0 seconds)
-    static func setChunkingParameters(maxDuration: Double, overlap: Double = 0.0) {
-        let previousMaxDuration = maxChunkDuration
-        let previousOverlap = chunkOverlap
-        
-        maxChunkDuration = max(10.0, maxDuration) // Minimum 10s for traditional chunks
-        chunkOverlap = max(0.0, overlap)
-        
-        // Only log if values actually changed
-        _ = (previousMaxDuration, previousOverlap)
-    }
-    
-    /// Gets the current chunking parameters
-    /// - Returns: Tuple with max duration and overlap in seconds
-    static func getChunkingParameters() -> (maxDuration: Double, overlap: Double) {
-        return (maxDuration: maxChunkDuration, overlap: chunkOverlap)
-    }
-    
-    /// Configures Voice Activity Detection (VAD) settings
-    /// - Parameters:
-    ///   - enabled: Whether to use VAD for smart chunking
-    ///   - removeLeadingSilence: Whether to remove silence from chunks
-    ///   - energyThreshold: Energy threshold for speech detection (0.0-1.0)
-    ///   - minSpeechDuration: Minimum duration to consider as speech (seconds)
-    ///   - minSilenceDuration: Minimum duration to consider as silence (seconds)
-    static func setVADSettings(enabled: Bool? = nil,
-                              removeLeadingSilence: Bool? = nil,
-                              energyThreshold: Float? = nil,
-                              minSpeechDuration: Double? = nil,
-                              minSilenceDuration: Double? = nil) {
-        if let enabled = enabled { useVADChunking = enabled }
-        
-        if let remove = removeLeadingSilence { self.removeLeadingSilence = remove }
-        
-        if let threshold = energyThreshold { vadEnergyThreshold = max(0.0, min(1.0, threshold)) }
-        
-        if let speechDuration = minSpeechDuration { vadMinSpeechDuration = max(0.1, speechDuration) }
-        
-        if let silenceDuration = minSilenceDuration { vadMinSilenceDuration = max(0.1, silenceDuration) }
-    }
-    
-    /// Gets the current VAD settings
-    /// - Returns: Tuple with all VAD settings
-    static func getVADSettings() -> (enabled: Bool, removeLeadingSilence: Bool, energyThreshold: Float, minSpeechDuration: Double, minSilenceDuration: Double) {
-        return (enabled: useVADChunking, 
-                removeLeadingSilence: removeLeadingSilence,
-                energyThreshold: vadEnergyThreshold,
-                minSpeechDuration: vadMinSpeechDuration,
-                minSilenceDuration: vadMinSilenceDuration)
-    }
-    
     // MARK: - Core Transcription Logic
     
     /// Performs transcription of audio data received from HTTP request and returns the result
@@ -251,7 +132,7 @@ struct WhisperTranscriptionService {
                                 modelPaths: (binPath: URL, encoderDir: URL)? = nil,
                                 modelName: String? = nil) -> String? {
         guard WhisperContextManager.getOrCreateContext(modelPaths: modelPaths) != nil else { return nil }
-        guard let chunks = makeChunks(from: audioURL) else { return nil }
+        guard let chunks = WhisperAudioConverter.speechChunks(from: audioURL) else { return nil }
         return processChunks(chunks, language: language, prompt: prompt, modelPaths: modelPaths, modelName: modelName)
     }
     
@@ -268,33 +149,10 @@ struct WhisperTranscriptionService {
                                          modelPaths: (binPath: URL, encoderDir: URL)? = nil,
                                          modelName: String? = nil) -> [TranscriptionSegment]? {
         guard WhisperContextManager.getOrCreateContext(modelPaths: modelPaths) != nil else { return nil }
-        guard let chunks = makeChunks(from: audioURL) else { return nil }
+        guard let chunks = WhisperAudioConverter.speechChunks(from: audioURL) else { return nil }
         return processChunksToSegments(chunks, language: language, prompt: prompt, modelPaths: modelPaths, modelName: modelName)
     }
 
-    /// Returns audio chunks based on current configuration (VAD or standard chunking)
-    private static func makeChunks(from audioURL: URL) -> [(samples: [Float], startTime: Double, endTime: Double)]? {
-        if useVADChunking {
-            guard let vadChunks = WhisperAudioConverter.createAudioChunksWithVAD(
-                from: audioURL,
-                vadEnabled: true,
-                removeLeadingSilence: removeLeadingSilence,
-                vadEnergyThreshold: vadEnergyThreshold,
-                vadMinSpeechDuration: vadMinSpeechDuration,
-                vadMinSilenceDuration: vadMinSilenceDuration
-            ) else { return nil }
-            return vadChunks.map { ($0.samples, $0.startTime, $0.endTime) }
-        } else {
-            return WhisperAudioConverter.createAudioChunks(
-                from: audioURL,
-                maxDuration: maxChunkDuration,
-                overlap: chunkOverlap
-            )
-        }
-    }
-    
-    // MARK: - Streaming Methods (for backward compatibility)
-    
     /// Alias for transcribeAudioToSegments for backward compatibility
     static func transcribeAudioWithTimestamps(at audioURL: URL,
                                              language: String? = nil,
@@ -308,80 +166,6 @@ struct WhisperTranscriptionService {
             modelPaths: modelPaths,
             modelName: modelName
         )
-    }
-    
-    /// Streams transcription with timestamps by processing chunks and calling onSegment for each segment
-    /// - Parameters:
-    ///   - audioURL: URL of the original audio file
-    ///   - language: Audio language code (optional)
-    ///   - prompt: Prompt to improve recognition (optional)
-    ///   - modelPaths: Optional model paths to use for initialization
-    ///   - onSegment: Callback called for each transcribed segment with timestamps
-    ///   - onCompletion: Callback called when transcription is complete
-    /// - Returns: True if streaming started successfully, false otherwise
-    static func transcribeAudioStreamWithTimestamps(
-        at audioURL: URL,
-        language: String? = nil,
-        prompt: String? = nil,
-        modelPaths: (binPath: URL, encoderDir: URL)? = nil,
-        modelName: String? = nil,
-        onSegment: @escaping (TranscriptionSegment) -> Void,
-        onCompletion: @escaping () -> Void
-    ) -> Bool {
-        // Process in background to avoid blocking
-        DispatchQueue.global(qos: .userInitiated).async {
-            if let segments = transcribeAudioToSegments(
-                at: audioURL,
-                language: language,
-                prompt: prompt,
-                modelPaths: modelPaths,
-                modelName: modelName
-            ) {
-                // Stream each segment
-                for segment in segments {
-                    onSegment(segment)
-                }
-            }
-            onCompletion()
-        }
-        return true
-    }
-    
-    /// Streams transcription as text by processing chunks and calling onSegment for each text chunk
-    /// - Parameters:
-    ///   - audioURL: URL of the original audio file
-    ///   - language: Audio language code (optional)
-    ///   - prompt: Prompt to improve recognition (optional)  
-    ///   - modelPaths: Optional model paths to use for initialization
-    ///   - onSegment: Callback called for each transcribed text segment
-    ///   - onCompletion: Callback called when transcription is complete
-    /// - Returns: True if streaming started successfully, false otherwise
-    static func transcribeAudioStream(
-        at audioURL: URL,
-        language: String? = nil,
-        prompt: String? = nil,
-        modelPaths: (binPath: URL, encoderDir: URL)? = nil,
-        modelName: String? = nil,
-        onSegment: @escaping (String) -> Void,
-        onCompletion: @escaping () -> Void
-    ) -> Bool {
-        // Process in background to avoid blocking
-        DispatchQueue.global(qos: .userInitiated).async {
-            if let segments = transcribeAudioToSegments(
-                at: audioURL,
-                language: language,
-                prompt: prompt,
-                modelPaths: modelPaths,
-                modelName: modelName
-            ) {
-                // Stream each segment as text
-                for segment in segments {
-                    onSegment(segment.text)
-                }
-            }
-            onCompletion()
-        }
-        return true
     }
     
     // MARK: - Private Methods

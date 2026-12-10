@@ -6,7 +6,7 @@ struct WhisperSubtitleFormatter {
     // MARK: - Data Structures
     
     /// Represents a segment of transcription with timing information
-    struct TranscriptionSegment {
+    struct TranscriptionSegment: Sendable {
         let startTime: Double    // Start time in seconds
         let endTime: Double      // End time in seconds
         let text: String         // Transcribed text
@@ -17,6 +17,7 @@ struct WhisperSubtitleFormatter {
         case json = "json"
         case text = "text"
         case verboseJson = "verbose_json"
+        case diarizedJson = "diarized_json"
         case srt = "srt"
         case vtt = "vtt"
     }
@@ -88,11 +89,12 @@ struct WhisperSubtitleFormatter {
     static func formatAsVerboseJSON(segments: [TranscriptionSegment]) -> String {
         let fullTranscription = segments.map { $0.text }.joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
         
-        let segmentDicts = segments.compactMap { segment -> [String: Any]? in
+        let segmentDicts = segments.enumerated().compactMap { index, segment -> [String: Any]? in
             let text = segment.text.trimmingCharacters(in: .whitespacesAndNewlines)
             if text.isEmpty { return nil }
             
             return [
+                "id": index,
                 "start": segment.startTime,
                 "end": segment.endTime,
                 "text": text

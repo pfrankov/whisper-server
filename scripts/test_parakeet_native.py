@@ -13,7 +13,10 @@ import wave
 import uuid
 import xml.etree.ElementTree as ET
 
+from openai_sse_contract import assert_transcript, parse_frame, read_stream
+from test_live_models import smoke as smoke_live_model
 from test_tinyasr_live import check_live
+from test_openai_realtime import check as check_openai_realtime
 
 unified_model = 'nemotron-labs-unified-asr-0.6b'
 
@@ -33,30 +36,246 @@ def assert_reference_transcript(text):
     assert 'ask not' in normalized and 'your country' in normalized, normalized
 
 
-def assert_incremental_transcript(body, assert_text=assert_sample_transcript):
-    # SSE clients dispatch complete blocks, not individual data lines.
-    blocks = body.replace('\r\n', '\n').replace('\r', '\n').split('\n\n')
-    assert len(blocks) >= 2 and not blocks[-1], 'Incomplete SSE block'
-    assert blocks[-2] in ('event: end\ndata:', 'event: end\ndata: '), 'Expected one final SSE end'
-    deltas = []
-    for block in blocks[:-2]:
-        fields = [line for line in block.split('\n') if line and not line.startswith(':')]
-        if not fields:
-            continue
-        assert all(line.startswith('data:') for line in fields), fields
-        data = '\n'.join(line[5:].removeprefix(' ') for line in fields)
-        payload = json.loads(data)
-        assert 'error' not in payload, f"Streaming backend error: {payload['error']}"
-        deltas.append(payload['text'])
-    assert sum(bool(delta) for delta in deltas) > 1, deltas
-    assert_text(''.join(deltas))
+def check_cohere_api(base, samples):
+    endpoint = base + '/v1/audio/transcriptions'
+    upload = ['curl', '-sS', '--max-time', '600', '-F', f'file=@{samples}']
+    for model in ('cohere-transcribe-2.0-nano', 'cohere-transcribe-2.0'):
+        args = upload + ['-F', f'model={model}']
+
+        # One request downloads the checkpoint into this app's cache.
+        result = run(args + ['--fail-with-body', '-F', 'language=en-US', '-F', 'stream=false', endpoint],
+                     capture_output=True, text=True, timeout=610)
+        expected = json.loads(result.stdout)['text']
+        assert_reference_transcript(expected)
+        result = run(args + ['--fail-with-body', '-H', 'Accept: text/event-stream',
+                             '-F', 'language=en-US', '-F', 'stream=true', '-F', 'diarize=true', '-D', '-', endpoint],
+                     capture_output=True, text=True, timeout=610)
+        headers, body = result.stdout.split('\n\n', 1)
+        assert 'content-type: text/event-stream' in headers.lower(), headers
+        events = assert_transcript(body, lambda text: assert_same_transcript(text, expected))
+        speakers = [e for e in events if e['type'] == 'transcript.text.segment']
+        assert speakers and all(s['speaker'] and 0 <= s['start'] < s['end'] <= 11.01 and s['text'] for s in speakers), speakers
+        assert_reference_transcript(' '.join(s['text'] for s in speakers))
+        print(f'{model}: JSON and SSE match, with real speaker intervals on SSE', flush=True)
+
+    args = upload + ['-F', 'model=cohere-transcribe-2.0-nano']
+    for option, message in (
+        ('language=ru', 'Unsupported Cohere transcription language'),
+        ('response_format=srt', 'Unsupported response_format'),
+        ('prompt=example', 'prompt is not supported'),
+    ):
+        result = run(args + ['-F', option, '-w', '\n%{http_code}', endpoint],
+                     capture_output=True, text=True, timeout=30)
+        body, status = result.stdout.rsplit('\n', 1)
+        assert status == '400' and message in json.loads(body)['error']['message'], result.stdout
+
+    result = run(args + ['--fail-with-body', '-F', 'language=auto', '-F', 'response_format=text', endpoint],
+                 capture_output=True, text=True, timeout=610)
+    assert_reference_transcript(result.stdout)
+    print('Cohere: batch, SSE and Nano auto detection passed', flush=True)
+
+def check_model_readiness(base, catalog_response):
+    endpoint = base + '/v1/audio/transcriptions'
+    expected = {'batch': models[0], 'file_stream': models[0], 'live': 'tinyasr-en-ru-uk'}
+    assert catalog_response['defaults'] == expected, catalog_response['defaults']
+    assert catalog_response['stream_event_formats'] == ['openai']
+
+    def status(query, code='200'):
+        raw = run(['curl', '-sS', '--max-time', '20', '-w', '\n%{http_code}', endpoint + '/status?' + query],
+                  capture_output=True, text=True, timeout=25).stdout
+        body, actual = raw.rsplit('\n', 1)
+        assert actual == code, raw
+        return json.loads(body)
+
+    for mode, model in expected.items():
+        implicit = status('mode=' + mode)
+        explicit = status('mode=' + mode + '&model=' + model)
+        assert implicit['model'] == explicit['model'] == model
+        assert implicit['mode'] == explicit['mode'] == mode
+        assert implicit['availability'] == explicit['availability']
+        assert 'initialized' not in implicit and 'initialized' not in explicit
+
+    live = status('mode=live&model=tinyasr&language=en-US')
+    assert live['model'] == expected['live'] and live['availability'] == 'local' and isinstance(live['resident'], bool)
+    for query in ('mode=live&model=parakeet-tdt-0.6b-v2', 'mode=live&diarize=true',
+                  'mode=live&model=tinyasr&language=ja', 'mode=batch&model=not-a-model'):
+        assert status(query, '400')['error']['type'] == 'invalid_request_error'
+
+    # The unpublished warm-up route must not be required or exposed.
+    result = run(['curl', '-sS', '--max-time', '5', '-o', '/dev/null', '-w', '%{http_code}',
+                  '-H', 'Content-Type: application/json', '-d', '{}', endpoint + '/prepare'],
+                 capture_output=True, text=True, timeout=10)
+    assert result.stdout == '404', result.stdout
+    print('Per-mode defaults, canonical aliases and read-only status verified', flush=True)
+
+
+def check_model_capabilities(base, fixture, catalog):
+    lookup = {item['id']: item for item in catalog}
+    for model, output, live, speakers in (
+        ('tinyasr-en-ru-uk', 'incremental', True, []),
+        ('parakeet-tdt-0.6b-v2', 'final', False, ['json', 'verbose_json']),
+        ('parakeet-tdt-0.6b-v3', 'final', False, ['json', 'verbose_json']),
+        ('nemotron-speech-streaming-en-0.6b', 'final', True, ['json', 'verbose_json']),
+        ('nemotron-3.5-asr-streaming-multilingual-0.6b', 'final', True, ['json', 'verbose_json']),
+        ('nemotron-labs-unified-asr-0.6b', 'incremental', True, ['json', 'verbose_json']),
+        ('cohere-transcribe-2.0-nano', 'final', True, ['json']),
+        ('cohere-transcribe-2.0', 'final', False, ['json']),
+    ):
+        entry = lookup[model]
+        data = entry['capabilities']
+        assert data['stream_output'] == output, (model, data)
+        assert data['live_audio'] is entry['supports_live_streaming'] is live, (model, data)
+        if model.startswith('cohere-'):
+            assert entry['supports_streaming'] is True and not entry['default'], entry
+        assert data['diarization_formats'] == (speakers + ['diarized_json'] if speakers else []), (model, data)
+        assert data['stream_diarization_formats'] == (['json', 'diarized_json'] if speakers else []), (model, data)
+        assert data['stream_formats'] == (['text', 'json', 'diarized_json'] if speakers else ['text', 'json']), (model, data)
+        assert data['allows_prompt'] is False, (model, data)
+        assert data.get('stream_output_with_diarization') == ('final' if speakers else None), (model, data)
+
+    url = base + '/v1/audio/transcriptions'
+    args = ['curl', '-sS', '--max-time', '30', '-F', f'file=@{fixture}', '-w', '\n%{http_code}']
+    for model, flags, reason in (
+        ('tinyasr-en-ru-uk', ('diarize=true',), 'diarize=true'),
+        ('parakeet-tdt-0.6b-v3', ('diarize=true', 'response_format=text'), 'diarize=true'),
+        ('cohere-transcribe-2.0-nano', ('response_format=srt',), 'Unsupported response_format'),
+        ('parakeet-tdt-0.6b-v2', ('prompt=test',), 'prompt is not supported'),
+        ('nemotron-speech-streaming-en-0.6b', ('language=ru',), 'Unsupported language'),
+        ('not-a-model', (), 'is not available'),
+    ):
+        options = [item for flag in flags for item in ('-F', flag)]
+        response = run(args + ['-F', f'model={model}', *options, url],
+                       capture_output=True, text=True, timeout=35)
+        body, status = response.stdout.rsplit('\n', 1)
+        payload = json.loads(body)
+        assert status == ('404' if model == 'not-a-model' else '400'), (model, payload)
+        assert payload['error']['type'] == 'invalid_request_error' and reason in payload['error']['message'], payload
+
+    full = 'cohere-transcribe-2.0'
+    status = run(['curl', '-sS', '--max-time', '10', '-w', '\n%{http_code}',
+                  url + '/status?mode=live&model=' + full],
+                 capture_output=True, text=True, timeout=15)
+    status_body, status_code = status.stdout.rsplit('\n', 1)
+    assert status_code == '400', status.stdout
+    error = json.loads(status_body)['error']
+    assert error['type'] == 'invalid_request_error' and 'does not support live audio' in error['message'], error
+    for mode in ('batch', 'file_stream'):
+        response = run(['curl', '-fsS', '--max-time', '10', f'{url}/status?mode={mode}&model={full}'],
+                       capture_output=True, text=True, timeout=15)
+        status = json.loads(response.stdout)
+        assert status['model'] == full and status['mode'] == mode, status
+        assert status['availability'] in ('local', 'missing'), status
+
+    for flag in ('diarize=true', 'response_format=text', 'prompt=test', 'model=' + full):
+        result = run(['curl', '-sS', '--max-time', '10', '-o', '/dev/null', '-w', '%{http_code}',
+                      '-H', 'Connection: Upgrade', '-H', 'Upgrade: websocket',
+                      '-H', 'Sec-WebSocket-Version: 13', '-H', 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==',
+                      url + '/live?' + flag], capture_output=True, text=True, timeout=15)
+        assert result.stdout == '400', (flag, result.stdout)
+    print('Model capability descriptors and unsupported HTTP/WebSocket options verified', flush=True)
+
+
+def check_diarization_api(base, fixture):
+    endpoint = base + '/v1/audio/transcriptions'
+    with wave.open(str(fixture)) as recording:
+        duration = recording.getnframes() / recording.getframerate()
+    request = ['curl', '-fsS', '--max-time', '600', '-F', f'file=@{fixture}',
+               '-F', 'language=en', '-F', 'response_format=diarized_json', '-F', 'chunking_strategy=auto']
+    models = (
+        'parakeet-tdt-0.6b-v2',
+        'parakeet-tdt-0.6b-v3',
+        'nemotron-speech-streaming-en-0.6b',
+        'nemotron-3.5-asr-streaming-multilingual-0.6b',
+        'nemotron-labs-unified-asr-0.6b',
+        'cohere-transcribe-2.0-nano',
+        'cohere-transcribe-2.0',
+    )
+    failures = []
+    for model in models:
+        args = request + ['-F', f'model={model}']
+        for streaming in (False, True):
+            mode = 'SSE' if streaming else 'JSON'
+            flags = ['-F', 'stream=true', '-H', 'Accept: text/event-stream'] if streaming else []
+            try:
+                response = run(args + flags + [endpoint], capture_output=True, text=True, timeout=610)
+                if streaming:
+                    events = assert_transcript(response.stdout, assert_nonempty_text)
+                    speakers = [e for e in events if e['type'] == 'transcript.text.segment']
+                else:
+                    batch = json.loads(response.stdout)
+                    assert_nonempty_text(batch['text'])
+                    assert batch['task'] == 'transcribe' and abs(batch['duration'] - duration) < 0.02, batch
+                    speakers = batch['segments']
+                assert_speaker_attribution(speakers, model, duration)
+                print(f'{model}: two-speaker phrase attribution passed in {mode}', flush=True)
+            except (AssertionError, KeyError, ValueError, subprocess.SubprocessError) as error:
+                message = f'{model} {mode}: {error}'
+                print(message, flush=True)
+                failures.append(message)
+    return failures
+
+
+def assert_nonempty_text(text):
+    assert text.strip(), 'No recognized text'
+
+
+def assert_speaker_attribution(speakers, model, duration):
+    assert speakers and all(
+        s['speaker'] and 0 <= s['start'] < s['end'] <= duration + 0.01 and s['text'].strip()
+        for s in speakers
+    ), (model, speakers)
+    # Either phrase identifies the first voice; "paper lantern" can be
+    # misrecognized even when a model assigns the speaker correctly.
+    first_anchors = ('paper lantern', 'arrived at the house')
+    first = {s['speaker'] for s in speakers if any(anchor in s['text'].lower() for anchor in first_anchors)}
+    second = {s['speaker'] for s in speakers if 'silver compass' in s['text'].lower()}
+    assert first and second and first.isdisjoint(second), (model, speakers)
+
+
+def check_cohere_live_api(base, samples, long_fixture):
+    model = 'cohere-transcribe-2.0-nano'
+    url = f'{base}/v1/audio/transcriptions/status?mode=live&language=en&model={model}'
+
+    def availability():
+        response = run(['curl', '-fsS', '--max-time', '10', url],
+                       capture_output=True, text=True, timeout=15)
+        return json.loads(response.stdout)['availability']
+
+    # No explicit prepare or duplicate download on first live use.
+    smoke_live_model(base, samples, model, 'en', ['ask not', 'your country'], cold=availability() == 'missing')
+    after = availability()
+    assert after == 'local', f'{model}: availability after the short live session is {after!r}'
+
+    # The system TTS voice can render the old “long” fixture in only 11 s.
+    # Replay the pinned speech twice, with a pause to exercise a second utterance.
+    with wave.open(str(samples)) as source, wave.open(str(long_fixture), 'wb') as fixture:
+        assert (source.getnchannels(), source.getsampwidth(), source.getframerate()) == (1, 2, 16000)
+        speech = source.readframes(source.getnframes())
+        fixture.setparams(source.getparams())
+        fixture.writeframes(speech + bytes(2 * 16000 * 2) + speech)
+    with wave.open(str(long_fixture)) as fixture:
+        duration = fixture.getnframes() / fixture.getframerate()
+        assert duration == 24, f'Unexpected Cohere live fixture duration: {duration:.3f} s'
+    final = smoke_live_model(base, long_fixture, model, 'en', ['ask not', 'your country'])
+    assert ' '.join(final.casefold().split()).count('ask not') >= 2, (
+        f'{model}: the final text must include the anchor in both utterances: {final!r}'
+    )
+    print(f'{model}: verified both utterances in the {duration:.0f} s live session', flush=True)
+
+
+def assert_same_transcript(actual, expected):
+    assert actual == expected, (actual, expected)
+
+
+def assert_incremental_transcript(body, assert_text=assert_sample_transcript, *, minimum_chunks=2):
+    return assert_transcript(body, assert_text, minimum_deltas=minimum_chunks)
 
 
 def check_sse_fixtures():
     frames = (
-        'data: {"text":"lazy dog"}\n',
-        'data: {"text":" good day"}\n',
-        'event: end\ndata: \n',
+        'data: {"type":"transcript.text.delta","delta":"lazy dog"}\n',
+        'data: {"type":"transcript.text.delta","delta":" good day"}\n',
+        'data: {"type":"transcript.text.done","text":"lazy dog good day"}\n',
     )
     valid = '\n'.join(frames) + '\n'
     assert_incremental_transcript(valid)
@@ -66,10 +285,10 @@ def check_sse_fixtures():
     ):
         try:
             assert_incremental_transcript(body)
-        except AssertionError:
+        except (AssertionError, KeyError, ValueError):
             continue
         raise AssertionError('Accepted malformed SSE: ' + name)
-    print('SSE fixtures passed: valid stream, joined events, truncated end', flush=True)
+    print('OpenAI SSE fixtures passed: valid stream, joined events, truncated end', flush=True)
 
 
 def check_unified_api(base, audio, evidence):
@@ -85,41 +304,28 @@ def check_unified_api(base, audio, evidence):
                 capture_output=True, text=True, timeout=620)
     (evidence / 'nemotron-unified.json').write_text(batch.stdout)
     assert_sample_transcript(json.loads(batch.stdout)['text'])
-    # Preserve the generated input for byte-for-byte reproduction on a physical Mac.
-    synthetic_input = audio.read_bytes()
-    (evidence / 'nemotron-unified-input-synthetic.wav').write_bytes(synthetic_input)
-    print('Unified synthetic WAV SHA-256:', hashlib.sha256(synthetic_input).hexdigest(), flush=True)
-
-    # The existing pinned whisper.cpp checkout contains the exact sample
-    # already verified on the physical Mac. Keep the synthetic assertions too.
+    # The streaming encoder can miss macOS-synthesized speech that the batch
+    # encoder recognizes. Use a fixed recording of real speech to verify SSE
+    # through both model IDs; keep synthetic speech coverage for batch above.
     reference_audio = audio.parent / 'whisper.cpp' / 'samples' / 'jfk.wav'
     reference_sha = hashlib.sha256(reference_audio.read_bytes()).hexdigest()
     assert reference_sha == '59dfb9a4acb36fe2a2affc14bacbee2920ff435cb13cc314a08c13f66ba7860e', reference_sha
-    print('Unified reference WAV SHA-256:', reference_sha, flush=True)
-
-    streams = []
-    for model, fixture, output, assert_text in (
-        (unified_model, audio, 'nemotron-unified-canonical.sse', assert_sample_transcript),
-        ('nemotron-unified', audio, 'nemotron-unified.sse', assert_sample_transcript),
-        (unified_model, reference_audio, 'nemotron-unified-jfk.sse', assert_reference_transcript),
+    for model, output in (
+        (unified_model, 'nemotron-unified-jfk.sse'),
+        ('nemotron-unified', 'nemotron-unified-alias-jfk.sse'),
     ):
-        streamed = run(['curl', '-fsS', '--max-time', '600', '-F', 'file=@' + str(fixture),
+        streamed = run(['curl', '-fsS', '--max-time', '600', '-F', 'file=@' + str(reference_audio),
                         '-F', 'response_format=json', '-w', '\n%{content_type}', '-F', 'model=' + model,
-                        '-F', 'language=en', '-F', 'stream=true', '-H', 'Accept: text/event-stream', url],
+                        '-F', 'language=en', '-F', 'stream=true', url],
                        capture_output=True, text=True, timeout=620)
         stream_body, content_type = streamed.stdout.rsplit('\n', 1)
         (evidence / output).write_text(stream_body)
-        streams.append((output, stream_body, content_type, assert_text))
-    failures = []
-    for output, stream_body, content_type, assert_text in streams:
+        assert content_type.partition(';')[0].strip().lower() == 'text/event-stream', (model, content_type)
         try:
-            assert content_type.partition(';')[0].strip().lower() == 'text/event-stream', content_type
-            assert_incremental_transcript(stream_body, assert_text)
-        except (AssertionError, ValueError, KeyError) as error:
-            failures.append(f'{output}: {error}')
-        else:
-            print(f'Debug: {output} incremental SSE passed', flush=True)
-    assert not failures, '; '.join(failures)
+            assert_incremental_transcript(stream_body, assert_reference_transcript)
+        except (AssertionError, KeyError, ValueError) as error:
+            raise AssertionError(f'{output} ({model}): invalid incremental transcript: {error}') from error
+        print(f'Debug: {output} incremental SSE passed', flush=True)
     voice_list = subprocess.check_output(['say', '-v', '?'], text=True).splitlines()
     russian_voice = next((row.split('ru_RU')[0].strip() for row in voice_list if 'ru_RU' in row), None)
     if russian_voice:
@@ -171,35 +377,34 @@ def timed_stream(port, wav, model, *, abandon_after_first=False):
 
 
 def read_sse(response, start, model, *, abandon_after_first=False):
-    frame, text, first, terminators, pieces = [], [], None, 0, 0
+    frame, pieces, first, final = [], [], None, None
     while raw := response.readline():
         line = raw.decode("utf-8").rstrip("\r\n")
         if line:
             frame.append(line)
             continue
-        if any(row == "event: end" for row in frame):
-            terminators += 1
-        elif fields := [row[5:].removeprefix(" ") for row in frame if row.startswith("data:")]:
-            if terminators:
-                raise ValueError(f"{model}: received data after the terminal event")
-            payload = json.loads("\n".join(fields))
-            if "error" in payload:
-                raise ValueError(f"{model}: {payload['error']}")
-            piece = payload.get("text", "")
-            if not isinstance(piece, str):
-                raise ValueError(f"{model}: nonstring transcript delta")
-            text.append(piece)
-            if piece.strip():
-                first = first or time.perf_counter_ns()
-                pieces += 1
-                if abandon_after_first:
-                    return {"first_ms": (first - start) / 1e6, "transcript": "".join(text), "segments": pieces}
+        event = parse_frame("\n".join(frame))
         frame = []
+        if not event:
+            continue
+        assert final is None, (model, event)
+        kind = event["type"]
+        if kind == "error":
+            raise ValueError(f"{model}: {event['error']}")
+        if kind == "transcript.text.done":
+            final = event["text"]
+            first = first or time.perf_counter_ns()
+        elif kind == "transcript.text.delta":
+            pieces.append(event["delta"])
+            if event["delta"].strip():
+                first = first or time.perf_counter_ns()
+                if abandon_after_first:
+                    return {"first_ms": (first - start) / 1e6, "transcript": "".join(pieces), "segments": len(pieces)}
     end = time.perf_counter_ns()
-    if not first or terminators != 1 or frame:
-        raise ValueError(f"{model}: expected committed text and exactly one complete terminal event")
+    if not first or final is None or frame:
+        raise ValueError(f"{model}: expected a final complete transcript event")
     return {"first_ms": (first - start) / 1e6, "total_ms": (end - start) / 1e6,
-            "segments": pieces, "transcript": "".join(text)}
+            "segments": len(pieces), "transcript": final}
 
 
 def benchmark_streams(reference, evidence, startup_stream):
@@ -243,6 +448,75 @@ def benchmark_streams(reference, evidence, startup_stream):
         output.write_text(json.dumps(report, indent=2))
 
 
+def check_openai_stream(base, fixture, evidence):
+    endpoint = base + '/v1/audio/transcriptions'
+    args = ['curl', '-fsS', '--max-time', '180', '-F', 'language=en', '-F', 'stream=true']
+
+    def request(model, audio=fixture):
+        result = run([*args, '-F', f'file=@{audio}', '-F', f'model={model}', '-D', '-', endpoint],
+                     capture_output=True, text=True, timeout=190)
+        headers, body = result.stdout.split('\n\n', 1)
+        assert 'content-type: text/event-stream' in headers.lower(), headers
+        return body
+
+    assert_transcript(request('tinyasr'), assert_reference_transcript, minimum_deltas=2)
+    assert_transcript(request('parakeet-tdt-0.6b-v3'), assert_reference_transcript)
+    silence = evidence / 'silence-openai.wav'
+    try:
+        with wave.open(str(silence), 'wb') as quiet:
+            quiet.setparams((1, 2, 16000, 0, 'NONE', 'not compressed'))
+            quiet.writeframes(bytes(2 * 16000 * 3))
+        for model in ('tinyasr', 'parakeet-tdt-0.6b-v3'):
+            frames = read_stream(request(model, silence))
+            assert frames[-1]['type'] == 'transcript.text.done', (model, frames)
+    finally:
+        silence.unlink(missing_ok=True)
+
+    invalid = evidence / 'invalid-openai.wav'
+    try:
+        invalid.write_text('This is not a WAV file.')
+        for model in ('tinyasr', 'parakeet-tdt-0.6b-v3'):
+            failure = read_stream(request(model, invalid), success=False)
+            assert failure[-1]['error']['code'] == 'recognition_failed', (model, failure)
+    finally:
+        invalid.unlink(missing_ok=True)
+
+    for fmt in ('srt', 'vtt', 'verbose_json'):
+        result = run(['curl', '-sS', '--max-time', '30', '-F', f'file=@{fixture}', '-F', 'stream=true',
+                      '-F', f'response_format={fmt}', '-w', '\n%{http_code}', endpoint],
+                     capture_output=True, text=True, timeout=35)
+        body, status = result.stdout.rsplit('\n', 1)
+        assert status == '400' and json.loads(body)['error']['type'] == 'invalid_request_error', result.stdout
+
+    if sdk_python := os.environ.get('OPENAI_SDK_TEST_PYTHON'):
+        run([sdk_python, 'scripts/test_openai_sdk.py', base, str(fixture), '--diarized', '--realtime'], timeout=420)
+    print('OpenAI SSE: incremental and final-only files, silence and failures verified', flush=True)
+
+
+def wait_for_file_slot_after_disconnect(port):
+    # The client closing its socket and the server releasing the lease are asynchronous.
+    # Probe using multipart with no file, so retries never start another transcription.
+    boundary = uuid.uuid4().hex
+    body = f'--{boundary}--\r\n'.encode()
+    deadline = time.monotonic() + 5
+    while (remaining := deadline - time.monotonic()) > 0:
+        connection = http.client.HTTPConnection('localhost', port, timeout=remaining)
+        try:
+            connection.request('POST', '/v1/audio/transcriptions', body, {
+                'Content-Type': f'multipart/form-data; boundary={boundary}',
+            })
+            with connection.getresponse() as response:
+                status, error = response.status, json.loads(response.read())['error']
+        finally:
+            connection.close()
+        if status == 400:
+            assert error['type'] == 'invalid_request_error', error
+            return
+        assert status == 429 and error['code'] == 'rate_limit_exceeded', (status, error)
+        time.sleep(0.05)
+    raise AssertionError('The file slot stayed busy for 5 seconds after closing the TinyASR stream')
+
+
 def check_tinyasr(base, catalog, fixture, evidence):
     model = next(m for m in catalog if m['id'] == 'tinyasr-en-ru-uk')
     assert model['provider'] == 'tinyasr' and model['supports_streaming']
@@ -274,12 +548,7 @@ def check_tinyasr(base, catalog, fixture, evidence):
                            '-F', 'model=tinyasr', '-F', 'language=en', '-F', 'stream=true',
                            '-F', 'response_format=json', '-H', 'Accept: ' + accept, endpoint],
                           capture_output=True, text=True, timeout=70).stdout
-            if accept == 'text/event-stream':
-                prelude, error, terminal, rest = failure.split('\n\n')
-                assert prelude == ':ok' and terminal.rstrip() == 'event: end\ndata:'
-                assert not rest and error.startswith('event: error\ndata: ')
-                failure = error.removeprefix('event: error\ndata: ')
-            assert json.loads(failure) == {'error': 'TinyASR could not transcribe the audio'}
+            assert read_stream(failure, success=False)[-1]['error']['code'] == 'recognition_failed', failure
     finally:
         invalid.unlink(missing_ok=True)
 
@@ -297,6 +566,7 @@ def check_tinyasr(base, catalog, fixture, evidence):
         assert json.loads(padded_batch)['segments'][0] == report['segments'][0]
         if evidence.name == 'Distribution':
             abandoned = timed_stream(12017, long_tail.read_bytes(), 'tinyasr', abandon_after_first=True)
+            wait_for_file_slot_after_disconnect(12017)
             continued = timed_stream(12017, fixture.read_bytes(), 'tinyasr')
             assert continued['transcript'].startswith(abandoned['transcript'])
             assert_reference_transcript(continued['transcript'])
@@ -306,14 +576,14 @@ def check_tinyasr(base, catalog, fixture, evidence):
     finally:
         long_tail.unlink(missing_ok=True)
 
-    chunked = request('-f', '-F', 'model=tinyasr', '-F', 'language=en', '-F', 'stream=true',
-                      '-F', 'response_format=json')
-    assert ''.join(json.loads(line)['text'] for line in chunked.splitlines()) == report['text']
+    with_no_accept = request('-f', '-F', 'model=tinyasr', '-F', 'language=en', '-F', 'stream=true',
+                             '-F', 'response_format=json')
+    assert read_stream(with_no_accept)[-1]['text'] == report['text']
 
     for rejected in (['-F', 'language=ja'], ['-F', 'diarize=true'],
                      ['-F', 'stream=true', '-F', 'response_format=srt']):
         assert request('-F', 'model=tinyasr', '-o', '/dev/null', '-w', '%{http_code}', *rejected) == '400'
-    print('TinyASR catalog, timestamped batch, incremental SSE, chunked output and rejection passed', flush=True)
+    print('TinyASR catalog, timestamped batch, incremental SSE without negotiation and rejection passed', flush=True)
 
 
 if sys.argv[1] in ('check-sse', 'prepare'):
@@ -333,6 +603,23 @@ if sys.argv[1] == 'prepare':
     run(['say', '-v', voice, '-r', '140', '-o', str(root / 'sample.aiff'),
          'The quick brown fox jumps over the lazy dog. Today is a good day to test speech recognition.'])
     run(['afconvert', '-f', 'WAVE', '-d', 'LEI16@16000', '-c', '1', str(root / 'sample.aiff'), str(audio)])
+    second_voice = next(line.split('en_GB')[0].strip() for line in voices.splitlines() if 'en_GB' in line)
+    recordings = []
+    for i, (speaker, phrase) in enumerate((
+        (voice, 'Good morning everyone. There is a paper lantern hanging beside the front door. '
+                'I remember seeing it when we arrived at the house yesterday afternoon.'),
+        (second_voice, 'Thank you for the directions. I have a silver compass in my pocket. '
+                       'Perhaps we can use it when we go for a walk in the garden later this evening.'),
+    )):
+        aiff = root / f'cohere-speaker-{i}.aiff'
+        wav = aiff.with_suffix('.wav')
+        run(['say', '-v', speaker, '-r', '150', '-o', str(aiff), phrase])
+        run(['afconvert', '-f', 'WAVE', '-d', 'LEI16@16000', '-c', '1', str(aiff), str(wav)])
+        with wave.open(str(wav)) as segment:
+            recordings.append(segment.readframes(segment.getnframes()))
+    with wave.open(str(root / 'cohere-speakers.wav'), 'wb') as fixture:
+        fixture.setparams((1, 2, 16000, 0, 'NONE', 'not compressed'))
+        fixture.writeframes(bytes(16000) + bytes(48000).join(recordings) + bytes(16000))
     (evidence / 'voice.txt').write_text(voice)
     project = Path('WhisperServer.xcodeproj/project.pbxproj')
     old = '../../calls/whisper.cpp/build-apple/whisper.xcframework'
@@ -371,6 +658,9 @@ provenance = {
     'build': info['CFBundleVersion'],
     'signing': 'ad-hoc; not notarized' if configuration == 'Distribution' else 'unsigned CI build',
 }
+debug_dylib = app.with_name('WhisperServer.debug.dylib')
+if debug_dylib.is_file():
+    provenance['debug_dylib_sha256'] = hashlib.sha256(debug_dylib.read_bytes()).hexdigest()
 assert provenance['architecture'] == 'arm64'
 (evidence / 'provenance.json').write_text(json.dumps(provenance, indent=2))
 print(json.dumps(provenance), flush=True)
@@ -397,7 +687,8 @@ with (evidence / 'app.log').open('w') as log:
             time.sleep(1)
         else:
             raise AssertionError('Server startup timed out')
-        catalog = json.loads(ready.stdout)['data']
+        catalog_response = json.loads(ready.stdout)
+        catalog = catalog_response['data']
         (evidence / 'models.json').write_text(ready.stdout)
         assert next(m for m in catalog if m['id'] == models[0])['default']
         assert not next(m for m in catalog if m['id'] == models[1])['default']
@@ -405,11 +696,12 @@ with (evidence / 'app.log').open('w') as log:
         assert {'default', 'fluid-default'} <= set(v3_aliases)
         print(configuration + ': catalog, v2 persisted startup selection and v3 aliases passed', flush=True)
         reference = root / 'whisper.cpp/samples/jfk.wav'
+        check_model_readiness(base, catalog_response)
         if configuration == 'Distribution':
             startup_stream = timed_stream(12017, reference.read_bytes(), 'tinyasr')
         check_tinyasr(base, catalog, reference, evidence)
         check_live(base, reference)
-        # Existing validators cover all five formats, SSE/chunked and opt-in diarization.
+        # Existing validators cover all five formats, standard SSE and opt-in diarization.
         env = dict(os.environ, TEST_AUDIO=str(audio), FLUID_MODELS_OVERRIDE=','.join(models))
         with (evidence / 'api-suite.log').open('w') as output:
             run(['bash', 'test_api.sh', '--only=fluid'], env=env, stdout=output, stderr=subprocess.STDOUT, timeout=1800)
@@ -417,10 +709,20 @@ with (evidence / 'app.log').open('w') as log:
         if configuration == 'Debug':
             # One small model covers Whisper timestamps and both streaming transports.
             env = dict(os.environ, TEST_AUDIO=str(audio), WHISPER_MODELS_OVERRIDE='tiny-q5_1')
-            with (evidence / 'whisper-api-suite.log').open('w') as output:
-                run(['bash', 'test_api.sh', '--only=whisper'], env=env,
-                    stdout=output, stderr=subprocess.STDOUT, timeout=900)
+            whisper_suite_log = evidence / 'whisper-api-suite.log'
+            try:
+                with whisper_suite_log.open('w') as output:
+                    run(['bash', 'test_api.sh', '--only=whisper'], env=env,
+                        stdout=output, stderr=subprocess.STDOUT, timeout=900)
+            except subprocess.CalledProcessError:
+                print('\n'.join(whisper_suite_log.read_text().splitlines()[-25:]), flush=True)
+                for line in (evidence / 'app.log').read_text(errors='replace').splitlines():
+                    if 'request-id=upload-admission-' in line and '-held-' in line:
+                        print(line, flush=True)
+                raise
             print('Debug: Whisper Tiny API suite passed', flush=True)
+            check_openai_stream(base, reference, evidence)
+            check_openai_realtime(base, reference)
         for model in [None, models[1], models[0], 'default', 'fluid-default']:
             args = ['curl', '-sf', '--max-time', '180', '-F', 'file=@' + str(audio), '-F', 'response_format=json']
             if model:
@@ -435,12 +737,17 @@ with (evidence / 'app.log').open('w') as log:
                               '-F', 'file=@' + str(audio), '-F', 'model=' + model, '-F', 'stream=true',
                               '-F', 'response_format=' + fmt, base + '/v1/audio/transcriptions'], capture_output=True, text=True)
                 body, status = result.stdout.rsplit('\n', 1)
-                assert status == '400' and 'only text/json' in json.loads(body)['error']
+                assert status == '400' and 'allowed: text, json' in json.loads(body)['error']['message']
         unified = next(m for m in catalog if m['id'] == unified_model)
         assert not unified['default'] and 'nemotron-unified' in unified['aliases']
         assert any(m['id'] == 'nemotron-3.5-asr-streaming-multilingual-0.6b' for m in catalog)
         if configuration == 'Debug':
+            check_model_capabilities(base, reference, catalog)
+            check_cohere_api(base, reference)
             check_unified_api(base, audio, evidence)
+            failures = check_diarization_api(base, root / 'cohere-speakers.wav')
+            assert not failures, '\n'.join(failures)
+            check_cohere_live_api(base, reference, evidence / 'cohere-long.wav')
         print(configuration + ': six timestamp-streaming rejections passed', flush=True)
         (evidence / 'api-passed.txt').write_text('Fluid suite, selected/default aliases, sequential switching and timestamp streaming rejection passed.\n')
     finally:

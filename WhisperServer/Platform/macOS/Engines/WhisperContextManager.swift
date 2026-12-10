@@ -208,10 +208,10 @@ class WhisperContextManager {
     }
     
     /// Creates an isolated Whisper context for chunk processing that doesn't interfere with shared context
-    /// This function MUST be called from within a lock.
     /// - Parameter modelPaths: The paths to the model files.
     /// - Returns: An `OpaquePointer` to a new isolated Whisper context, or `nil` on failure.
     static func createIsolatedContext(modelPaths: (binPath: URL, encoderDir: URL)?) -> OpaquePointer? {
+        lock.lock(); defer { lock.unlock() }
         guard let paths = modelPaths else {
             return nil
         }
