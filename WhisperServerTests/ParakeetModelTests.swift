@@ -163,7 +163,7 @@ final class ParakeetModelTests: XCTestCase {
     }
 
     func testParakeetGateSharesOnlyTheInFlightLoad() async throws {
-        let gate = FluidTranscriptionService.ParakeetLoadGate<Int>()
+        let gate = FluidTranscriptionService.ModelLoadGate<Int>()
         let cache = URL(fileURLWithPath: "/parakeet-test")
         let calls = LoadCounter()
         let results = try await withThrowingTaskGroup(of: Int.self, returning: [Int].self) { group in

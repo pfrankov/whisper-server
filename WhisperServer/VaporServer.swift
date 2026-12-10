@@ -219,6 +219,17 @@ final class VaporServer {
         }
     }
 
+    private func fluidJSONPayload(
+        _ result: FluidTranscriptionService.TranscriptionResult,
+        includeDiarization: Bool
+    ) -> [String: Any] {
+        var payload: [String: Any] = ["text": result.text]
+        if includeDiarization {
+            payload["speaker_segments"] = serializeSpeakerSegments(result.speakerSegments)
+        }
+        return payload
+    }
+
     private func verboseJSON(
         for result: FluidTranscriptionService.TranscriptionResult,
         includeDiarization: Bool
@@ -509,7 +520,7 @@ final class VaporServer {
                     type: "audio.transcription",
                     aliases: aliases,
                     supportsStreaming: true,
-                    supportsLiveStreaming: descriptor.parakeetVersion == nil,
+                    supportsLiveStreaming: descriptor.supportsLiveStreaming,
                     isDefault: isDefault
                 )
             }
@@ -727,9 +738,45 @@ final class VaporServer {
             }
 
             let fluidLanguage = whisperReq.language
+            var cohereLanguage: CohereAsrConfig.Language?
             if provider == .fluid {
                 if fluidModelDescriptor == nil {
                     fluidModelDescriptor = self.modelManager.selectedFluidModelDescriptor
+                }
+                if let cohere = fluidModelDescriptor?.cohereModel {
+                    shouldCleanupTempFileOnExit = true
+                    guard responseFormat == .text || responseFormat == .json,
+                          whisperReq.prompt?.isEmpty != false else {
+                        throw Abort(.badRequest, reason: "Cohere supports text/json without prompt.")
+                    }
+                    do {
+                        cohereLanguage = try CohereTranscriptionService.language(for: fluidLanguage)
+                    } catch {
+                        throw Abort(.badRequest, reason: "Unsupported Cohere transcription language.")
+                    }
+                    if isStreaming {
+                        shouldCleanupTempFileOnExit = false
+                    } else {
+                        let result: FluidTranscriptionService.TranscriptionResult
+                        do {
+                            result = try await CohereTranscriptionService.transcribe(
+                                tempFileURL, model: cohere, language: cohereLanguage,
+                                includeDiarization: includeDiarization && responseFormat == .json
+                            )
+                        } catch CohereTranscriptionService.Failure.invalidAudio {
+                            throw Abort(.badRequest, reason: "Cohere requires valid audio up to 10 minutes long.")
+                        } catch {
+                            req.logger.warning("Cohere transcription failed", metadata: ["error": "\(error)"])
+                            throw Abort(.internalServerError, reason: "Cohere transcription failed.")
+                        }
+                        let body = responseFormat == .text
+                            ? result.text
+                            : (self.jsonString(self.fluidJSONPayload(result, includeDiarization: includeDiarization))
+                                ?? "{\"error\":\"Failed to encode JSON response\"}")
+                        var headers = HTTPHeaders()
+                        headers.add(name: "Content-Type", value: self.contentType(for: responseFormat))
+                        return Response(status: .ok, headers: headers, body: .init(string: body))
+                    }
                 }
                 if fluidModelDescriptor?.id == NemotronTranscriptionService.unifiedModelID,
                    NemotronTranscriptionService.unifiedLanguage(fluidLanguage) == nil {
@@ -909,6 +956,26 @@ final class VaporServer {
                                     }
                                 }
 
+                                if let cohere = descriptor.cohereModel {
+                                    do {
+                                        let result = try await CohereTranscriptionService.transcribe(
+                                            tempFileURL, model: cohere, language: cohereLanguage,
+                                            includeDiarization: includeDiarization && responseFormat == .json
+                                        )
+                                        let output = responseFormat == .json
+                                            ? (self.jsonString(self.fluidJSONPayload(
+                                                result, includeDiarization: includeDiarization
+                                            )) ?? "{\"error\":\"Failed to encode JSON response\"}") + "\n"
+                                            : result.text + "\n"
+                                        writeFluidChunk(output)
+                                        progressTracker.markComplete()
+                                    } catch {
+                                        req.logger.warning("Cohere transcription failed", metadata: ["error": "\(error)"])
+                                        writeFluidChunk("{\"error\":\"Cohere transcription failed\"}\n")
+                                    }
+                                    return
+                                }
+
                                 if descriptor.id == NemotronTranscriptionService.unifiedModelID,
                                    !includeDiarization {
                                     let ok = await NemotronTranscriptionService.streamUnified(
@@ -1084,10 +1151,7 @@ final class VaporServer {
                             progressTracker.markComplete()
                             switch responseFormat {
                             case .json:
-                                var jsonResponse: [String: Any] = ["text": result.text]
-                                if includeDiarization {
-                                    jsonResponse["speaker_segments"] = self.serializeSpeakerSegments(result.speakerSegments)
-                                }
+                                let jsonResponse = self.fluidJSONPayload(result, includeDiarization: includeDiarization)
                                 if let jsonData = try? JSONSerialization.data(withJSONObject: jsonResponse),
                                    let jsonString = String(data: jsonData, encoding: .utf8) {
                                     responseBody = jsonString

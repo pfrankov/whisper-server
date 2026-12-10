@@ -70,7 +70,7 @@ with open(path, 'r', encoding='utf-8') as handle:
 pattern = re.compile(r'ModelDescriptor\(\s*id:\s*"([^"]+)"', re.DOTALL)
 seen = set()
 for model_id in pattern.findall(contents):
-    if model_id not in seen:
+    if not model_id.startswith("cohere-transcribe-2.0") and model_id not in seen:
         print(model_id)
         seen.add(model_id)
 PY
@@ -1373,6 +1373,10 @@ fi
 
 if [ ${#FLUID_MODELS[@]} -gt 0 ] && should_run_group "fluid"; then
     for model in "${FLUID_MODELS[@]}"; do
+        # Cohere uses a dedicated native test suite.
+        case "$model" in
+            cohere-transcribe-2.0*) continue ;;
+        esac
         run_fluid_suite "$model"
     done
 fi

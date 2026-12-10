@@ -111,7 +111,13 @@ def smoke(base, fixture, model, language, expected):
                         raise AssertionError(f"Unexpected transcript event: {event}")
                     if has_text and first_text is None:
                         first_text = received
+                        print(f"{model or 'default'}: first nonempty text "
+                              f"{(received - start) * 1000:.0f} ms after ready", flush=True)
                     events += 1
+        except TimeoutError:
+            phase = "before first text" if first_text is None else "after first text"
+            raise AssertionError(f"{model or 'default'}: timed out {phase}; "
+                                 f"audio finished={bool(end_audio)}; events={events}") from None
         finally:
             stop.set()
             sender.join(timeout=1)

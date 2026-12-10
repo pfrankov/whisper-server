@@ -43,3 +43,7 @@ SwiftNIO SSL 2.37.8 now pins BoringSSL `8eb25be6`, and Swift Crypto 3.15.1 pins
 1.19.4 is the minimum required by that SwiftNIO SSL pin. Verify the actual resolved
 checkouts, file notices and native app before clearing distribution. CI or a draft
 artifact is not a public release.
+
+The optional [Cohere Transcribe 2 checkpoints](https://docs.cohere.com/v2/docs/transcribe)
+are Apache 2.0 model downloads from FluidInference's Core ML repositories. Their
+weights are not bundled in the app or the Corresponding Source archive.

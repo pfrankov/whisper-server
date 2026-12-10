@@ -7,12 +7,20 @@ struct FluidTranscriptionService {
         let id: String
         let displayName: String
         let parakeetVersion: AsrModelVersion?
+        let cohereModel: CohereAsrConfig.Model?
+        var supportsLiveStreaming: Bool {
+            cohereModel != nil || NemotronTranscriptionService.variant(forModelID: id) != nil
+        }
         private let matchingIdentifiers: Set<String>
 
-        init(id: String, displayName: String, parakeetVersion: AsrModelVersion? = nil, aliases: [String] = []) {
+        init(
+            id: String, displayName: String, parakeetVersion: AsrModelVersion? = nil,
+            cohereModel: CohereAsrConfig.Model? = nil, aliases: [String] = []
+        ) {
             self.id = id
             self.displayName = displayName
             self.parakeetVersion = parakeetVersion
+            self.cohereModel = cohereModel
             var identifiers = Set<String>()
             identifiers.insert(id.lowercased())
             for alias in aliases {
@@ -97,7 +105,17 @@ struct FluidTranscriptionService {
         )
     ]
 
-    static var availableModels: [ModelDescriptor] { availableModelsInternal }
+    private static let cohereModels: [ModelDescriptor] = [
+        ModelDescriptor(
+            id: "cohere-transcribe-2.0-nano", displayName: "Cohere Transcribe 2 Nano", cohereModel: .transcribe2Nano
+        ),
+        ModelDescriptor(id: "cohere-transcribe-2.0", displayName: "Cohere Transcribe 2", cohereModel: .transcribe2)
+    ]
+
+    static var availableModels: [ModelDescriptor] {
+        if #available(macOS 15.0, *) { return availableModelsInternal + cohereModels }
+        return availableModelsInternal
+    }
 
     static var defaultModel: ModelDescriptor {
         guard let model = availableModelsInternal.first else {
@@ -109,11 +127,11 @@ struct FluidTranscriptionService {
     static func modelDescriptor(for rawIdentifier: String) -> ModelDescriptor? {
         let normalized = rawIdentifier.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !normalized.isEmpty else { return nil }
-        return availableModelsInternal.first { $0.matches(normalized) }
+        return availableModels.first { $0.matches(normalized) }
     }
 
     static var availableModelIDs: [String] {
-        availableModelsInternal.map { $0.id }
+        availableModels.map { $0.id }
     }
 
     static func cacheDirectory(for version: AsrModelVersion = .v3, baseDirectory: URL? = nil) -> URL {
@@ -142,9 +160,9 @@ struct FluidTranscriptionService {
 
     // Menu startup and HTTP can load the same cold cache simultaneously.
     // Share only the in-flight work, not the completed model for future requests.
-    private static let parakeetLoads = ParakeetLoadGate<AsrModels>()
+    private static let parakeetLoads = ModelLoadGate<AsrModels>()
 
-    actor ParakeetLoadGate<Value: Sendable> {
+    actor ModelLoadGate<Value: Sendable> {
         private var inFlight: [URL: Task<Value, Error>] = [:]
 
         func load(at directory: URL, perform: @Sendable @escaping () async throws -> Value) async throws -> Value {
@@ -317,6 +335,10 @@ struct FluidTranscriptionService {
         let fileResult = try await asrManager.transcribe(audioURL, decoderState: &fileState)
         guard extractTrimmedText(from: fileResult) != nil else { return nil }
         return fileResult
+    }
+
+    static func detectSpeakerTurns(samples: [Float]) async throws -> [TimedSpeakerSegment] {
+        try await FluidDiarizerCoordinator.shared.diarize(samples: samples)?.segments ?? []
     }
 
     static func runDiarization(

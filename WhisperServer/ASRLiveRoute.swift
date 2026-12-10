@@ -1,4 +1,5 @@
 import Foundation
+import FluidAudio
 import NIOHTTP1
 import NIOWebSocket
 import Vapor
@@ -18,6 +19,7 @@ enum ASRLiveRoute {
         case tiny(TinyASRDecoder.Language)
         case nemotron(NemotronTranscriptionService.Variant, String?)
         case gigaam(GigaAMTranscriptionService.Installation)
+        case cohere(CohereAsrConfig.Model, CohereAsrConfig.Language?)
 
         var heavy: Bool {
             if case .tiny = self { return false }
@@ -32,6 +34,8 @@ enum ASRLiveRoute {
                 return try await NemotronLiveSession.make(variant: variant, language: language)
             case .gigaam(let installation):
                 return try await GigaAMLiveSession.make(installation: installation)
+            case .cohere(let model, let language):
+                return try await CohereLiveSession.make(model: model, language: language)
             }
         }
     }
@@ -180,9 +184,21 @@ enum ASRLiveRoute {
             return .gigaam(installation)
         }
 
-        if let model, let descriptor = FluidTranscriptionService.modelDescriptor(for: model),
-           descriptor.parakeetVersion == nil,
-           let variant = NemotronTranscriptionService.variant(forModelID: descriptor.id) {
+        let descriptor = model.flatMap(FluidTranscriptionService.modelDescriptor(for:))
+        if let cohere = descriptor?.cohereModel {
+            let parsed: CohereAsrConfig.Language?
+            do {
+                parsed = try CohereTranscriptionService.language(for: language)
+            } catch {
+                throw Abort(.badRequest, reason: "Unsupported Cohere transcription language.")
+            }
+            guard CohereTranscriptionService.isCached(cohere) else {
+                throw Abort(.serviceUnavailable, reason: "Prepare the selected Cohere model before opening live audio")
+            }
+            return .cohere(cohere, parsed)
+        }
+
+        if let descriptor, let variant = NemotronTranscriptionService.variant(forModelID: descriptor.id) {
             guard NemotronLiveSession.supports(variant: variant, language: language) else {
                 throw Abort(.badRequest, reason: "Unsupported language for the selected live model")
             }

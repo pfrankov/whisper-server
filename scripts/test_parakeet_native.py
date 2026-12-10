@@ -13,6 +13,7 @@ import wave
 import uuid
 import xml.etree.ElementTree as ET
 
+from test_live_models import smoke as smoke_live_model
 from test_tinyasr_live import check_live
 
 unified_model = 'nemotron-labs-unified-asr-0.6b'
@@ -33,12 +34,125 @@ def assert_reference_transcript(text):
     assert 'ask not' in normalized and 'your country' in normalized, normalized
 
 
-def assert_incremental_transcript(body, assert_text=assert_sample_transcript):
+def check_cohere_api(base, samples, catalog):
+    endpoint = base + '/v1/audio/transcriptions'
+    upload = ['curl', '-sS', '--max-time', '600', '-F', f'file=@{samples}']
+    for model in ('cohere-transcribe-2.0-nano', 'cohere-transcribe-2.0'):
+        metadata = next(m for m in catalog if m['id'] == model)
+        assert not metadata['default']
+        assert metadata['supports_streaming'] is True
+        assert metadata['supports_live_streaming'] is True
+        args = upload + ['-F', f'model={model}']
+
+        # One request downloads the checkpoint into this app's cache.
+        result = run(args + ['--fail-with-body', '-F', 'language=en-US', '-F', 'stream=false', endpoint],
+                     capture_output=True, text=True, timeout=610)
+        expected = json.loads(result.stdout)['text']
+        assert_reference_transcript(expected)
+        result = run(args + ['--fail-with-body', '-H', 'Accept: text/event-stream',
+                             '-F', 'language=en-US', '-F', 'stream=true', '-F', 'diarize=true', '-D', '-', endpoint],
+                     capture_output=True, text=True, timeout=610)
+        headers, body = result.stdout.split('\n\n', 1)
+        assert 'content-type: text/event-stream' in headers.lower(), headers
+        events = assert_incremental_transcript(
+            body, lambda text: assert_same_transcript(text, expected), minimum_chunks=1
+        )
+        speakers = events[0]['speaker_segments']
+        assert speakers and all(s['speaker'] and 0 <= s['start'] < s['end'] <= 11.01 and s['text'] for s in speakers), speakers
+        assert_reference_transcript(' '.join(s['text'] for s in speakers))
+        print(f'{model}: JSON and SSE match, with real speaker intervals on SSE', flush=True)
+
+    args = upload + ['-F', 'model=cohere-transcribe-2.0-nano']
+    for option, message in (
+        ('language=ru', 'Unsupported Cohere transcription language'),
+        ('response_format=srt', 'Cohere supports text/json'),
+        ('prompt=example', 'Cohere supports text/json'),
+    ):
+        result = run(args + ['-F', option, '-w', '\n%{http_code}', endpoint],
+                     capture_output=True, text=True, timeout=30)
+        body, status = result.stdout.rsplit('\n', 1)
+        assert status == '400' and message in json.loads(body)['reason'], result.stdout
+
+    result = run(args + ['--fail-with-body', '-F', 'language=auto', '-F', 'response_format=text', endpoint],
+                 capture_output=True, text=True, timeout=610)
+    assert_reference_transcript(result.stdout)
+    print('Cohere: batch, SSE and Nano auto detection passed', flush=True)
+
+def check_diarization_api(base, fixture):
+    endpoint = base + '/v1/audio/transcriptions'
+    with wave.open(str(fixture)) as recording:
+        duration = recording.getnframes() / recording.getframerate()
+    request = ['curl', '-fsS', '--max-time', '600', '-F', f'file=@{fixture}',
+               '-F', 'language=en', '-F', 'diarize=true', '-F', 'response_format=json']
+    models = (
+        'parakeet-tdt-0.6b-v2',
+        'parakeet-tdt-0.6b-v3',
+        'nemotron-speech-streaming-en-0.6b',
+        'nemotron-3.5-asr-streaming-multilingual-0.6b',
+        'nemotron-labs-unified-asr-0.6b',
+        'cohere-transcribe-2.0-nano',
+        'cohere-transcribe-2.0',
+    )
+    failures = []
+    for model in models:
+        args = request + ['-F', f'model={model}']
+        for streaming in (False, True):
+            mode = 'SSE' if streaming else 'JSON'
+            flags = ['-F', 'stream=true', '-H', 'Accept: text/event-stream'] if streaming else []
+            try:
+                response = run(args + flags + [endpoint], capture_output=True, text=True, timeout=610)
+                if streaming:
+                    events = assert_incremental_transcript(
+                        response.stdout, assert_nonempty_text, minimum_chunks=1
+                    )
+                    speakers = [speaker for event in events for speaker in event.get('speaker_segments', [])]
+                else:
+                    batch = json.loads(response.stdout)
+                    assert_nonempty_text(batch['text'])
+                    speakers = batch['speaker_segments']
+                assert_speaker_attribution(speakers, model, duration)
+                print(f'{model}: two-speaker phrase attribution passed in {mode}', flush=True)
+            except (AssertionError, KeyError, ValueError, subprocess.SubprocessError) as error:
+                message = f'{model} {mode}: {error}'
+                print(message, flush=True)
+                failures.append(message)
+    return failures
+
+
+def assert_nonempty_text(text):
+    assert text.strip(), 'No recognized text'
+
+
+def assert_speaker_attribution(speakers, model, duration):
+    assert speakers and all(
+        s['speaker'] and 0 <= s['start'] < s['end'] <= duration + 0.01 and s['text'].strip()
+        for s in speakers
+    ), (model, speakers)
+    paper = {s['speaker'] for s in speakers if 'paper lantern' in s['text'].lower()}
+    silver = {s['speaker'] for s in speakers if 'silver compass' in s['text'].lower()}
+    assert paper and silver and paper.isdisjoint(silver), (model, speakers)
+
+
+def check_cohere_live_api(base, samples, long_fixture):
+    for model in ('cohere-transcribe-2.0-nano', 'cohere-transcribe-2.0'):
+        smoke_live_model(base, samples, model, 'en', ['ask not', 'your country'])
+
+    with wave.open(str(long_fixture)) as fixture:
+        assert fixture.getnframes() / fixture.getframerate() > 13
+    for model in ('cohere-transcribe-2.0-nano', 'cohere-transcribe-2.0'):
+        smoke_live_model(base, long_fixture, model, 'en', ['paper lantern', 'silver compass'])
+
+
+def assert_same_transcript(actual, expected):
+    assert actual == expected, (actual, expected)
+
+
+def assert_incremental_transcript(body, assert_text=assert_sample_transcript, *, minimum_chunks=2):
     # SSE clients dispatch complete blocks, not individual data lines.
     blocks = body.replace('\r\n', '\n').replace('\r', '\n').split('\n\n')
     assert len(blocks) >= 2 and not blocks[-1], 'Incomplete SSE block'
     assert blocks[-2] in ('event: end\ndata:', 'event: end\ndata: '), 'Expected one final SSE end'
-    deltas = []
+    events = []
     for block in blocks[:-2]:
         fields = [line for line in block.split('\n') if line and not line.startswith(':')]
         if not fields:
@@ -47,9 +161,11 @@ def assert_incremental_transcript(body, assert_text=assert_sample_transcript):
         data = '\n'.join(line[5:].removeprefix(' ') for line in fields)
         payload = json.loads(data)
         assert 'error' not in payload, f"Streaming backend error: {payload['error']}"
-        deltas.append(payload['text'])
-    assert sum(bool(delta) for delta in deltas) > 1, deltas
+        events.append(payload)
+    deltas = [event['text'] for event in events]
+    assert sum(bool(delta) for delta in deltas) >= minimum_chunks, deltas
     assert_text(''.join(deltas))
+    return events
 
 
 def check_sse_fixtures():
@@ -333,6 +449,30 @@ if sys.argv[1] == 'prepare':
     run(['say', '-v', voice, '-r', '140', '-o', str(root / 'sample.aiff'),
          'The quick brown fox jumps over the lazy dog. Today is a good day to test speech recognition.'])
     run(['afconvert', '-f', 'WAVE', '-d', 'LEI16@16000', '-c', '1', str(root / 'sample.aiff'), str(audio)])
+    long_aiff = root / 'cohere-long.aiff'
+    run(['say', '-v', voice, '-r', '150', '-o', str(long_aiff),
+         'A paper lantern was hanging beside the front door when the guide arrived with twelve visitors '
+         'who had all taken the early train from the city across the river and walked together '
+         'through the quiet garden to look for a silver compass'])
+    run(['afconvert', '-f', 'WAVE', '-d', 'LEI16@16000', '-c', '1',
+         str(long_aiff), str(long_aiff.with_suffix('.wav'))])
+    second_voice = next(line.split('en_GB')[0].strip() for line in voices.splitlines() if 'en_GB' in line)
+    recordings = []
+    for i, (speaker, phrase) in enumerate((
+        (voice, 'Good morning everyone. There is a paper lantern hanging beside the front door. '
+                'I remember seeing it when we arrived at the house yesterday afternoon.'),
+        (second_voice, 'Thank you for the directions. I have a silver compass in my pocket. '
+                       'Perhaps we can use it when we go for a walk in the garden later this evening.'),
+    )):
+        aiff = root / f'cohere-speaker-{i}.aiff'
+        wav = aiff.with_suffix('.wav')
+        run(['say', '-v', speaker, '-r', '150', '-o', str(aiff), phrase])
+        run(['afconvert', '-f', 'WAVE', '-d', 'LEI16@16000', '-c', '1', str(aiff), str(wav)])
+        with wave.open(str(wav)) as segment:
+            recordings.append(segment.readframes(segment.getnframes()))
+    with wave.open(str(root / 'cohere-speakers.wav'), 'wb') as fixture:
+        fixture.setparams((1, 2, 16000, 0, 'NONE', 'not compressed'))
+        fixture.writeframes(bytes(16000) + bytes(48000).join(recordings) + bytes(16000))
     (evidence / 'voice.txt').write_text(voice)
     project = Path('WhisperServer.xcodeproj/project.pbxproj')
     old = '../../calls/whisper.cpp/build-apple/whisper.xcframework'
@@ -371,6 +511,9 @@ provenance = {
     'build': info['CFBundleVersion'],
     'signing': 'ad-hoc; not notarized' if configuration == 'Distribution' else 'unsigned CI build',
 }
+debug_dylib = app.with_name('WhisperServer.debug.dylib')
+if debug_dylib.is_file():
+    provenance['debug_dylib_sha256'] = hashlib.sha256(debug_dylib.read_bytes()).hexdigest()
 assert provenance['architecture'] == 'arm64'
 (evidence / 'provenance.json').write_text(json.dumps(provenance, indent=2))
 print(json.dumps(provenance), flush=True)
@@ -440,7 +583,14 @@ with (evidence / 'app.log').open('w') as log:
         assert not unified['default'] and 'nemotron-unified' in unified['aliases']
         assert any(m['id'] == 'nemotron-3.5-asr-streaming-multilingual-0.6b' for m in catalog)
         if configuration == 'Debug':
+            check_cohere_api(base, reference, catalog)
             check_unified_api(base, audio, evidence)
+            failures = check_diarization_api(base, root / 'cohere-speakers.wav')
+            try:
+                check_cohere_live_api(base, reference, root / 'cohere-long.wav')
+            except AssertionError as error:
+                failures.append(str(error))
+            assert not failures, '\n'.join(failures)
         print(configuration + ': six timestamp-streaming rejections passed', flush=True)
         (evidence / 'api-passed.txt').write_text('Fluid suite, selected/default aliases, sequential switching and timestamp streaming rejection passed.\n')
     finally:

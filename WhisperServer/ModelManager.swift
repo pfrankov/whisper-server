@@ -243,6 +243,7 @@ final class ModelManager: @unchecked Sendable {
             directoriesToRemove.append(modelsDir)
         }
         directoriesToRemove.append(contentsOf: FluidTranscriptionService.parakeetCacheDirectories())
+        directoriesToRemove.append(CohereTranscriptionService.cacheBaseDirectory())
 
         for directory in Set(directoriesToRemove) {
             if fileManager.fileExists(atPath: directory.path) {
@@ -618,18 +619,21 @@ final class ModelManager: @unchecked Sendable {
         }
     }
 
-    /// Removes the FluidAudio model caches (Parakeet and Nemotron). Models re-download on next use.
+    /// Removes the FluidAudio ASR caches. Models re-download on next use.
     func deleteDownloadedFluidModel() throws {
         try Self.deleteDownloadedFluidModelCaches(
             parakeetDirectories: FluidTranscriptionService.parakeetCacheDirectories(),
-            nemotronBaseDirectory: NemotronTranscriptionService.cacheBaseDirectory()
+            nemotronBaseDirectory: NemotronTranscriptionService.cacheBaseDirectory(),
+            cohereDirectories: [CohereTranscriptionService.cacheBaseDirectory()]
         )
         NotificationCenter.default.post(name: .modelManagerDidUpdate, object: self)
     }
 
     /// Keep filesystem work independent of model preparation and user preferences.
-    static func deleteDownloadedFluidModelCaches(parakeetDirectories: [URL], nemotronBaseDirectory: URL) throws {
-        let directories = parakeetDirectories + NemotronTranscriptionService.Variant.allCases.map {
+    static func deleteDownloadedFluidModelCaches(
+        parakeetDirectories: [URL], nemotronBaseDirectory: URL, cohereDirectories: [URL] = []
+    ) throws {
+        let directories = parakeetDirectories + cohereDirectories + NemotronTranscriptionService.Variant.allCases.map {
             NemotronTranscriptionService.cacheDirectory(for: $0, baseDirectory: nemotronBaseDirectory)
         }
         let fileManager = FileManager.default
@@ -643,7 +647,9 @@ final class ModelManager: @unchecked Sendable {
     // MARK: - Model Preparation (Checking & Downloading) - To be implemented
 
     private static func prepareFluidModel(_ descriptor: FluidTranscriptionService.ModelDescriptor) async throws {
-        if let variant = NemotronTranscriptionService.variant(forModelID: descriptor.id) {
+        if let cohere = descriptor.cohereModel {
+            _ = try await CohereTranscriptionService.load(cohere)
+        } else if let variant = NemotronTranscriptionService.variant(forModelID: descriptor.id) {
             let baseDir = NemotronTranscriptionService.cacheBaseDirectory()
             switch variant {
             case .english:
