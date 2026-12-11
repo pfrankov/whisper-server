@@ -13,7 +13,6 @@ final class ModelObserver: ObservableObject {
     
     private let modelManager: ModelManager
     private weak var menuBarService: MenuBarService?
-    private weak var serverCoordinator: ServerCoordinator?
     private var isPreloadingShaders = false
     private var lastUIUpdatedModelID: String?
     
@@ -28,10 +27,6 @@ final class ModelObserver: ObservableObject {
     
     func setMenuBarService(_ service: MenuBarService) {
         menuBarService = service
-    }
-    
-    func setServerCoordinator(_ coordinator: ServerCoordinator) {
-        serverCoordinator = coordinator
     }
     
     func updateUIForModelPreparation() {
@@ -134,12 +129,6 @@ final class ModelObserver: ObservableObject {
             object: nil
         )
         
-        NotificationCenter.default.addObserver(
-            self, 
-            selector: #selector(handleTinyModelAutoSelected), 
-            name: .tinyModelAutoSelected, 
-            object: nil
-        )
     }
     
     // MARK: - Notification Handlers
@@ -154,18 +143,12 @@ final class ModelObserver: ObservableObject {
             if self.modelManager.selectedProvider != .whisper {
                 self.menuBarService?.updateMetalStatus(isActive: false)
                 self.menuBarService?.hideDownloadProgress()
-                if self.serverCoordinator?.isRunning == false {
-                    self.serverCoordinator?.startServer()
-                }
                 return
             }
             
             if self.modelManager.getPathsForSelectedModel() != nil {
                 self.menuBarService?.updateMetalStatus(isActive: false)
                 self.menuBarService?.hideDownloadProgress()
-                if self.serverCoordinator?.isRunning == false {
-                    self.serverCoordinator?.startServer()
-                }
             } else {
                 print("❌ Model reported ready but paths unavailable")
                 self.handleModelPreparationFailed()
@@ -178,7 +161,6 @@ final class ModelObserver: ObservableObject {
             guard let self = self else { return }
             print("❌ Model preparation failed notification received")
             
-            self.serverCoordinator?.stopServer()
             self.menuBarService?.updateMetalStatus(isActive: false, failed: true)
             self.updateUIForModelPreparation()
         }
@@ -199,9 +181,6 @@ final class ModelObserver: ObservableObject {
 
             if let progress = self.modelManager.downloadProgress {
                 self.menuBarService?.showDownloadProgress(progress)
-                if progress < 1.0, self.serverCoordinator?.isRunning == true {
-                    self.serverCoordinator?.stopServer()
-                }
             } else {
                 self.menuBarService?.hideDownloadProgress()
             }
@@ -230,13 +209,6 @@ final class ModelObserver: ObservableObject {
             print("🔥 Metal activated with model: \(modelName)")
             
             self.menuBarService?.updateMetalStatus(isActive: true, modelName: modelName)
-        }
-    }
-    
-    @objc private func handleTinyModelAutoSelected() {
-        DispatchQueue.main.async { [weak self] in
-            // Update server status when tiny model is auto-selected
-            self?.serverCoordinator?.startServer()
         }
     }
 }
