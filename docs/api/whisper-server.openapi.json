@@ -1,0 +1,1709 @@
+{
+  "openapi": "3.1.1",
+  "info": {
+    "title": "WhisperServer Transcription API",
+    "version": "1.0.0",
+    "description": "Local transcription HTTP endpoints and supported WebSocket subsets."
+  },
+  "servers": [
+    {
+      "url": "http://localhost:12017"
+    }
+  ],
+  "security": [
+    {},
+    {
+      "bearerAuth": []
+    }
+  ],
+  "paths": {
+    "/v1/audio/transcriptions": {
+      "post": {
+        "operationId": "createTranscription",
+        "summary": "Transcribe an uploaded audio file",
+        "description": "OpenAI-style file endpoint for local models. Multipart body limit: 128 MiB. The shared PCM converter accepts up to two hours; model-specific limits may be lower. Only one file transcription can run at a time.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "multipart/form-data": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateTranscription"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The body format depends on stream and response_format. SSE data records are JSON.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/Transcription"
+                    },
+                    {
+                      "$ref": "#/components/schemas/VerboseTranscription"
+                    },
+                    {
+                      "$ref": "#/components/schemas/DiarizedTranscription"
+                    }
+                  ]
+                }
+              },
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "application/x-subrip": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "text/vtt": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "text/event-stream": {
+                "schema": {
+                  "type": "string"
+                },
+                "x-sse-event-schema": {
+                  "$ref": "#/components/schemas/TranscriptionSSEEvent"
+                }
+              }
+            }
+          },
+          "408": {
+            "description": "Multipart upload did not finish within 120 seconds",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/APIError"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Multipart body exceeds the upload limit",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/APIError"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Another file transcription is in progress",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/APIError"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Transcription request was rejected or failed to start",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/APIError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/models": {
+      "get": {
+        "operationId": "listModels",
+        "summary": "List local ASR models and their capabilities",
+        "responses": {
+          "200": {
+            "description": "Local model catalog",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Models"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/audio/transcriptions/status": {
+      "get": {
+        "operationId": "getTranscriptionModelStatus",
+        "description": "WhisperServer extension. Checks local assets for a model, language and mode. Never downloads.",
+        "parameters": [
+          {
+            "name": "model",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          {
+            "name": "mode",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "batch",
+                "file_stream",
+                "live"
+              ]
+            }
+          },
+          {
+            "name": "language",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          {
+            "name": "diarize",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Current local model status",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ModelStatus"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Status request was rejected",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/APIError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/audio/transcriptions/live": {
+      "get": {
+        "operationId": "upgradeNativeTranscription",
+        "description": "Native WhisperServer WebSocket extension. After ready, send binary 16 kHz mono signed PCM16LE and a JSON finish event to finalize.",
+        "parameters": [
+          {
+            "name": "model",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          {
+            "name": "language",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "101": {
+            "description": "Upgrade to the native WebSocket"
+          },
+          "default": {
+            "description": "Upgrade was rejected"
+          }
+        },
+        "x-websocket": {
+          "clientEvents": {
+            "$ref": "#/components/schemas/LegacyLiveFinish"
+          },
+          "serverEvents": {
+            "$ref": "#/components/schemas/LegacyLiveServerEvent"
+          }
+        }
+      }
+    },
+    "/v1/realtime": {
+      "get": {
+        "operationId": "upgradeRealtimeTranscription",
+        "description": "OpenAI Realtime subset: one manually committed 24 kHz mono PCM16LE turn via JSON frames. Send 1–12,000 samples per append, and commit 100 ms to 120 s total. Final-only transcription; no server VAD, WebRTC, conversation or audio output.",
+        "parameters": [
+          {
+            "name": "intent",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "const": "transcription"
+            }
+          }
+        ],
+        "responses": {
+          "101": {
+            "description": "Upgrade to the Realtime transcription socket"
+          },
+          "default": {
+            "description": "Realtime upgrade was rejected"
+          }
+        },
+        "x-websocket": {
+          "clientEvents": {
+            "$ref": "#/components/schemas/RealtimeClientEvent"
+          },
+          "serverEvents": {
+            "$ref": "#/components/schemas/RealtimeServerEvent"
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "ErrorDetail": {
+        "type": "object",
+        "properties": {
+          "message": {
+            "type": "string"
+          },
+          "type": {
+            "type": "string"
+          },
+          "code": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "param": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "message",
+          "type",
+          "code",
+          "param"
+        ]
+      },
+      "APIError": {
+        "type": "object",
+        "properties": {
+          "error": {
+            "$ref": "#/components/schemas/ErrorDetail"
+          }
+        },
+        "required": [
+          "error"
+        ]
+      },
+      "TranscriptionStreamError": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "type": "string",
+            "const": "error"
+          },
+          "error": {
+            "$ref": "#/components/schemas/ErrorDetail"
+          }
+        },
+        "required": [
+          "type",
+          "error"
+        ]
+      },
+      "TranscriptionTextDelta": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "type": "string",
+            "const": "transcript.text.delta"
+          },
+          "delta": {
+            "type": "string"
+          },
+          "segment_id": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": [
+          "type",
+          "delta"
+        ]
+      },
+      "TranscriptionTextDone": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "type": "string",
+            "const": "transcript.text.done"
+          },
+          "text": {
+            "type": "string"
+          },
+          "speaker_segments_status": {
+            "type": "string",
+            "enum": [
+              "available",
+              "empty_transcript",
+              "unavailable"
+            ]
+          }
+        },
+        "required": [
+          "type",
+          "text"
+        ]
+      },
+      "TranscriptionTextSegment": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "type": "string",
+            "const": "transcript.text.segment"
+          },
+          "id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "speaker": {
+            "type": "string",
+            "minLength": 1
+          },
+          "start": {
+            "type": "number",
+            "minimum": 0
+          },
+          "end": {
+            "type": "number",
+            "minimum": 0
+          },
+          "text": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "id",
+          "speaker",
+          "start",
+          "end",
+          "text"
+        ]
+      },
+      "Segment": {
+        "type": "object",
+        "properties": {
+          "start": {
+            "type": "number",
+            "minimum": 0
+          },
+          "end": {
+            "type": "number",
+            "minimum": 0
+          },
+          "text": {
+            "type": "string"
+          },
+          "id": {
+            "type": [
+              "integer",
+              "string"
+            ]
+          }
+        },
+        "required": [
+          "start",
+          "end",
+          "text"
+        ]
+      },
+      "SpeakerSegment": {
+        "type": "object",
+        "properties": {
+          "start": {
+            "type": "number",
+            "minimum": 0
+          },
+          "end": {
+            "type": "number",
+            "minimum": 0
+          },
+          "text": {
+            "type": "string"
+          },
+          "speaker": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": [
+          "start",
+          "end",
+          "text",
+          "speaker"
+        ]
+      },
+      "Transcription": {
+        "type": "object",
+        "properties": {
+          "text": {
+            "type": "string"
+          },
+          "speaker_segments": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SpeakerSegment"
+            }
+          },
+          "speaker_segments_status": {
+            "type": "string",
+            "enum": [
+              "available",
+              "empty_transcript",
+              "unavailable"
+            ]
+          }
+        },
+        "required": [
+          "text"
+        ]
+      },
+      "VerboseTranscription": {
+        "type": "object",
+        "properties": {
+          "text": {
+            "type": "string"
+          },
+          "task": {
+            "type": "string"
+          },
+          "language": {
+            "type": "string"
+          },
+          "duration": {
+            "type": "number",
+            "minimum": 0
+          },
+          "segments": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Segment"
+            }
+          },
+          "speaker_segments": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SpeakerSegment"
+            }
+          },
+          "speaker_segments_status": {
+            "type": "string",
+            "enum": [
+              "available",
+              "empty_transcript",
+              "unavailable"
+            ]
+          }
+        },
+        "required": [
+          "text",
+          "segments"
+        ]
+      },
+      "DiarizedTranscription": {
+        "type": "object",
+        "properties": {
+          "task": {
+            "type": "string",
+            "const": "transcribe"
+          },
+          "duration": {
+            "type": "number",
+            "minimum": 0
+          },
+          "text": {
+            "type": "string"
+          },
+          "segments": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TranscriptionTextSegment"
+            }
+          },
+          "speaker_segments_status": {
+            "type": "string",
+            "enum": [
+              "available",
+              "empty_transcript",
+              "unavailable"
+            ]
+          }
+        },
+        "required": [
+          "task",
+          "duration",
+          "text",
+          "segments"
+        ]
+      },
+      "Models": {
+        "type": "object",
+        "properties": {
+          "object": {
+            "type": "string",
+            "const": "list"
+          },
+          "data": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Model"
+            }
+          },
+          "defaults": {
+            "$ref": "#/components/schemas/ModelDefaults"
+          },
+          "stream_event_formats": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "enum": [
+                "openai"
+              ]
+            }
+          }
+        },
+        "required": [
+          "object",
+          "data",
+          "defaults",
+          "stream_event_formats"
+        ]
+      },
+      "Model": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "object": {
+            "type": "string",
+            "const": "model"
+          },
+          "created": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "owned_by": {
+            "type": "string"
+          },
+          "provider": {
+            "type": "string",
+            "minLength": 1
+          },
+          "name": {
+            "type": "string"
+          },
+          "type": {
+            "type": "string",
+            "const": "audio.transcription"
+          },
+          "aliases": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "supports_streaming": {
+            "type": "boolean"
+          },
+          "supports_live_streaming": {
+            "type": "boolean"
+          },
+          "capabilities": {
+            "$ref": "#/components/schemas/ModelCapabilities"
+          },
+          "default": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "id",
+          "object",
+          "created",
+          "owned_by",
+          "provider",
+          "name",
+          "type",
+          "supports_streaming",
+          "supports_live_streaming",
+          "capabilities"
+        ]
+      },
+      "ModelDefaults": {
+        "type": "object",
+        "properties": {
+          "batch": {
+            "type": "string",
+            "minLength": 1
+          },
+          "file_stream": {
+            "type": "string",
+            "minLength": 1
+          },
+          "live": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": [
+          "live"
+        ]
+      },
+      "ModelCapabilities": {
+        "type": "object",
+        "properties": {
+          "file_formats": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "enum": [
+                "json",
+                "text",
+                "srt",
+                "vtt",
+                "verbose_json",
+                "diarized_json"
+              ]
+            }
+          },
+          "stream_formats": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "enum": [
+                "json",
+                "text",
+                "srt",
+                "vtt",
+                "verbose_json",
+                "diarized_json"
+              ]
+            }
+          },
+          "stream_output": {
+            "type": "string",
+            "enum": [
+              "final",
+              "incremental"
+            ]
+          },
+          "diarization_formats": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "enum": [
+                "json",
+                "text",
+                "srt",
+                "vtt",
+                "verbose_json",
+                "diarized_json"
+              ]
+            }
+          },
+          "stream_diarization_formats": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "enum": [
+                "json",
+                "text",
+                "srt",
+                "vtt",
+                "verbose_json",
+                "diarized_json"
+              ]
+            }
+          },
+          "stream_output_with_diarization": {
+            "type": "string",
+            "enum": [
+              "final",
+              "incremental"
+            ]
+          },
+          "language_policy": {
+            "type": "string",
+            "enum": [
+              "fixed",
+              "automatic",
+              "selectable"
+            ]
+          },
+          "language_codes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "allows_prompt": {
+            "type": "boolean"
+          },
+          "live_audio": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "file_formats",
+          "stream_formats",
+          "stream_output",
+          "diarization_formats",
+          "stream_diarization_formats",
+          "language_policy",
+          "allows_prompt",
+          "live_audio"
+        ]
+      },
+      "ModelStatus": {
+        "type": "object",
+        "properties": {
+          "model": {
+            "type": "string",
+            "minLength": 1
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "batch",
+              "file_stream",
+              "live"
+            ]
+          },
+          "availability": {
+            "type": "string",
+            "enum": [
+              "local",
+              "missing"
+            ]
+          },
+          "resident": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "model",
+          "mode",
+          "availability"
+        ]
+      },
+      "TranscriptionSSEEvent": {
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/TranscriptionTextDelta"
+          },
+          {
+            "$ref": "#/components/schemas/TranscriptionTextSegment"
+          },
+          {
+            "$ref": "#/components/schemas/TranscriptionTextDone"
+          },
+          {
+            "$ref": "#/components/schemas/TranscriptionStreamError"
+          }
+        ]
+      },
+      "LegacyLiveFinish": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "type": "string",
+            "const": "finish"
+          }
+        },
+        "required": [
+          "type"
+        ]
+      },
+      "LegacyLiveReady": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "type": "string",
+            "const": "ready"
+          },
+          "sample_rate": {
+            "type": "integer",
+            "const": 16000
+          },
+          "encoding": {
+            "type": "string",
+            "const": "pcm_s16le"
+          },
+          "channels": {
+            "type": "integer",
+            "const": 1
+          }
+        },
+        "required": [
+          "type",
+          "sample_rate",
+          "encoding",
+          "channels"
+        ]
+      },
+      "LegacyLiveWord": {
+        "type": "object",
+        "properties": {
+          "start": {
+            "type": "number",
+            "minimum": 0
+          },
+          "end": {
+            "type": "number",
+            "minimum": 0
+          },
+          "text": {
+            "type": "string"
+          },
+          "join": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "start",
+          "end",
+          "text"
+        ]
+      },
+      "LegacyLivePartial": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "type": "string",
+            "const": "partial"
+          },
+          "open": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/LegacyLiveWord"
+            }
+          },
+          "tail": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/LegacyLiveWord"
+            }
+          }
+        },
+        "required": [
+          "type",
+          "open",
+          "tail"
+        ]
+      },
+      "LegacyLiveCommit": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "type": "string",
+            "const": "commit"
+          },
+          "words": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/LegacyLiveWord"
+            }
+          }
+        },
+        "required": [
+          "type",
+          "words"
+        ]
+      },
+      "LegacyLiveSnapshot": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "type": "string",
+            "const": "snapshot"
+          },
+          "text": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "text"
+        ]
+      },
+      "LegacyLiveLanguage": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "type": "string",
+            "const": "language"
+          },
+          "lang": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "lang"
+        ]
+      },
+      "LegacyLiveEOU": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "type": "string",
+            "const": "eou"
+          },
+          "at": {
+            "type": "number",
+            "minimum": 0
+          },
+          "p": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1
+          }
+        },
+        "required": [
+          "type",
+          "at",
+          "p"
+        ]
+      },
+      "LegacyLiveDelta": {
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/LegacyLivePartial"
+          },
+          {
+            "$ref": "#/components/schemas/LegacyLiveCommit"
+          },
+          {
+            "$ref": "#/components/schemas/LegacyLiveSnapshot"
+          },
+          {
+            "$ref": "#/components/schemas/LegacyLiveLanguage"
+          },
+          {
+            "$ref": "#/components/schemas/LegacyLiveEOU"
+          }
+        ]
+      },
+      "LegacyLiveTranscript": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "type": "string",
+            "const": "transcript"
+          },
+          "events": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/LegacyLiveDelta"
+            }
+          }
+        },
+        "required": [
+          "type",
+          "events"
+        ]
+      },
+      "LegacyLiveEnd": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "type": "string",
+            "const": "end"
+          }
+        },
+        "required": [
+          "type"
+        ]
+      },
+      "LegacyLiveError": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "type": "string",
+            "const": "error"
+          },
+          "code": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "code"
+        ]
+      },
+      "LegacyLiveServerEvent": {
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/LegacyLiveReady"
+          },
+          {
+            "$ref": "#/components/schemas/LegacyLiveTranscript"
+          },
+          {
+            "$ref": "#/components/schemas/LegacyLiveEnd"
+          },
+          {
+            "$ref": "#/components/schemas/LegacyLiveError"
+          }
+        ]
+      },
+      "CreateTranscription": {
+        "type": "object",
+        "properties": {
+          "file": {
+            "type": "string",
+            "format": "binary"
+          },
+          "model": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Use a local ID returned by GET /v1/models. Omitting it uses the local model selection."
+          },
+          "language": {
+            "type": "string",
+            "description": "Language hint when supported, e.g. en. Some local models auto-detect."
+          },
+          "prompt": {
+            "type": "string",
+            "description": "Context hint; use only when the model advertises allows_prompt."
+          },
+          "response_format": {
+            "type": "string",
+            "enum": [
+              "json",
+              "text",
+              "srt",
+              "vtt",
+              "verbose_json",
+              "diarized_json"
+            ],
+            "default": "json"
+          },
+          "stream": {
+            "type": "boolean",
+            "default": false
+          },
+          "diarize": {
+            "type": "boolean",
+            "description": "WhisperServer extension. Prefer response_format=diarized_json for OpenAI clients."
+          },
+          "temperature": {
+            "type": "number",
+            "enum": [
+              0
+            ]
+          },
+          "chunking_strategy": {
+            "type": "string",
+            "enum": [
+              "auto"
+            ]
+          },
+          "timestamp_granularities[]": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "enum": [
+                "segment"
+              ]
+            },
+            "maxItems": 1
+          }
+        },
+        "required": [
+          "file"
+        ]
+      },
+      "RealtimePCM": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "type": "string",
+            "const": "audio/pcm"
+          },
+          "rate": {
+            "type": "integer",
+            "const": 24000
+          }
+        },
+        "required": [
+          "type",
+          "rate"
+        ]
+      },
+      "RealtimeTranscriptionConfig": {
+        "type": "object",
+        "properties": {
+          "model": {
+            "type": "string",
+            "minLength": 1
+          },
+          "language": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": [
+          "model"
+        ]
+      },
+      "RealtimePCMOption": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "type": "string",
+            "const": "audio/pcm"
+          },
+          "rate": {
+            "type": "integer",
+            "const": 24000
+          }
+        },
+        "required": [
+          "type"
+        ],
+        "additionalProperties": false
+      },
+      "RealtimeAudioInput": {
+        "type": "object",
+        "properties": {
+          "format": {
+            "$ref": "#/components/schemas/RealtimePCM"
+          },
+          "transcription": {
+            "$ref": "#/components/schemas/RealtimeTranscriptionConfig"
+          },
+          "turn_detection": {
+            "type": "null"
+          },
+          "noise_reduction": {
+            "type": "null"
+          }
+        },
+        "required": [
+          "format",
+          "transcription",
+          "turn_detection",
+          "noise_reduction"
+        ]
+      },
+      "RealtimeAudioInputOptions": {
+        "type": "object",
+        "properties": {
+          "format": {
+            "$ref": "#/components/schemas/RealtimePCMOption"
+          },
+          "transcription": {
+            "type": "object",
+            "properties": {
+              "model": {
+                "type": "string",
+                "minLength": 1
+              },
+              "language": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "required": [
+              "model"
+            ],
+            "additionalProperties": false
+          },
+          "turn_detection": {
+            "type": "null"
+          },
+          "noise_reduction": {
+            "type": "null"
+          }
+        },
+        "required": [
+          "transcription"
+        ],
+        "additionalProperties": false
+      },
+      "RealtimeAudio": {
+        "type": "object",
+        "properties": {
+          "input": {
+            "$ref": "#/components/schemas/RealtimeAudioInput"
+          }
+        },
+        "required": [
+          "input"
+        ]
+      },
+      "RealtimeSessionConfig": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "type": "string",
+            "const": "transcription"
+          },
+          "audio": {
+            "type": "object",
+            "properties": {
+              "input": {
+                "$ref": "#/components/schemas/RealtimeAudioInputOptions"
+              }
+            },
+            "required": [
+              "input"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "required": [
+          "type",
+          "audio"
+        ],
+        "additionalProperties": false
+      },
+      "RealtimeSession": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "object": {
+            "type": "string",
+            "const": "realtime.session"
+          },
+          "type": {
+            "type": "string",
+            "const": "transcription"
+          },
+          "audio": {
+            "$ref": "#/components/schemas/RealtimeAudio"
+          }
+        },
+        "required": [
+          "id",
+          "type",
+          "object",
+          "audio"
+        ]
+      },
+      "RealtimeSessionUpdate": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "type": "string",
+            "const": "session.update"
+          },
+          "session": {
+            "$ref": "#/components/schemas/RealtimeSessionConfig"
+          },
+          "event_id": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": [
+          "type",
+          "session"
+        ]
+      },
+      "RealtimeAudioAppend": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "type": "string",
+            "const": "input_audio_buffer.append"
+          },
+          "audio": {
+            "type": "string",
+            "minLength": 4,
+            "maxLength": 32000,
+            "contentEncoding": "base64"
+          },
+          "event_id": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": [
+          "type",
+          "audio"
+        ]
+      },
+      "RealtimeAudioCommit": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "type": "string",
+            "const": "input_audio_buffer.commit"
+          },
+          "event_id": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": [
+          "type"
+        ]
+      },
+      "RealtimeSessionCreated": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "type": "string",
+            "const": "session.created"
+          },
+          "session": {
+            "$ref": "#/components/schemas/RealtimeSession"
+          },
+          "event_id": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": [
+          "type",
+          "session",
+          "event_id"
+        ]
+      },
+      "RealtimeSessionUpdated": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "type": "string",
+            "const": "session.updated"
+          },
+          "session": {
+            "$ref": "#/components/schemas/RealtimeSession"
+          },
+          "event_id": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": [
+          "type",
+          "session",
+          "event_id"
+        ]
+      },
+      "RealtimeAudioCommitted": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "type": "string",
+            "const": "input_audio_buffer.committed"
+          },
+          "item_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "previous_item_id": {
+            "type": "null"
+          },
+          "event_id": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": [
+          "type",
+          "item_id",
+          "previous_item_id",
+          "event_id"
+        ]
+      },
+      "RealtimeItem": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "type": {
+            "type": "string",
+            "const": "message"
+          },
+          "object": {
+            "type": "string",
+            "const": "realtime.item"
+          },
+          "role": {
+            "type": "string",
+            "const": "user"
+          },
+          "status": {
+            "type": "string",
+            "const": "completed"
+          },
+          "content": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "type": {
+                  "type": "string",
+                  "const": "input_audio"
+                }
+              },
+              "required": [
+                "type"
+              ]
+            }
+          }
+        },
+        "required": [
+          "id",
+          "type",
+          "object",
+          "role",
+          "status",
+          "content"
+        ]
+      },
+      "RealtimeItemAdded": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "type": "string",
+            "const": "conversation.item.added"
+          },
+          "item": {
+            "$ref": "#/components/schemas/RealtimeItem"
+          },
+          "previous_item_id": {
+            "type": "null"
+          },
+          "event_id": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": [
+          "type",
+          "item",
+          "previous_item_id",
+          "event_id"
+        ]
+      },
+      "RealtimeErrorDetail": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "type": "string"
+          },
+          "code": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "message": {
+            "type": "string"
+          },
+          "param": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "event_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "type",
+          "message"
+        ]
+      },
+      "RealtimeTranscriptionCompleted": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "type": "string",
+            "const": "conversation.item.input_audio_transcription.completed"
+          },
+          "item_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "content_index": {
+            "type": "integer",
+            "const": 0
+          },
+          "event_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "transcript": {
+            "type": "string"
+          },
+          "usage": {
+            "type": "object",
+            "properties": {
+              "type": {
+                "type": "string",
+                "const": "duration"
+              },
+              "seconds": {
+                "type": "number",
+                "minimum": 0
+              }
+            },
+            "required": [
+              "type",
+              "seconds"
+            ]
+          }
+        },
+        "required": [
+          "type",
+          "item_id",
+          "content_index",
+          "event_id",
+          "transcript",
+          "usage"
+        ]
+      },
+      "RealtimeTranscriptionFailed": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "type": "string",
+            "const": "conversation.item.input_audio_transcription.failed"
+          },
+          "item_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "content_index": {
+            "type": "integer",
+            "const": 0
+          },
+          "event_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "error": {
+            "$ref": "#/components/schemas/RealtimeErrorDetail"
+          }
+        },
+        "required": [
+          "type",
+          "item_id",
+          "content_index",
+          "event_id",
+          "error"
+        ]
+      },
+      "RealtimeError": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "type": "string",
+            "const": "error"
+          },
+          "error": {
+            "$ref": "#/components/schemas/RealtimeErrorDetail"
+          },
+          "event_id": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": [
+          "type",
+          "error",
+          "event_id"
+        ]
+      },
+      "RealtimeClientEvent": {
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/RealtimeSessionUpdate"
+          },
+          {
+            "$ref": "#/components/schemas/RealtimeAudioAppend"
+          },
+          {
+            "$ref": "#/components/schemas/RealtimeAudioCommit"
+          }
+        ]
+      },
+      "RealtimeServerEvent": {
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/RealtimeSessionCreated"
+          },
+          {
+            "$ref": "#/components/schemas/RealtimeSessionUpdated"
+          },
+          {
+            "$ref": "#/components/schemas/RealtimeAudioCommitted"
+          },
+          {
+            "$ref": "#/components/schemas/RealtimeItemAdded"
+          },
+          {
+            "$ref": "#/components/schemas/RealtimeTranscriptionCompleted"
+          },
+          {
+            "$ref": "#/components/schemas/RealtimeTranscriptionFailed"
+          },
+          {
+            "$ref": "#/components/schemas/RealtimeError"
+          }
+        ]
+      }
+    },
+    "securitySchemes": {
+      "bearerAuth": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "Required for LAN when Require API Key is enabled. Loopback does not require a key."
+      }
+    }
+  }
+}

@@ -13,14 +13,14 @@ import wave
 
 
 class Client:
-    def __init__(self, base, query="language=en", *, origin=None, status=101):
+    def __init__(self, base, query="language=en", *, origin=None, status=101, path="/v1/audio/transcriptions/live"):
         url = urllib.parse.urlsplit(base)
         self.socket = socket.create_connection((url.hostname, url.port), timeout=12)
         self.stream = self.socket.makefile("rb")
         try:
             key = base64.b64encode(os.urandom(16)).decode()
             request = (
-                f"GET /v1/audio/transcriptions/live?{query} HTTP/1.1\r\nHost: {url.netloc}\r\n"
+                f"GET {path}?{query} HTTP/1.1\r\nHost: {url.netloc}\r\n"
                 "Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n"
                 f"Sec-WebSocket-Key: {key}\r\n"
             )
@@ -67,6 +67,14 @@ class Client:
             assert opcode == 1, (opcode, payload)
             return json.loads(payload)
 
+    def expect_close_and_eof(self):
+        self.socket.settimeout(8)
+        first, length = self.stream.read(2)
+        assert first == 0x88 and 2 <= length <= 125, (first, length)
+        assert len(self.stream.read(length)) == length
+        # The server should finish the TCP close even while the handshake is pending.
+        assert self.stream.read(1) == b""
+
     def close(self):
         self.socket.close()
         self.stream.close()
@@ -110,6 +118,11 @@ def check_live(base, fixture):
         assert bad.receive()["type"] == "ready"
         bad.send(1, b'{"type":"unknown"}')
         assert bad.receive() == {"type": "error", "code": "invalid_message"}
+    with Client(base) as completed:
+        assert completed.receive()["type"] == "ready"
+        completed.send(1, b'{"type":"finish"}')
+        assert completed.receive() == {"type": "end"}
+        completed.expect_close_and_eof()
     check_overload(base)
 
     with wave.open(str(fixture)) as wav:
