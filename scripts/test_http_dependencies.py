@@ -39,6 +39,8 @@ let package = Package(
 )
 ''')
     shutil.copytree(ROOT / 'Tests/HTTPDependencies', root / 'Tests/HTTPDependencyTests')
+    shutil.copyfile(ROOT / 'WhisperServer/Transport/BoundedMultipartUpload.swift',
+                    root / 'Tests/HTTPDependencyTests/BoundedMultipartUpload.swift')
     subprocess.run(['swift', 'package', '--package-path', str(root), 'resolve'], check=True)
     resolved = json.loads((root / 'Package.resolved').read_text())['pins']
     expected = {pin['identity']: pin['state'] for pin in http_pins}

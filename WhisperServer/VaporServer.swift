@@ -2,31 +2,115 @@ import Foundation
 import Vapor
 import FluidAudio
 
-/// Serial queue ensuring only one transcription request is processed at a time.
-actor TranscriptionRequestQueue {
-    private var waiters: [CheckedContinuation<Void, Never>] = []
-    private var isProcessing = false
+/// The same upload contract drives model discovery and request validation.
+struct ASRAPICapabilities: Content {
+    typealias Format = WhisperSubtitleFormatter.ResponseFormat
+    enum StreamOutput: String, Codable { case final, incremental }
+    enum LanguagePolicy: String, Codable { case fixed, automatic, selectable }
 
-    /// Suspends the caller until it becomes their turn to process.
-    func waitTurn() async {
-        if !isProcessing {
-            isProcessing = true
-            return
-        }
+    let fileFormats: [String]
+    let streamFormats: [String]
+    let streamOutput: StreamOutput
+    let diarizationFormats: [String]
+    let streamDiarizationFormats: [String]
+    let streamOutputWithDiarization: StreamOutput?
+    let languagePolicy: LanguagePolicy
+    let languageCodes: [String]?
+    let allowsPrompt: Bool
+    let liveAudio: Bool
 
-        await withCheckedContinuation { continuation in
-            waiters.append(continuation)
-        }
-        isProcessing = true
+    enum CodingKeys: String, CodingKey {
+        case fileFormats = "file_formats"
+        case streamFormats = "stream_formats"
+        case streamOutput = "stream_output"
+        case diarizationFormats = "diarization_formats"
+        case streamDiarizationFormats = "stream_diarization_formats"
+        case streamOutputWithDiarization = "stream_output_with_diarization"
+        case languagePolicy = "language_policy"
+        case languageCodes = "language_codes"
+        case allowsPrompt = "allows_prompt"
+        case liveAudio = "live_audio"
     }
 
-    /// Marks the current request as finished and resumes the next waiter if present.
-    func finishTurn() {
-        if let next = waiters.first {
-            waiters.removeFirst()
-            next.resume()
-        } else {
-            isProcessing = false
+    private init(
+        files: [Format], streams: [Format], output: StreamOutput,
+        diarization: [Format] = [], streamDiarization: [Format] = [],
+        allowsPrompt: Bool = false, liveAudio: Bool,
+        languagePolicy: LanguagePolicy = .selectable, languageCodes: [String]? = nil
+    ) {
+        self.fileFormats = files.map(\.rawValue)
+        self.streamFormats = streams.map(\.rawValue)
+        self.streamOutput = output
+        self.diarizationFormats = diarization.map(\.rawValue)
+        self.streamDiarizationFormats = streamDiarization.map(\.rawValue)
+        self.streamOutputWithDiarization = streamDiarization.isEmpty ? nil : .final
+        self.languagePolicy = languagePolicy
+        self.languageCodes = languageCodes
+        self.allowsPrompt = allowsPrompt
+        self.liveAudio = liveAudio
+    }
+
+    private static let textAndJSON: [Format] = [.text, .json]
+    private static let withoutDiarization = Format.allCases.filter { $0 != .diarizedJson }
+    static let whisper = Self(
+        files: withoutDiarization, streams: textAndJSON, output: .final,
+        allowsPrompt: true, liveAudio: false
+    )
+    static let tiny = Self(
+        files: withoutDiarization, streams: textAndJSON, output: .incremental, liveAudio: true,
+        languageCodes: ["en", "ru", "uk"]
+    )
+    static func gigaam(live: Bool) -> Self {
+        Self(files: textAndJSON, streams: textAndJSON, output: .incremental, liveAudio: live,
+             languagePolicy: .automatic, languageCodes: ["en", "ru"])
+    }
+    static func fluid(_ model: FluidTranscriptionService.ModelDescriptor) -> Self {
+        let cohere = model.cohereModel != nil
+        let fixedEnglish = model.parakeetVersion == .v2
+            || NemotronTranscriptionService.variant(forModelID: model.id) == .english
+        let languagePolicy: LanguagePolicy = fixedEnglish ? .fixed : (model.parakeetVersion == .v3 ? .automatic : .selectable)
+        let languageCodes = fixedEnglish ? ["en"] : (cohere ? CohereAsrConfig.Language.allCases.map(\.rawValue) : nil)
+        return Self(
+            files: cohere ? textAndJSON + [.diarizedJson] : Format.allCases,
+            streams: textAndJSON + [.diarizedJson],
+            output: model.id == NemotronTranscriptionService.unifiedModelID ? .incremental : .final,
+            diarization: cohere ? [.json, .diarizedJson] : [.json, .verboseJson, .diarizedJson],
+            streamDiarization: [.json, .diarizedJson], liveAudio: model.supportsLiveStreaming,
+            languagePolicy: languagePolicy, languageCodes: languageCodes
+        )
+    }
+
+    func validateLanguage(_ language: String?, model: FluidTranscriptionService.ModelDescriptor) throws {
+        if languagePolicy == .fixed, let code = language, code != "auto", code != "en",
+           !code.hasPrefix("en-"), !code.hasPrefix("en_") {
+            throw Abort(.badRequest, reason: "Unsupported language for this model; allowed: en")
+        }
+        if model.id == NemotronTranscriptionService.unifiedModelID,
+           NemotronTranscriptionService.unifiedLanguage(language) == nil {
+            throw Abort(.badRequest, reason: "Unsupported language for Nemotron Labs Unified ASR")
+        }
+        if model.cohereModel != nil {
+            do {
+                _ = try CohereTranscriptionService.language(for: language)
+            } catch {
+                throw Abort(.badRequest, reason: "Unsupported Cohere transcription language.")
+            }
+        }
+    }
+
+    func validate(
+        format: Format, stream: Bool, diarize: Bool, prompt: String?
+    ) throws {
+        let formats = stream ? streamFormats : fileFormats
+        guard formats.contains(format.rawValue) else {
+            throw Abort(.badRequest, reason: "Unsupported response_format for this model and mode; allowed: " + formats.joined(separator: ", "))
+        }
+        let speakerFormats = stream ? streamDiarizationFormats : diarizationFormats
+        guard !diarize || speakerFormats.contains(format.rawValue) else {
+            throw Abort(.badRequest, reason: "diarize=true is not supported for this model, mode or response_format")
+        }
+        guard allowsPrompt || prompt?.isEmpty != false else {
+            throw Abort(.badRequest, reason: "prompt is not supported for this model")
         }
     }
 }
@@ -45,7 +129,7 @@ final class VaporServer {
     private let modelManager: ModelManager
     
     /// Serial queue coordinating transcription requests
-    private let transcriptionQueue = TranscriptionRequestQueue()
+    private let fileSlot = FileTranscriptionSlot()
 
     /// Tracks the Whisper model currently loaded in the transcription context
     private var activeWhisperModelID: String?
@@ -74,11 +158,12 @@ final class VaporServer {
             self.app = app
 
             // Configure the server
-            let hostname = SettingsStore.shared.serverHostname
+            let hostname = OfflineQA.configuration == nil ? SettingsStore.shared.serverHostname : "127.0.0.1"
             app.http.server.configuration.hostname = hostname
             app.http.server.configuration.port = port
 
             // Authenticate LAN clients when required; loopback is always allowed through.
+            app.middleware.use(OpenAIAudioErrorMiddleware())
             app.middleware.use(APIKeyAuthMiddleware())
 
             // Register routes
@@ -155,6 +240,8 @@ final class VaporServer {
     private struct APIModelListResponse: Content {
         let object: String
         let data: [APIModelResource]
+        let defaults: ASRModelReadiness.Defaults
+        let stream_event_formats: [String]
     }
 
     /// Individual model descriptor for API responses
@@ -169,6 +256,7 @@ final class VaporServer {
         let aliases: [String]?
         let supportsStreaming: Bool
         let supportsLiveStreaming: Bool
+        let capabilities: ASRAPICapabilities
         let isDefault: Bool?
 
         enum CodingKeys: String, CodingKey {
@@ -182,6 +270,7 @@ final class VaporServer {
             case aliases
             case supportsStreaming = "supports_streaming"
             case supportsLiveStreaming = "supports_live_streaming"
+            case capabilities
             case isDefault = "default"
         }
     }
@@ -189,9 +278,10 @@ final class VaporServer {
     /// Parses response format string, returning json as default when nil
     /// - Throws: Abort(.badRequest) for unsupported formats provided by the client
     private func parseResponseFormat(_ raw: String?) throws -> WhisperSubtitleFormatter.ResponseFormat {
-        guard let raw = raw else { return .json }
-        print("📦 parseResponseFormat called with \(raw)")
-        if let format = WhisperSubtitleFormatter.ResponseFormat(rawValue: raw) {
+        guard let raw else { return .json }
+        if let format = WhisperSubtitleFormatter.ResponseFormat(
+            rawValue: raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        ) {
             return format
         }
         throw Abort(.badRequest, reason: "Unsupported response_format '\(raw)'")
@@ -200,7 +290,7 @@ final class VaporServer {
     /// Maps response format to content-type when not using SSE
     private func contentType(for format: WhisperSubtitleFormatter.ResponseFormat) -> String {
         switch format {
-        case .json: return "application/json"
+        case .json, .diarizedJson: return "application/json"
         case .text: return "text/plain; charset=utf-8"
         case .srt: return "application/x-subrip"
         case .vtt: return "text/vtt"
@@ -219,28 +309,38 @@ final class VaporServer {
         }
     }
 
+    private func fluidJSONPayload(
+        _ result: FluidTranscriptionService.TranscriptionResult,
+        includeDiarization: Bool
+    ) -> [String: Any] {
+        var payload: [String: Any] = ["text": result.text]
+        if includeDiarization {
+            payload["speaker_segments"] = serializeSpeakerSegments(result.speakerSegments)
+            payload["speaker_segments_status"] = !result.speakerSegments.isEmpty
+                ? "available" : (result.text.isEmpty ? "empty_transcript" : "unavailable")
+        }
+        return payload
+    }
+
     private func verboseJSON(
         for result: FluidTranscriptionService.TranscriptionResult,
         includeDiarization: Bool
     ) -> String? {
-        let segmentDicts: [[String: Any]] = result.segments.compactMap { segment in
+        let segmentDicts: [[String: Any]] = result.segments.enumerated().compactMap { index, segment in
             let trimmedText = segment.text.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmedText.isEmpty else { return nil }
             return [
+                "id": index,
                 "start": segment.startTime,
                 "end": segment.endTime,
                 "text": trimmedText
             ]
         }
 
-        var payload: [String: Any] = [
-            "text": result.text,
-            "segments": segmentDicts
-        ]
-
-        if includeDiarization {
-            payload["speaker_segments"] = serializeSpeakerSegments(result.speakerSegments)
-        }
+        var payload = fluidJSONPayload(result, includeDiarization: includeDiarization)
+        payload["segments"] = segmentDicts
+        payload["duration"] = result.duration
+        payload["task"] = "transcribe"
 
         guard JSONSerialization.isValidJSONObject(payload),
               let data = try? JSONSerialization.data(withJSONObject: payload, options: .prettyPrinted),
@@ -248,67 +348,6 @@ final class VaporServer {
             return nil
         }
         return json
-    }
-
-    /// Wrap data for SSE if needed
-    private func wrapForSSE(_ data: String, enabled: Bool) -> String {
-        return enabled ? formatSSEData(data) : data
-    }
-
-    /// Checks if the client supports Server-Sent Events
-    /// - Parameter request: The incoming HTTP request
-    /// - Returns: True if SSE is supported, false otherwise
-    private func supportsSSE(_ request: Request) -> Bool {
-        guard let acceptHeader = request.headers.first(name: .accept) else { return false }
-        return acceptHeader.contains("text/event-stream")
-    }
-    
-    /// Formats data for SSE transmission
-    /// - Parameter data: The data to format
-    /// - Returns: SSE-formatted string
-    private func formatSSEData(_ data: String) -> String {
-        let lines = data.components(separatedBy: .newlines)
-        let formattedLines = lines.map { "data: \($0)" }.joined(separator: "\n")
-        return "\(formattedLines)\n\n"
-    }
-
-    /// Builds response headers depending on streaming mode/content type
-    private func buildHeaders(useSSE: Bool, format: WhisperSubtitleFormatter.ResponseFormat) -> HTTPHeaders {
-        var headers = HTTPHeaders()
-        if useSSE {
-            headers.add(name: "Content-Type", value: "text/event-stream")
-            headers.add(name: "Cache-Control", value: "no-cache")
-            headers.add(name: "Connection", value: "keep-alive")
-            headers.add(name: "Access-Control-Allow-Origin", value: "*")
-        } else {
-            headers.add(name: "Content-Type", value: self.contentType(for: format))
-        }
-        return headers
-    }
-    /// Writes a text chunk to the stream, wrapping as SSE if needed
-    private func writeChunk(_ output: String, req: Request, useSSE: Bool, writer: (ByteBuffer) -> Void) {
-        let finalOutput = self.wrapForSSE(output, enabled: useSSE)
-        var buffer = req.byteBufferAllocator.buffer(capacity: finalOutput.utf8.count)
-        buffer.writeString(finalOutput)
-        writer(buffer)
-    }
-
-    /// Finishes the body and releases request resources on the event loop.
-    private func finishStream(
-        req: Request, useSSE: Bool, writer: any BodyStreamWriter,
-        upload: URL, releaseQueue: @escaping () -> Void
-    ) {
-        req.eventLoop.execute {
-            if useSSE {
-                let endEvent = "event: end\ndata: \n\n"
-                var buffer = req.byteBufferAllocator.buffer(capacity: endEvent.utf8.count)
-                buffer.writeString(endEvent)
-                writer.write(.buffer(buffer), promise: nil)
-            }
-            writer.write(.end, promise: nil)
-            releaseQueue()
-            try? FileManager.default.removeItem(at: upload)
-        }
     }
 
     /// Encodes a JSON object to String (UTF-8). Returns nil on failure.
@@ -332,53 +371,6 @@ final class VaporServer {
         return paths
     }
 
-    private func streamGigaAM(
-        _ req: Request,
-        audio: URL,
-        installation: GigaAMTranscriptionService.Installation,
-        format: WhisperSubtitleFormatter.ResponseFormat,
-        cleanup: @escaping () -> Void
-    ) -> Response {
-        let useSSE = supportsSSE(req)
-        let body = Response.Body(managedAsyncStream: { writer in
-            defer { cleanup() }
-            let allocator = ByteBufferAllocator()
-            func write(_ value: String) async throws {
-                var buffer = allocator.buffer(capacity: value.utf8.count)
-                buffer.writeString(value)
-                try await writer.write(.buffer(buffer))
-            }
-
-            if useSSE { try await write(":ok\n\n") }
-            var writeFailed = false
-            do {
-                _ = try await GigaAMTranscriptionService.transcribe(audio, installation: installation) { delta in
-                    let chunk = format == .json
-                        ? (self.jsonString(["text": delta]) ?? "{}") + (useSSE ? "" : "\n")
-                        : delta
-                    do {
-                        try await write(self.wrapForSSE(chunk, enabled: useSSE))
-                    } catch {
-                        writeFailed = true
-                        throw error
-                    }
-                }
-            } catch {
-                if writeFailed || error is CancellationError || Task.isCancelled { throw error }
-                req.logger.warning("GigaAM streaming failed")
-                let message = "GigaAM could not transcribe the audio."
-                let failure = self.jsonString(["error": message]) ?? "{}"
-                if useSSE {
-                    try await write("event: error\n" + self.formatSSEData(failure))
-                } else {
-                    try await write((format == .json ? failure : message) + "\n")
-                }
-            }
-            if useSSE { try await write("event: end\ndata: \n\n") }
-        })
-        return Response(status: .ok, headers: buildHeaders(useSSE: useSSE, format: format), body: body)
-    }
-
     private func tinyASRBatch(
         upload: URL, language: TinyASRDecoder.Language, format: WhisperSubtitleFormatter.ResponseFormat
     ) async throws -> Response {
@@ -394,6 +386,8 @@ final class VaporServer {
         case .text: output = transcript
         case .srt: output = WhisperTranscriptionService.formatAsSRT(segments: segments)
         case .vtt: output = WhisperTranscriptionService.formatAsVTT(segments: segments)
+        case .diarizedJson:
+            throw Abort(.badRequest, reason: "TinyASR does not support diarization")
         case .json, .verboseJson:
             let result = FluidTranscriptionService.TranscriptionResult(
                 text: transcript, segments: segments, duration: duration, speakerSegments: []
@@ -408,74 +402,109 @@ final class VaporServer {
         return Response(status: .ok, headers: headers, body: .init(string: output))
     }
 
-    private func tinyASRStream(
-        req: Request, upload: URL, language: TinyASRDecoder.Language,
-        format: WhisperSubtitleFormatter.ResponseFormat, releaseQueue: @escaping () -> Void
+    private func fileResponse(_ format: WhisperSubtitleFormatter.ResponseFormat, body: String) -> Response {
+        var headers = HTTPHeaders()
+        headers.replaceOrAdd(name: "Content-Type", value: contentType(for: format))
+        return Response(status: .ok, headers: headers, body: .init(string: body))
+    }
+
+    private func fluidFileResponse(
+        _ result: FluidTranscriptionService.TranscriptionResult, format: ASRAPICapabilities.Format, diarize: Bool
+    ) throws -> Response {
+        let body: String?
+        switch format {
+        case .text: body = result.text
+        case .srt: body = WhisperSubtitleFormatter.formatAsSRT(segments: result.segments)
+        case .vtt: body = WhisperSubtitleFormatter.formatAsVTT(segments: result.segments)
+        case .json: body = jsonString(fluidJSONPayload(result, includeDiarization: diarize))
+        case .verboseJson: body = verboseJSON(for: result, includeDiarization: diarize)
+        case .diarizedJson:
+            body = String(decoding: try JSONEncoder().encode(OpenAIAudioWire.diarized(result)), as: UTF8.self)
+        }
+        guard let body else { throw Abort(.internalServerError, reason: "Could not encode transcription") }
+        return fileResponse(format, body: body)
+    }
+
+    /// The file is already complete; this does not imply a streaming input encoder.
+    private func streamWhisper(
+        request: Request, upload: URL, language: String?, prompt: String?,
+        modelPaths: (binPath: URL, encoderDir: URL), modelName: String?, cleanup: @escaping () -> Void
     ) -> Response {
-        let useSSE = supportsSSE(req)
-        let body = Response.Body(managedAsyncStream: { writer in
-            defer {
-                try? FileManager.default.removeItem(at: upload)
-                releaseQueue()
+        OpenAIAudioWire.stream(request, cleanup: cleanup) { emit in
+            let segments = await Task.detached(priority: .userInitiated) {
+                WhisperTranscriptionService.transcribeAudioToSegments(
+                    at: upload, language: language, prompt: prompt, modelPaths: modelPaths, modelName: modelName
+                )
+            }.value
+            guard let segments else { throw Abort(.internalServerError, reason: "Transcription failed") }
+            var text = ""
+            for segment in segments {
+                let piece = segment.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !piece.isEmpty else { continue }
+                try Task.checkCancellation()
+                let delta = text.isEmpty ? piece : " " + piece
+                try await emit(.delta(delta))
+                text.append(delta)
             }
-            let progress = ProgressTracker(modelName: TinyASRService.name)
-            let allocator = ByteBufferAllocator()
-            var writeFailed = false
-            func write(_ value: String) async throws {
-                var buffer = allocator.buffer(capacity: value.utf8.count)
-                buffer.writeString(value)
-                do {
-                    try await writer.write(.buffer(buffer))
-                } catch {
-                    writeFailed = true
-                    throw error
-                }
-            }
+            return .init(text: text)
+        }
+    }
 
-            if useSSE { try await write(":ok\n\n") }
-            var isFirst = true
+    private func fluidRecognition(
+        _ upload: URL, model: FluidTranscriptionService.ModelDescriptor, language: String?, diarize: Bool
+    ) async throws -> FluidTranscriptionService.TranscriptionResult {
+        if let cohere = model.cohereModel {
             do {
-                _ = try await TinyASRService.transcribe(at: upload, language: language) { piece in
-                    let delta = isFirst ? piece.text : " " + piece.text
-                    isFirst = false
-                    if format == .json {
-                        guard let json = self.jsonString(["text": delta]) else {
-                            throw Abort(.internalServerError, reason: "Could not encode TinyASR output")
-                        }
-                        try await write(self.wrapForSSE(useSSE ? json : json + "\n", enabled: useSSE))
-                    } else {
-                        try await write(self.wrapForSSE(delta, enabled: useSSE))
-                    }
+                return try await CohereTranscriptionService.transcribe(
+                    upload, model: cohere, language: try CohereTranscriptionService.language(for: language),
+                    includeDiarization: diarize
+                )
+            } catch CohereTranscriptionService.Failure.invalidAudio {
+                throw Abort(.badRequest, reason: "Cohere requires valid audio up to 10 minutes long.")
+            }
+        }
+        guard let result = await FluidTranscriptionService.transcribeAudio(
+            at: upload, language: language, model: model, includeDiarization: diarize, allowEmpty: true
+        ) else { throw Abort(.internalServerError, reason: "Transcription failed") }
+        return result
+    }
+
+    private func streamFluid(
+        request: Request, upload: URL, model: FluidTranscriptionService.ModelDescriptor,
+        language: String?, diarize: Bool, cleanup: @escaping () -> Void
+    ) -> Response {
+        OpenAIAudioWire.stream(request, cleanup: cleanup) { emit in
+            let progress = ProgressTracker(modelName: model.displayName)
+            if model.id == NemotronTranscriptionService.unifiedModelID, !diarize {
+                var text = ""
+                let success = await NemotronTranscriptionService.streamUnified(
+                    at: upload, language: language, allowEmpty: true
+                ) { delta in
+                    try await emit(.delta(delta))
+                    text.append(delta)
                 }
+                guard success else { throw Abort(.internalServerError, reason: "Transcription failed") }
                 progress.markComplete()
-            } catch {
-                // A disconnected or canceled writer cannot receive error/terminal frames.
-                if writeFailed || error is CancellationError || Task.isCancelled { throw error }
-                req.logger.warning("TinyASR streaming failed")
-                let failure = #"{"error":"TinyASR could not transcribe the audio"}"#
-                if useSSE {
-                    try await write("event: error\n" + self.formatSSEData(failure))
-                } else {
-                    try await write((format == .json ? failure : "TinyASR could not transcribe the audio") + "\n")
-                }
+                return .init(text: text)
             }
 
-            if useSSE { try await write("event: end\ndata: \n\n") }
-        })
-        return Response(status: .ok, headers: buildHeaders(useSSE: useSSE, format: format), body: body)
+            // Final-only engines do not invent partials. Diarized segments keep their own IDs.
+            let result = try await self.fluidRecognition(upload, model: model, language: language, diarize: diarize)
+            let labeled = diarize ? OpenAIAudioWire.diarized(result) : nil
+            for segment in labeled?.segments ?? [] { try await emit(.segment(segment)) }
+            progress.markComplete()
+            return .init(text: result.text, speakerStatus: labeled?.speaker_segments_status)
+        }
     }
 
     // MARK: - Routes
     
     private func routes(_ app: Application) throws {
-        // Set a high limit for streaming body collection to handle large audio files.
-        // Vapor streams requests larger than 16KB to a temporary file on disk by default.
-        app.routes.defaultMaxBodySize = "1gb"
-
         app.get("v1", "models") { [self] _ -> APIModelListResponse in
             let currentProvider = self.modelManager.selectedProvider
             let selectedWhisperID = self.modelManager.selectedModelID
             let resolvedWhisperSelection = selectedWhisperID ?? self.modelManager.availableModels.first?.id
+            let defaults = ASRModelReadiness.defaults(for: modelManager)
 
             let whisperModels = self.modelManager.availableModels.map { model -> APIModelResource in
                 let isDefault = (currentProvider == .whisper && resolvedWhisperSelection == model.id)
@@ -490,6 +519,7 @@ final class VaporServer {
                     aliases: nil,
                     supportsStreaming: true,
                     supportsLiveStreaming: false,
+                    capabilities: .whisper,
                     isDefault: isDefault
                 )
             }
@@ -509,7 +539,8 @@ final class VaporServer {
                     type: "audio.transcription",
                     aliases: aliases,
                     supportsStreaming: true,
-                    supportsLiveStreaming: descriptor.parakeetVersion == nil,
+                    supportsLiveStreaming: descriptor.supportsLiveStreaming,
+                    capabilities: .fluid(descriptor),
                     isDefault: isDefault
                 )
             }
@@ -519,6 +550,7 @@ final class VaporServer {
                 provider: ModelManager.Provider.tinyasr.rawValue, name: TinyASRService.name,
                 type: "audio.transcription", aliases: [TinyASRService.alias], supportsStreaming: true,
                 supportsLiveStreaming: true,
+                capabilities: .tiny,
                 isDefault: currentProvider == .tinyasr
             )
             var models = whisperModels + fluidModels + [tinyASR]
@@ -534,588 +566,207 @@ final class VaporServer {
                     aliases: nil,
                     supportsStreaming: true,
                     supportsLiveStreaming: installation.livePort != nil,
+                    capabilities: .gigaam(live: installation.livePort != nil),
                     isDefault: currentProvider == .gigaam
                 ))
             }
-            return APIModelListResponse(object: "list", data: models)
+            return APIModelListResponse(
+                object: "list", data: models, defaults: defaults,
+                stream_event_formats: ["openai"]
+            )
         }
 
-        ASRLiveRoute.register(on: app)
+        ASRModelReadiness.register(on: app, models: modelManager)
+        ASRLiveRoute.register(on: app, catalog: MacLiveASR.catalog, sessions: MacLiveASR.sessions)
+        OpenAIRealtimeTranscription.register(on: app, catalog: MacLiveASR.catalog, sessions: MacLiveASR.sessions)
 
-        app.post("v1", "audio", "transcriptions") { [self] req async throws -> Response in
-            
-            struct WhisperRequest: Content {
+        app.on(.POST, "v1", "audio", "transcriptions", body: .stream) { [self] req async throws -> Response in
+            guard let lease = fileSlot.acquire() else {
+                throw Abort(.tooManyRequests, reason: "Another file transcription is in progress")
+            }
+            defer { withExtendedLifetime(lease) {} }
+            try Task.checkCancellation()
+            struct TranscriptionRequest: Decodable {
                 var file: File
                 var language: String?
                 var prompt: String?
                 var response_format: String?
                 var stream: Bool?
-                var model: String?    // optional model identifier; when absent, use the selected provider
+                var model: String? // Extension: when omitted, use the app's selected model.
                 var diarize: Bool?
-            }
-            
-            let whisperReq = try req.content.decode(WhisperRequest.self)
-            let requestedModelID = whisperReq.model?.trimmingCharacters(in: .whitespacesAndNewlines)
-            let normalizedModelID = (requestedModelID?.isEmpty ?? true) ? nil : requestedModelID
-            await self.transcriptionQueue.waitTurn()
-            var queueReleased = false
-            let releaseQueue: () -> Void = {
-                if queueReleased { return }
-                queueReleased = true
-                Task {
-                    await self.transcriptionQueue.finishTurn()
-                }
-            }
-            var shouldReleaseQueueOnExit = true
-            defer {
-                if shouldReleaseQueueOnExit {
-                    releaseQueue()
-                }
-            }
-            
-            // Capture the implicit provider once after acquiring the request's queue turn.
-            let selectedProvider = modelManager.selectedProvider
-            let isGigaAM = normalizedModelID?.lowercased() == GigaAMTranscriptionService.modelID
-                || (normalizedModelID == nil && selectedProvider == .gigaam)
-            if isGigaAM, whisperReq.file.data.readableBytes > GigaAMTranscriptionService.maximumUploadBytes {
-                throw Abort(.payloadTooLarge, reason: "GigaAM supports uploads up to 32 MiB.")
+                var temperature: Double?
+                var chunking_strategy: String?
+                // MultipartKit decodes OpenAI's name[]=value parts under the base name.
+                var timestamp_granularities: [String]?
+                var include: [String]?
+                var keywords: [String]?
+                var languages: [String]?
+                var known_speaker_names: [String]?
+                var known_speaker_references: [String]?
             }
 
-            // Generate a temporary file path
-            let tempDir = FileManager.default.temporaryDirectory
-            let fileName = whisperReq.file.filename
-            let tempName = isGigaAM
-                ? UUID().uuidString + "." + URL(fileURLWithPath: fileName).pathExtension
-                : UUID().uuidString + "-" + fileName
-            let tempFileURL = tempDir.appendingPathComponent(tempName)
+            let input = try await BoundedMultipartUpload.decode(TranscriptionRequest.self, from: req)
+            guard input.file.data.readableBytes > 0 else {
+                throw Abort(.badRequest, reason: "The uploaded file is empty")
+            }
+            let format = try parseResponseFormat(input.response_format)
+            let streaming = input.stream == true
+            let diarize = format == .diarizedJson || input.diarize == true
+            let language = ASRLanguage.normalize(input.language)
+            let explicitModel = input.model?.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard explicitModel?.isEmpty != true else {
+                throw Abort(.badRequest, reason: "model must not be blank; omit it to use the selected model")
+            }
+            guard input.temperature == nil || input.temperature == 0 else {
+                throw Abort(.badRequest, reason: "Only temperature=0 is supported")
+            }
+            guard input.chunking_strategy == nil || input.chunking_strategy == "auto" else {
+                throw Abort(.badRequest, reason: "Only chunking_strategy=auto is supported")
+            }
+            if let granularities = input.timestamp_granularities, !granularities.isEmpty {
+                guard !streaming, format == .verboseJson, granularities == ["segment"] else {
+                    throw Abort(.badRequest, reason: "Only segment timestamps in non-streaming verbose_json are supported")
+                }
+            }
+            let unsupported: [(String, [String]?)] = [
+                ("include", input.include), ("keywords", input.keywords),
+                ("languages", input.languages),
+                ("known_speaker_names", input.known_speaker_names),
+                ("known_speaker_references", input.known_speaker_references)
+            ]
+            if let (name, _) = unsupported.first(where: { $0.1?.isEmpty == false }) {
+                throw Abort(.badRequest, reason: "\(name) is not supported by this server")
+            }
 
-            // Write the file buffer to the temporary path
-            try await req.fileio.writeFile(whisperReq.file.data, at: tempFileURL.path)
-            
-            // Ensure temp file is cleaned on early error paths; disabled for streaming below
-            var shouldCleanupTempFileOnExit = true
-            let isStreaming = (whisperReq.stream == true)
-            if isStreaming && !isGigaAM {
-                // Existing streaming responses manage cleanup on completion
-                shouldCleanupTempFileOnExit = false
+            let ext = URL(fileURLWithPath: input.file.filename).pathExtension
+            let allowed = !ext.isEmpty && ext.utf8.count <= 12 && ext.utf8.allSatisfy {
+                (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0)
             }
-            defer {
-                if shouldCleanupTempFileOnExit {
-                    try? FileManager.default.removeItem(at: tempFileURL)
-                }
+            let filename = UUID().uuidString + (allowed ? "." + ext : "")
+            let upload = FileManager.default.temporaryDirectory.appendingPathComponent(filename)
+            lease.addCleanup { try? FileManager.default.removeItem(at: upload) }
+            try Task.checkCancellation()
+
+            guard let model = explicitModel ?? ASRModelReadiness.defaults(for: modelManager).batch else {
+                throw Abort(.badRequest, reason: "No default model is configured; supply model")
             }
-            
-            let responseFormat: WhisperSubtitleFormatter.ResponseFormat
-            do {
-                responseFormat = try self.parseResponseFormat(whisperReq.response_format)
-            } catch {
-                try? FileManager.default.removeItem(at: tempFileURL)
-                throw error
-            }
-            if isGigaAM {
-                guard responseFormat == .text || responseFormat == .json,
-                      whisperReq.diarize != true,
-                      whisperReq.prompt?.isEmpty != false else {
-                    throw Abort(.badRequest, reason: "GigaAM supports text/json without prompt or diarization.")
-                }
-                if let language = whisperReq.language?.lowercased(), !language.isEmpty,
-                   !["ru", "ru-ru", "en", "en-us", "en-gb"].contains(language) {
+            if model.caseInsensitiveCompare(GigaAMTranscriptionService.modelID) == .orderedSame {
+                try ASRAPICapabilities.gigaam(live: false).validate(
+                    format: format, stream: streaming, diarize: diarize, prompt: input.prompt
+                )
+                guard GigaAMTranscriptionService.supportsLanguage(language) else {
                     throw Abort(.badRequest, reason: "GigaAM supports Russian and English.")
                 }
-                guard let installation = GigaAMTranscriptionService.Installation.find() else {
-                    throw Abort(.serviceUnavailable, reason: "GigaAM worker is not running. See docs/gigaam.md.")
+                guard input.file.data.readableBytes <= GigaAMTranscriptionService.maximumUploadBytes else {
+                    throw Abort(.payloadTooLarge, reason: "GigaAM supports uploads up to 32 MiB.")
                 }
-                if isStreaming {
-                    shouldReleaseQueueOnExit = false
-                    shouldCleanupTempFileOnExit = false
-                    return self.streamGigaAM(
-                        req, audio: tempFileURL, installation: installation, format: responseFormat,
-                        cleanup: {
-                            try? FileManager.default.removeItem(at: tempFileURL)
-                            releaseQueue()
+                guard let installation = GigaAMTranscriptionService.Installation.find() else {
+                    throw Abort(.serviceUnavailable, reason: "Start the GigaAM worker first")
+                }
+                try await req.fileio.writeFile(input.file.data, at: upload.path)
+                if streaming {
+                    return OpenAIAudioWire.stream(req, cleanup: lease.release) { emit in
+                        let text = try await GigaAMTranscriptionService.transcribe(upload, installation: installation) {
+                            try await emit(.delta($0))
                         }
-                    )
+                        return .init(text: text)
+                    }
                 }
                 do {
-                    let text = try await GigaAMTranscriptionService.transcribe(tempFileURL, installation: installation)
-                    let body = responseFormat == .json ? (self.jsonString(["text": text]) ?? "{}") : text
-                    var headers = HTTPHeaders()
-                    headers.add(name: "Content-Type", value: self.contentType(for: responseFormat))
-                    return Response(status: .ok, headers: headers, body: .init(string: body))
+                    let text = try await GigaAMTranscriptionService.transcribe(upload, installation: installation)
+                    guard let body = format == .json ? jsonString(["text": text]) : text else {
+                        throw Abort(.internalServerError, reason: "Could not encode transcription")
+                    }
+                    return fileResponse(format, body: body)
                 } catch GigaAMTranscriptionService.Failure.invalidAudio {
                     throw Abort(.badRequest, reason: "GigaAM requires valid audio up to 10 minutes long.")
                 } catch GigaAMTranscriptionService.Failure.workerUnavailable {
-                    throw Abort(.serviceUnavailable, reason: "GigaAM worker is not reachable.")
-                } catch {
-                    throw Abort(.internalServerError, reason: "GigaAM inference failed. Check the local installation.")
+                    throw Abort(.serviceUnavailable, reason: "The GigaAM worker is not reachable")
                 }
             }
 
-            let includeDiarization = (whisperReq.diarize == true)
-
-            let useTinyASR = normalizedModelID.map(TinyASRService.matches)
-                ?? (selectedProvider == .tinyasr)
-            if useTinyASR {
-                shouldCleanupTempFileOnExit = true
-                guard let language = TinyASRDecoder.Language.parse(whisperReq.language) else {
+            if TinyASRService.matches(model) {
+                guard let parsed = TinyASRDecoder.Language.parse(language) else {
                     throw Abort(.badRequest, reason: "TinyASR supports English, Russian and Ukrainian")
                 }
-                guard !includeDiarization else {
-                    throw Abort(.badRequest, reason: "TinyASR does not support speaker diarization")
-                }
-                if isStreaming {
-                    guard responseFormat == .text || responseFormat == .json else {
-                        throw Abort(.badRequest, reason: "TinyASR streams text and JSON only")
+                try ASRAPICapabilities.tiny.validate(
+                    format: format, stream: streaming, diarize: diarize, prompt: input.prompt
+                )
+                try await req.fileio.writeFile(input.file.data, at: upload.path)
+                if streaming {
+                    return OpenAIAudioWire.stream(req, cleanup: lease.release) { emit in
+                        let progress = ProgressTracker(modelName: TinyASRService.name)
+                        var text = ""
+                        _ = try await TinyASRService.transcribe(at: upload, language: parsed) { piece in
+                            let delta = text.isEmpty ? piece.text : " " + piece.text
+                            try await emit(.delta(delta))
+                            text.append(delta)
+                        }
+                        progress.markComplete()
+                        return .init(text: text)
                     }
-                    shouldCleanupTempFileOnExit = false
-                    shouldReleaseQueueOnExit = false
-                    return tinyASRStream(
-                        req: req, upload: tempFileURL, language: language, format: responseFormat,
-                        releaseQueue: releaseQueue
+                }
+                do {
+                    return try await tinyASRBatch(upload: upload, language: parsed, format: format)
+                } catch TinyASRDecoder.Failure.invalidAudio {
+                    throw Abort(.badRequest, reason: "TinyASR requires a valid audio file")
+                }
+            }
+
+            if let descriptor = FluidTranscriptionService.modelDescriptor(for: model) {
+                let capabilities = ASRAPICapabilities.fluid(descriptor)
+                try capabilities.validate(format: format, stream: streaming, diarize: diarize, prompt: input.prompt)
+                try capabilities.validateLanguage(language, model: descriptor)
+                try await req.fileio.writeFile(input.file.data, at: upload.path)
+                if streaming {
+                    return streamFluid(
+                        request: req, upload: upload, model: descriptor, language: language,
+                        diarize: diarize, cleanup: lease.release
                     )
                 }
-                return try await tinyASRBatch(upload: tempFileURL, language: language, format: responseFormat)
+                let progress = ProgressTracker(modelName: descriptor.displayName)
+                let result = try await fluidRecognition(upload, model: descriptor, language: language, diarize: diarize)
+                progress.markComplete()
+                return try fluidFileResponse(result, format: format, diarize: diarize)
             }
 
-            // Resolve Fluid IDs and aliases once, before falling back to the Whisper catalog.
-            let requestedFluidModel = normalizedModelID.flatMap { FluidTranscriptionService.modelDescriptor(for: $0) }
-            if let requested = normalizedModelID, requestedFluidModel == nil,
-               !modelManager.availableModels.contains(where: {
-                   $0.id.caseInsensitiveCompare(requested) == .orderedSame ||
-                   $0.name.caseInsensitiveCompare(requested) == .orderedSame
-               }) {
-                let errorBody = "{\"error\": \"Model '\(requested)' is not available\"}"
-                var headers = HTTPHeaders()
-                headers.add(name: "Content-Type", value: self.contentType(for: .json))
-                try? FileManager.default.removeItem(at: tempFileURL)
-                return Response(status: .badRequest, headers: headers, body: .init(string: errorBody))
+            guard let whisper = modelManager.availableModels.first(where: {
+                $0.id.caseInsensitiveCompare(model) == .orderedSame || $0.name.caseInsensitiveCompare(model) == .orderedSame
+            }) else {
+                throw Abort(.notFound, reason: "Model '\(model)' is not available")
+            }
+            try ASRAPICapabilities.whisper.validate(
+                format: format, stream: streaming, diarize: diarize, prompt: input.prompt
+            )
+            let paths = try await prepareWhisperModelForRequest(whisper.id)
+            try await req.fileio.writeFile(input.file.data, at: upload.path)
+            if streaming {
+                return streamWhisper(
+                    request: req, upload: upload, language: language, prompt: input.prompt,
+                    modelPaths: paths, modelName: whisper.name, cleanup: lease.release
+                )
             }
 
-            var provider: Provider
-            var whisperModelID: String? = nil
-            var fluidModelDescriptor: FluidTranscriptionService.ModelDescriptor?
-
-            if let descriptor = requestedFluidModel {
-                provider = .fluid
-                fluidModelDescriptor = descriptor
-            } else if normalizedModelID == nil,
-                      selectedProvider == .fluid {
-                provider = .fluid
-            } else {
-                provider = .whisper
-                whisperModelID = normalizedModelID
-            }
-
-            var modelPaths: (binPath: URL, encoderDir: URL)? = nil
-            if provider == .whisper {
-                do {
-                    modelPaths = try await self.prepareWhisperModelForRequest(whisperModelID)
-                } catch let error as ModelManager.ModelPreparationError {
-                    switch error {
-                    case .modelNotFound, .noModelSelected:
-                        throw Abort(.badRequest, reason: error.localizedDescription)
-                    default:
-                        throw Abort(.internalServerError, reason: error.localizedDescription)
-                    }
-                } catch {
-                    throw Abort(.internalServerError, reason: "Failed to prepare model: \(error.localizedDescription)")
+            switch format {
+            case .json, .text:
+                guard let result = WhisperTranscriptionService.transcribeAudio(
+                    at: upload, language: language, prompt: input.prompt, modelPaths: paths, modelName: whisper.name
+                ) else { throw Abort(.internalServerError, reason: "Transcription failed") }
+                guard let body = format == .json ? jsonString(["text": result]) : result else {
+                    throw Abort(.internalServerError, reason: "Could not encode transcription")
                 }
-
-                if modelPaths == nil {
-                    throw Abort(.internalServerError, reason: "Model not configured")
+                return fileResponse(format, body: body)
+            case .srt, .vtt, .verboseJson:
+                guard let segments = WhisperTranscriptionService.transcribeAudioWithTimestamps(
+                    at: upload, language: language, prompt: input.prompt, modelPaths: paths, modelName: whisper.name
+                ) else { throw Abort(.internalServerError, reason: "Transcription failed") }
+                switch format {
+                case .srt: return fileResponse(format, body: WhisperSubtitleFormatter.formatAsSRT(segments: segments))
+                case .vtt: return fileResponse(format, body: WhisperSubtitleFormatter.formatAsVTT(segments: segments))
+                default: return fileResponse(format, body: WhisperSubtitleFormatter.formatAsVerboseJSON(segments: segments))
                 }
-            }
-
-            let fluidLanguage = whisperReq.language
-            if provider == .fluid {
-                if fluidModelDescriptor == nil {
-                    fluidModelDescriptor = self.modelManager.selectedFluidModelDescriptor
-                }
-                if fluidModelDescriptor?.id == NemotronTranscriptionService.unifiedModelID,
-                   NemotronTranscriptionService.unifiedLanguage(fluidLanguage) == nil {
-                    // Streaming has not started; let the route's defer remove the upload.
-                    shouldCleanupTempFileOnExit = true
-                    throw Abort(.badRequest, reason: "Unsupported language for Nemotron Labs Unified ASR")
-                }
-            }
-
-            let progressModelName: String? = {
-                switch provider {
-                case .whisper:
-                    return self.modelManager.selectedModelName
-                case .fluid:
-                    return fluidModelDescriptor?.displayName
-                        ?? self.modelManager.selectedFluidModelDescriptor.displayName
-                }
-            }()
-
-            if whisperReq.stream == true {
-                // Check if client supports SSE
-                let useSSE = self.supportsSSE(req)
-                shouldReleaseQueueOnExit = false
-                // Choose the appropriate streaming method based on format
-                switch responseFormat {
-                case .srt, .vtt, .verboseJson:
-                    guard provider == .whisper else {
-                        // FluidAudio currently supports streaming only for text/json
-                        let errorBody = "{\"error\": \"FluidAudio provider supports only text/json for streaming\"}"
-                        var headers = HTTPHeaders()
-                        headers.add(name: "Content-Type", value: self.contentType(for: .json))
-                        try? FileManager.default.removeItem(at: tempFileURL)
-                        releaseQueue()
-                        return Response(status: .badRequest, headers: headers, body: .init(string: errorBody))
-                    }
-                    // Timestamp streaming mode
-                    var segmentCounter = 0
-                    let body = Response.Body(stream: { streamWriter in
-                        if useSSE {
-                            let prelude = ":ok\n\n"
-                            var buffer = req.byteBufferAllocator.buffer(capacity: prelude.utf8.count)
-                            buffer.writeString(prelude)
-                            streamWriter.write(.buffer(buffer), promise: nil)
-                        }
-                        let success = WhisperTranscriptionService.transcribeAudioStreamWithTimestamps(
-                            at: tempFileURL,
-                            language: whisperReq.language,
-                            prompt: whisperReq.prompt,
-                            modelPaths: modelPaths,
-                            modelName: progressModelName,
-                            onSegment: { segment in
-                                req.eventLoop.execute {
-                                    segmentCounter += 1
-                                    let output: String
-                                    switch responseFormat {
-                                    case .srt:
-                                        let startTime = WhisperTranscriptionService.formatSRTTimestamp(segment.startTime)
-                                        let endTime = WhisperTranscriptionService.formatSRTTimestamp(segment.endTime)
-                                        let text = segment.text.trimmingCharacters(in: .whitespacesAndNewlines)
-                                        output = "\(segmentCounter)\n\(startTime) --> \(endTime)\n\(text)\n\n"
-                                    case .vtt:
-                                        if segmentCounter == 1 {
-                                            // Add VTT header only for first segment
-                                            let startTime = WhisperTranscriptionService.formatVTTTimestamp(segment.startTime)
-                                            let endTime = WhisperTranscriptionService.formatVTTTimestamp(segment.endTime)
-                                            let text = segment.text.trimmingCharacters(in: .whitespacesAndNewlines)
-                                            output = "WEBVTT\n\n\(startTime) --> \(endTime)\n\(text)\n\n"
-                                        } else {
-                                            let startTime = WhisperTranscriptionService.formatVTTTimestamp(segment.startTime)
-                                            let endTime = WhisperTranscriptionService.formatVTTTimestamp(segment.endTime)
-                                            let text = segment.text.trimmingCharacters(in: .whitespacesAndNewlines)
-                                            output = "\(startTime) --> \(endTime)\n\(text)\n\n"
-                                        }
-                                    case .verboseJson:
-                                        let segmentDict: [String: Any] = [
-                                            "start": segment.startTime,
-                                            "end": segment.endTime,
-                                            "text": segment.text.trimmingCharacters(in: .whitespacesAndNewlines)
-                                        ]
-                                        output = (self.jsonString(segmentDict) ?? "") + "\n"
-                                    default:
-                                        output = segment.text
-                                    }
-                                    
-                                    // Format output based on streaming method
-                                    self.writeChunk(output, req: req, useSSE: useSSE) { buffer in
-                                        streamWriter.write(.buffer(buffer), promise: nil)
-                                    }
-                                    
-                                    // Chunk written
-                                }
-                            },
-                            onCompletion: {
-                                self.finishStream(
-                                    req: req, useSSE: useSSE, writer: streamWriter,
-                                    upload: tempFileURL, releaseQueue: releaseQueue
-                                )
-                            }
-                        )
-                        if !success {
-                            self.finishStream(
-                                req: req, useSSE: useSSE, writer: streamWriter,
-                                upload: tempFileURL, releaseQueue: releaseQueue
-                            )
-                        }
-                    })
-                    let headers = self.buildHeaders(useSSE: useSSE, format: responseFormat)
-                    return Response(status: .ok, headers: headers, body: body)
-                case .json, .text:
-                    // Streaming contract: send chunks as they are ready.
-                    // Most FluidAudio models send one final chunk; Unified can supply text deltas.
-                    let body = Response.Body(stream: { streamWriter in
-                        if useSSE {
-                            let prelude = ":ok\n\n"
-                            var buffer = req.byteBufferAllocator.buffer(capacity: prelude.utf8.count)
-                            buffer.writeString(prelude)
-                            streamWriter.write(.buffer(buffer), promise: nil)
-                        }
-                        switch provider {
-                        case .whisper:
-                            let success = WhisperTranscriptionService.transcribeAudioStream(
-                                at: tempFileURL,
-                                language: whisperReq.language,
-                                prompt: whisperReq.prompt,
-                                modelPaths: modelPaths,
-                                modelName: progressModelName,
-                                onSegment: { segment in
-                                    req.eventLoop.execute {
-                                        let output: String
-                                        switch responseFormat {
-                                        case .json:
-                                            let jsonSegment = ["text": segment]
-                                            output = (self.jsonString(jsonSegment) ?? "") + "\n"
-                                        default: // text
-                                            output = segment
-                                        }
-
-                                        // Format output based on streaming method
-                                        self.writeChunk(output, req: req, useSSE: useSSE) { buffer in
-                                            streamWriter.write(.buffer(buffer), promise: nil)
-                                        }
-
-                                        // Regular chunk written
-                                    }
-                                },
-                                onCompletion: {
-                                    self.finishStream(
-                                        req: req, useSSE: useSSE, writer: streamWriter,
-                                        upload: tempFileURL, releaseQueue: releaseQueue
-                                    )
-                                }
-                            )
-                            if !success {
-                                self.finishStream(
-                                    req: req, useSSE: useSSE, writer: streamWriter,
-                                    upload: tempFileURL, releaseQueue: releaseQueue
-                                )
-                            }
-                        case .fluid:
-                            Task {
-                                let descriptor = fluidModelDescriptor ?? self.modelManager.selectedFluidModelDescriptor
-                                let activeModelName = progressModelName ?? descriptor.displayName
-                                let progressTracker = ProgressTracker(modelName: activeModelName)
-                                let selectedLanguage = fluidLanguage
-                                defer {
-                                    self.finishStream(
-                                        req: req, useSSE: useSSE, writer: streamWriter,
-                                        upload: tempFileURL, releaseQueue: releaseQueue
-                                    )
-                                }
-
-                                func writeFluidChunk(_ output: String) {
-                                    req.eventLoop.execute {
-                                        self.writeChunk(output, req: req, useSSE: useSSE) { buffer in
-                                            streamWriter.write(.buffer(buffer), promise: nil)
-                                        }
-                                    }
-                                }
-
-                                if descriptor.id == NemotronTranscriptionService.unifiedModelID,
-                                   !includeDiarization {
-                                    let ok = await NemotronTranscriptionService.streamUnified(
-                                        at: tempFileURL, language: selectedLanguage
-                                    ) { delta in
-                                        let output = responseFormat == .json
-                                            ? (self.jsonString(["text": delta]) ?? "") + "\n" : delta
-                                        writeFluidChunk(output)
-                                    }
-                                    if ok {
-                                        progressTracker.markComplete()
-                                    } else {
-                                        writeFluidChunk("{\"error\":\"Nemotron Unified streaming failed\"}\n")
-                                    }
-                                    return
-                                }
-
-                                if let result = await FluidTranscriptionService.transcribeAudio(
-                                    at: tempFileURL,
-                                    language: selectedLanguage,
-                                    model: descriptor,
-                                    includeDiarization: includeDiarization
-                                ) {
-                                    let trimmed = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
-                                    let output: String
-                                    switch responseFormat {
-                                    case .json:
-                                        var jsonResponse: [String: Any] = trimmed.isEmpty
-                                            ? ["error": "Empty transcription", "text": ""]
-                                            : ["text": trimmed]
-
-                                        if includeDiarization {
-                                            jsonResponse["speaker_segments"] = self.serializeSpeakerSegments(result.speakerSegments)
-                                        }
-
-                                        if let jsonData = try? JSONSerialization.data(withJSONObject: jsonResponse),
-                                           let jsonString = String(data: jsonData, encoding: .utf8) {
-                                            output = jsonString + "\n"
-                                        } else {
-                                            output = "{\"error\":\"Failed to encode JSON response\"}\n"
-                                        }
-                                    default:
-                                        output = trimmed.isEmpty ? "No speech detected\n" : (trimmed + "\n")
-                                    }
-                                    progressTracker.markComplete()
-
-                                    writeFluidChunk(output)
-                                } else {
-                                    let errorJSON = "{\"error\": \"Transcription failed\"}\n"
-                                    writeFluidChunk(errorJSON)
-                                }
-                            }
-                        }
-                    })
-                    let headers = self.buildHeaders(useSSE: useSSE, format: responseFormat)
-                    return Response(status: .ok, headers: headers, body: body)
-                }
-            } else {
-                // Non-streaming case - determine which transcription method to use
-                let responseBody: String
-                let contentType: String
-                
-                // Handle subtitle formats that need timestamps
-                switch responseFormat {
-                case .srt, .vtt, .verboseJson:
-                    switch provider {
-                    case .whisper:
-                        if let segments = WhisperTranscriptionService.transcribeAudioWithTimestamps(
-                            at: tempFileURL,
-                            language: whisperReq.language,
-                            prompt: whisperReq.prompt,
-                            modelPaths: modelPaths,
-                            modelName: progressModelName
-                        ) {
-                            switch responseFormat {
-                            case .srt:
-                                responseBody = WhisperTranscriptionService.formatAsSRT(segments: segments)
-                                contentType = self.contentType(for: .srt)
-                            case .vtt:
-                                responseBody = WhisperTranscriptionService.formatAsVTT(segments: segments)
-                                contentType = self.contentType(for: .vtt)
-                            case .verboseJson:
-                                responseBody = WhisperTranscriptionService.formatAsVerboseJSON(segments: segments)
-                                contentType = self.contentType(for: .verboseJson)
-                            default:
-                                responseBody = "{\"error\": \"Unsupported response format\"}"
-                                contentType = self.contentType(for: .json)
-                            }
-                        } else {
-                            responseBody = "{\"error\": \"Failed to transcribe audio with timestamps\"}"
-                            contentType = self.contentType(for: .json)
-                        }
-                    case .fluid:
-                        let descriptor = fluidModelDescriptor ?? self.modelManager.selectedFluidModelDescriptor
-                        let activeModelName = progressModelName ?? descriptor.displayName
-                        let progressTracker = ProgressTracker(modelName: activeModelName)
-
-                        if let result = await FluidTranscriptionService.transcribeAudio(
-                            at: tempFileURL,
-                            language: fluidLanguage,
-                            model: descriptor,
-                            includeDiarization: includeDiarization
-                        ) {
-                            progressTracker.markComplete()
-                            switch responseFormat {
-                            case .srt:
-                                responseBody = WhisperTranscriptionService.formatAsSRT(segments: result.segments)
-                                contentType = self.contentType(for: .srt)
-                            case .vtt:
-                                responseBody = WhisperTranscriptionService.formatAsVTT(segments: result.segments)
-                                contentType = self.contentType(for: .vtt)
-                            case .verboseJson:
-                                if let verbose = self.verboseJSON(for: result, includeDiarization: includeDiarization) {
-                                    responseBody = verbose
-                                    contentType = self.contentType(for: .verboseJson)
-                                } else {
-                                    responseBody = "{\"error\": \"Failed to create verbose JSON response.\"}"
-                                    contentType = self.contentType(for: .json)
-                                }
-                            default:
-                                responseBody = "{\"error\": \"Unsupported response format\"}"
-                                contentType = self.contentType(for: .json)
-                            }
-                        } else {
-                            responseBody = "{\"error\": \"Transcription failed\"}"
-                            contentType = self.contentType(for: .json)
-                        }
-                    }
-                case .json, .text:
-                    // Handle regular formats (json, text)
-                    switch provider {
-                    case .whisper:
-                        if let transcription = WhisperTranscriptionService.transcribeAudio(
-                            at: tempFileURL,
-                            language: whisperReq.language,
-                            prompt: whisperReq.prompt,
-                            modelPaths: modelPaths,
-                            modelName: progressModelName
-                        ) {
-                            switch responseFormat {
-                            case .json:
-                                let jsonResponse = ["text": transcription]
-                                if let jsonData = try? JSONSerialization.data(withJSONObject: jsonResponse),
-                                   let jsonString = String(data: jsonData, encoding: .utf8) {
-                                    responseBody = jsonString
-                                    contentType = self.contentType(for: .json)
-                                } else {
-                                    responseBody = "{\"error\": \"Failed to create JSON response.\"}"
-                                    contentType = self.contentType(for: .json)
-                                }
-                            case .text:
-                                responseBody = transcription
-                                contentType = self.contentType(for: .text)
-                            default:
-                                responseBody = "Unsupported response format"
-                                contentType = self.contentType(for: .text)
-                            }
-                        } else {
-                            responseBody = "{\"error\": \"Transcription failed\"}"
-                            contentType = self.contentType(for: .json)
-                        }
-                    case .fluid:
-                        let descriptor = fluidModelDescriptor ?? self.modelManager.selectedFluidModelDescriptor
-                        let activeModelName = progressModelName ?? descriptor.displayName
-                        let progressTracker = ProgressTracker(modelName: activeModelName)
-                        
-                        if let result = await FluidTranscriptionService.transcribeAudio(
-                            at: tempFileURL,
-                            language: fluidLanguage,
-                            model: descriptor,
-                            includeDiarization: includeDiarization
-                        ) {
-                            progressTracker.markComplete()
-                            switch responseFormat {
-                            case .json:
-                                var jsonResponse: [String: Any] = ["text": result.text]
-                                if includeDiarization {
-                                    jsonResponse["speaker_segments"] = self.serializeSpeakerSegments(result.speakerSegments)
-                                }
-                                if let jsonData = try? JSONSerialization.data(withJSONObject: jsonResponse),
-                                   let jsonString = String(data: jsonData, encoding: .utf8) {
-                                    responseBody = jsonString
-                                    contentType = self.contentType(for: .json)
-                                } else {
-                                    responseBody = "{\"error\": \"Failed to create JSON response.\"}"
-                                    contentType = self.contentType(for: .json)
-                                }
-                            case .text:
-                                responseBody = result.text
-                                contentType = self.contentType(for: .text)
-                            default:
-                                responseBody = "Unsupported response format"
-                                contentType = self.contentType(for: .text)
-                            }
-                        } else {
-                            responseBody = "{\"error\": \"Transcription failed\"}"
-                            contentType = self.contentType(for: .json)
-                        }
-                    }
-                }
-                
-                var headers = HTTPHeaders()
-                headers.add(name: "Content-Type", value: contentType)
-                
-                let response = Response(status: .ok, headers: headers, body: .init(string: responseBody))
-                try? FileManager.default.removeItem(at: tempFileURL) // Clean up
-                return response
+            case .diarizedJson:
+                throw Abort(.badRequest, reason: "The selected model does not support diarization")
             }
         }
     }

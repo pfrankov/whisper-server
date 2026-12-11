@@ -489,7 +489,7 @@ final class MenuBarService: NSObject, ObservableObject, NSMenuDelegate {
         for (group, title) in [(true, "Streaming"), (false, "Batch · Core ML")] {
             submenu.addItem(.sectionHeader(title: title))
             for descriptor in FluidTranscriptionService.availableModels
-                where (descriptor.parakeetVersion == nil) == group {
+                where (descriptor.supportsLiveStreaming && descriptor.cohereModel == nil) == group {
                 let item = NSMenuItem(
                     title: Self.modelMenuTitle(for: descriptor.id, fallback: descriptor.displayName),
                     action: #selector(selectFluidModel(_:)),
@@ -594,14 +594,14 @@ final class MenuBarService: NSObject, ObservableObject, NSMenuDelegate {
         )
         revealItem.target = self
         revealItem.toolTip = "Open the folder where model files are stored"
-        if #available(macOS 11.0, *) {
-            revealItem.image = NSImage(systemSymbolName: "folder", accessibilityDescription: "Show in Finder")
-        }
+        revealItem.image = NSImage(systemSymbolName: "folder", accessibilityDescription: "Show in Finder")
         submenu.addItem(revealItem)
         submenu.addItem(NSMenuItem.separator())
 
         let downloadedWhisperIDs = modelManager.downloadedBundledWhisperModelIDs()
+        let cohereDownloaded = FileManager.default.fileExists(atPath: CohereTranscriptionService.cacheBaseDirectory().path)
         let fluidDownloaded = modelManager.isFluidModelDownloaded() || modelManager.isNemotronModelDownloaded()
+            || cohereDownloaded
 
         if downloadedWhisperIDs.isEmpty && !fluidDownloaded {
             let emptyItem = NSMenuItem(title: "No downloaded models", action: nil, keyEquivalent: "")
@@ -612,15 +612,13 @@ final class MenuBarService: NSObject, ObservableObject, NSMenuDelegate {
 
         if fluidDownloaded {
             let item = NSMenuItem(
-                title: "FluidAudio models (Parakeet/Nemotron)",
+                title: "FluidAudio models",
                 action: #selector(confirmDeleteDownloadedFluid(_:)),
                 keyEquivalent: ""
             )
             item.target = self
-            item.toolTip = "Remove cached FluidAudio model files (Parakeet and Nemotron)"
-            if #available(macOS 11.0, *) {
-                item.image = NSImage(systemSymbolName: "trash", accessibilityDescription: "Delete Fluid model")
-            }
+            item.toolTip = "Remove cached FluidAudio ASR models"
+            item.image = NSImage(systemSymbolName: "trash", accessibilityDescription: "Delete Fluid model")
             submenu.addItem(item)
         }
 
@@ -639,9 +637,7 @@ final class MenuBarService: NSObject, ObservableObject, NSMenuDelegate {
             item.target = self
             item.representedObject = model.id
             item.toolTip = "Remove cached files for this Whisper model"
-            if #available(macOS 11.0, *) {
-                item.image = NSImage(systemSymbolName: "trash", accessibilityDescription: "Delete Whisper model")
-            }
+            item.image = NSImage(systemSymbolName: "trash", accessibilityDescription: "Delete Whisper model")
             submenu.addItem(item)
         }
 
@@ -659,6 +655,8 @@ final class MenuBarService: NSObject, ObservableObject, NSMenuDelegate {
         "nemotron-speech-streaming-en-0.6b": "0.63",
         "nemotron-3.5-asr-streaming-multilingual-0.6b": "0.66",
         "nemotron-labs-unified-asr-0.6b": "2.4",
+        "cohere-transcribe-2.0-nano": "0.51",
+        "cohere-transcribe-2.0": "4.0",
         TinyASRService.id: "0.04",
         GigaAMTranscriptionService.modelID: "1.7"
     ]
@@ -741,9 +739,7 @@ final class MenuBarService: NSObject, ObservableObject, NSMenuDelegate {
         deleteItem.isAlternate = true
         deleteItem.keyEquivalentModifierMask = [.option]
         deleteItem.toolTip = "Remove this model and its cached files"
-        if #available(macOS 11.0, *) {
-            deleteItem.image = NSImage(systemSymbolName: "trash", accessibilityDescription: "Delete model")
-        }
+        deleteItem.image = NSImage(systemSymbolName: "trash", accessibilityDescription: "Delete model")
         submenu.addItem(deleteItem)
     }
 
@@ -947,7 +943,7 @@ final class MenuBarService: NSObject, ObservableObject, NSMenuDelegate {
     @objc private func confirmDeleteDownloadedFluid(_: NSMenuItem) {
         let alert = NSAlert()
         alert.messageText = "Delete FluidAudio models?"
-        alert.informativeText = "All cached FluidAudio model files (Parakeet and Nemotron) will be removed. They will be re-downloaded automatically the next time they are used."
+        alert.informativeText = "All cached FluidAudio ASR models will be removed. They will be re-downloaded automatically the next time they are used."
         alert.alertStyle = .warning
         alert.addButton(withTitle: "Delete")
         alert.addButton(withTitle: "Cancel")

@@ -25,8 +25,14 @@ enum NemotronLiveSession {
         }
     }
 
-    static func isAvailable(variant: NemotronTranscriptionService.Variant, language: String?) -> Bool {
-        cachedModel(variant: variant, language: language) != nil
+    static func isAvailable(
+        variant: NemotronTranscriptionService.Variant, language: String?, baseDirectory: URL? = nil
+    ) -> Bool {
+        cachedModel(variant: variant, language: language, baseDirectory: baseDirectory) != nil
+    }
+
+    static func hasFileAssets(variant: NemotronTranscriptionService.Variant, language: String?) -> Bool {
+        cachedModel(variant: variant, language: language, useFileConfiguration: true) != nil
     }
 
     static func make(
@@ -82,9 +88,10 @@ enum NemotronLiveSession {
     }
 
     private static func cachedModel(
-        variant: NemotronTranscriptionService.Variant, language: String?, validateBundles: Bool = false
+        variant: NemotronTranscriptionService.Variant, language: String?, validateBundles: Bool = false,
+        useFileConfiguration: Bool = false, baseDirectory: URL? = nil
     ) -> CachedModel? {
-        let base = NemotronTranscriptionService.cacheBaseDirectory()
+        let base = baseDirectory ?? NemotronTranscriptionService.cacheBaseDirectory()
         let exists: (URL, String) -> Bool = { directory, name in
             let url = directory.appendingPathComponent(name)
             guard FileManager.default.fileExists(atPath: url.path) else { return false }
@@ -96,7 +103,7 @@ enum NemotronLiveSession {
                 return !FileManager.default.fileExists(atPath: url.path) || compiledBundleComplete(url)
             }
         }
-        let tiers: [NemotronChunkSize] = [.ms560, .ms1120, .ms2240]
+        let tiers: [NemotronChunkSize] = useFileConfiguration ? [.ms2240] : [.ms560, .ms1120, .ms2240]
         switch variant {
         case .english:
             typealias Names = ModelNames.NemotronStreaming
@@ -116,7 +123,7 @@ enum NemotronLiveSession {
                 for: languageCode(language)
             )
             // When the smaller Latin cache is absent, the full vocabulary still supports its languages.
-            let vocabularies = preferredVocabulary == "multilingual"
+            let vocabularies = useFileConfiguration || preferredVocabulary == "multilingual"
                 ? [preferredVocabulary] : [preferredVocabulary, "multilingual"]
             let root = base.appendingPathComponent(Repo.nemotronMultilingual.folderName, isDirectory: true)
             for tier in tiers {

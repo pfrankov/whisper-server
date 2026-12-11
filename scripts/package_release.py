@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import plistlib
 import re
+import shutil
 import subprocess
 
 root = Path(os.environ['QA_ROOT'])
@@ -52,7 +53,7 @@ def inspect(bundle):
     assert info['CFBundleIdentifier'] == 'pfrankov.WhisperServer'
     assert info['CFBundleShortVersionString'] == expected_version
     assert info['CFBundleVersion'] == expected_build
-    assert info['LSMinimumSystemVersion'] == '14.6'
+    assert info['LSMinimumSystemVersion'] == '27.0'
     executable = bundle / 'Contents/MacOS/WhisperServer'
     framework = bundle / 'Contents/Frameworks/whisper.framework/whisper'
     assert run('lipo', '-archs', str(executable)).decode().strip() == 'arm64'
@@ -94,11 +95,19 @@ actual = {run('git', '-C', str(path), 'rev-parse', 'HEAD').decode().strip()
 assert all(pin['state']['revision'] in actual for pin in pins), 'Resolved package revision mismatch'
 revision = run('git', '-C', str(root / 'whisper.cpp'), 'rev-parse', 'HEAD').decode().strip()
 assert revision == os.environ['WHISPER_REVISION']
+# Publish machine-readable contracts from the same commit as the app/source archives.
+run('python3', 'scripts/generate_asr_api_schema.py', '--check')
+schema_assets = [
+    shutil.copyfile(Path('docs/api') / name, output / name)
+    for name in ('whisper-server.openapi.json', 'whisper-server-events.schema.json')
+]
 proof = dict(before, app_commit=run('git', 'rev-parse', 'HEAD').decode().strip(),
              whisper_cpp_revision=revision, packages=pins, archive_sha256=digest(archive), source_archive_sha256=digest(source_archive),
+             api_schemas={path.name: digest(path) for path in schema_assets},
              signing='ad-hoc; not notarized', architecture='arm64',
              validation='Extracted signature, entitlements, metadata and file hashes verified; API QA runs next.')
 (output / 'build-provenance.json').write_text(json.dumps(proof, indent=2) + '\n')
-(output / 'SHA256SUMS').write_text(digest(archive) + '  WhisperServer.zip\n' +
-                                 digest(source_archive) + '  WhisperServer-source.zip\n')
+assets = [(archive, 'WhisperServer.zip'), (source_archive, 'WhisperServer-source.zip')]
+assets += [(path, path.name) for path in schema_assets]
+(output / 'SHA256SUMS').write_text(''.join(f'{digest(path)}  {name}\n' for path, name in assets))
 print(json.dumps(proof, indent=2))

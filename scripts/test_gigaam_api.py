@@ -5,6 +5,8 @@ import argparse
 import json
 import subprocess
 
+from openai_sse_contract import assert_transcript
+
 
 def main():
     parser = argparse.ArgumentParser()
@@ -35,16 +37,11 @@ def main():
         assert json.loads(post("-F", "response_format=json", explicit=False))["text"] == batch
     assert post("-F", "response_format=text") == batch
 
-    sse = post("-H", "Accept: text/event-stream", "-F", "stream=true", "-F", "response_format=json")
-    assert sse.startswith(":ok\n\n")
-    assert sse.count("event: end") == 1
-    assert sse.rstrip().endswith("event: end\ndata:")
-    assert "event: error" not in sse
-    deltas = [json.loads(line[6:])["text"] for line in sse.splitlines()
-              if line.startswith("data: {")]
-    assert "".join(deltas).strip() == batch
-    chunks = post("-F", "stream=true", "-F", "response_format=json")
-    assert "".join(json.loads(line)["text"] for line in chunks.splitlines()).strip() == batch
+    def assert_matches(text):
+        assert text == batch, text
+
+    events = assert_transcript(post("-F", "stream=true", "-F", "response_format=json"), assert_matches,
+                               minimum_deltas=1)
 
     for field in ("language=uk", "response_format=srt", "diarize=true", "prompt=unsupported"):
         status = subprocess.check_output([
@@ -54,7 +51,7 @@ def main():
         ], text=True)
         assert status == "400", (field, status)
 
-    print(f"Batch JSON/text, chunked JSON and SSE agree ({len(deltas)} deltas); unsupported options return 400.")
+    print(f"Batch JSON/text and OpenAI SSE agree ({len(events) - 1} deltas); unsupported options return 400.")
 
 
 if __name__ == "__main__":

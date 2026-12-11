@@ -7,3 +7,6 @@ test-diar.m4a
 /.build/
 __pycache__/
 *.pyc
+
+/ASRCore/.build/
+/ASRCore/.swiftpm/

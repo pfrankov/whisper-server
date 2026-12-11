@@ -108,9 +108,9 @@ final class HTTPDependencyTests: XCTestCase {
         let app = Application(.testing)
         defer { app.shutdown() }
         app.get("v1", "models") { _ in ["object": "list"] }
-        app.post("v1", "audio", "transcriptions") { req -> Response in
-            struct Fixture: Content { var file: File; var stream: Bool? }
-            let fixture = try req.content.decode(Fixture.self)
+        app.on(.POST, "v1", "audio", "transcriptions", body: .stream) { req async throws -> Response in
+            struct Fixture: Decodable { var file: File; var stream: Bool? }
+            let fixture = try await BoundedMultipartUpload.decode(Fixture.self, from: req)
             XCTAssertEqual(String(buffer: fixture.file.data), "synthetic")
             if fixture.stream == true {
                 return Response(headers: ["Content-Type": "text/event-stream"], body: .init(stream: { writer in
@@ -124,6 +124,13 @@ final class HTTPDependencyTests: XCTestCase {
         try live.test(.GET, "v1/models") { response in
             XCTAssertEqual(response.status, .ok)
             XCTAssertEqual(try response.content.decode([String: String].self)["object"], "list")
+        }
+        for malformed in ["--fixture--\r\n", "--wrong-boundary\r\n"] {
+            try live.test(.POST, "v1/audio/transcriptions", headers: [
+                "Content-Type": "multipart/form-data; boundary=fixture"
+            ], body: ByteBuffer(string: malformed)) { response in
+                XCTAssertEqual(response.status, .badRequest)
+            }
         }
         for streaming in [false, true] {
             let body = "--fixture\r\nContent-Disposition: form-data; name=\"file\"; filename=\"synthetic.wav\"\r\nContent-Type: audio/wav\r\n\r\nsynthetic\r\n--fixture\r\nContent-Disposition: form-data; name=\"stream\"\r\n\r\n\(streaming)\r\n--fixture--\r\n"

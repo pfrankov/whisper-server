@@ -1,8 +1,8 @@
 # Rebuild from the WhisperServer source archive
 
-Use an Apple Silicon Mac with Xcode 16.4 or newer, the Xcode command-line tools,
+Use an Apple Silicon Mac with stable Xcode 27.2 or newer, the Xcode command-line tools,
 CMake, Python 3.12 or newer, and Rust 1.91.1 for `aarch64-apple-darwin`.
-The application builds for macOS 14.6 or newer. The archive includes the exact
+The application builds for macOS 27.0 or newer. The archive includes the exact
 project, whisper.cpp and Swift package source snapshots, TinyASR engine source,
 and the model files used in the corresponding binary. The rebuild consumes the
 archived project, whisper.cpp and model bytes. Xcode resolves the locked Swift
