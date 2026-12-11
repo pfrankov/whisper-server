@@ -5,7 +5,7 @@ import XCTest
 final class GigaAMModelMenuTests: XCTestCase {
     @MainActor
     func testGigaAMIsASelectableRowWithoutASubmenu() {
-        let service = MenuBarService(modelManager: ModelManager(automaticallyPrepareModels: false))
+        let service = MenuBarService(modelManager: ModelManager())
         let item = service.makeGigaAMMenuItem()
 
         XCTAssertEqual(item.title, "GigaAM v4 (RU / EN)")
