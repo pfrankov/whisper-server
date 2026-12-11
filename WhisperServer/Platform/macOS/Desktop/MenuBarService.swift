@@ -805,13 +805,18 @@ final class MenuBarService: NSObject, ObservableObject, NSMenuDelegate {
             modelManager.selectModel(id: modelId)
             refreshModelSelectionMenu()
             serverCoordinator?.restartServer()
+        } else {
+            modelManager.prepareSelectedModelIfNeeded()
         }
     }
     
     @objc private func selectFluidModel(_ sender: NSMenuItem) {
         guard let modelID = sender.representedObject as? String else { return }
         guard modelManager.selectedProvider != .fluid
-            || modelManager.selectedFluidModelDescriptor.id != modelID else { return }
+            || modelManager.selectedFluidModelDescriptor.id != modelID else {
+            modelManager.prepareSelectedModelIfNeeded()
+            return
+        }
 
         print("🔄 Switching engine to FluidAudio model \(modelID)")
         serverCoordinator?.stopServer()
