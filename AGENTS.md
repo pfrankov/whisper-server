@@ -56,4 +56,4 @@
 ## Release demos
 - Every published release, including a patch or prerelease, must include a version-specific video that demonstrates an actual change. For API-only or maintenance changes, record a real request and result or a focused before/after check.
 - Prepare the video with the release PR, using the release candidate and public or synthetic inputs. Update affected README GIFs in that PR. See [the release checklist](docs/releasing.md).
-- Attach `WhisperServer-demo.mp4` to the draft release and link it from the release notes. Do not publish until the demo check passes and the video has been reviewed.
+- Put the inline video player first in the draft release notes, before any heading or text. Do not publish until the demo check passes and the video has been reviewed.
