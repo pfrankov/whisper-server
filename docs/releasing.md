@@ -15,18 +15,16 @@ before merging.
    recordings. Export as `WhisperServer-demo.mp4` (H.264, with captions if needed
    to follow the demo without audio). Play the entire export before uploading.
    Replace any README GIF made obsolete by the changes.
-3. Attach the MP4 to the GitHub **draft** and add a `## Demo` section with a short
-   description and a link to the attached video. Use this link format, replacing
-   `TAG` with the exact release tag:
-
-   ```markdown
-   [Watch the demo (MP4)](https://github.com/pfrankov/whisper-server/releases/download/TAG/WhisperServer-demo.mp4)
-   ```
-
+3. Upload the MP4 as a GitHub video attachment (for example, in the release PR
+   editor). Put its bare `https://github.com/user-attachments/assets/…` URL on the
+   **first line** of the draft release notes, then leave a blank line. The player
+   goes immediately below the release title, before every heading or paragraph.
+   An ordinary release-asset download link is not a substitute.
 4. Run `./scripts/check_release_demo.sh TAG` using an authenticated GitHub CLI.
-   This read-only check confirms the draft has the uploaded MP4 and the notes link
-   to it. Do not publish without both this check and manual playback review.
-5. After publishing, open the video link from the public notes to confirm that it
-   works without signing in.
+   This read-only check verifies that the notes start with a GitHub attachment
+   and that GitHub renders it as a video player. Check the draft preview and
+   play the video before publishing.
+5. After publishing, open the public release without signing in. The first
+   element of the notes should be a working video player.
 
 This applies to patch releases and prereleases as well as major and minor releases.

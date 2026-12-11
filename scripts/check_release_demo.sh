@@ -8,15 +8,19 @@ if [[ $# != 1 || ! "$1" =~ ^[[:alnum:]][[:alnum:]._-]*$ ]]; then
 fi
 tag=$1
 repo=pfrankov/whisper-server
-asset=WhisperServer-demo.mp4
-url="https://github.com/$repo/releases/download/$tag/$asset"
-
-check=$(gh release view "$tag" --repo "$repo" --json assets,body --jq "
-    any(.assets[]; .name == \"$asset\" and .state == \"uploaded\" and .size > 0) and
-    (.body | contains(\"]($url)\"))
-")
-if [[ "$check" != true ]]; then
-    echo "Release $tag needs an uploaded $asset and a notes link to $url" >&2
+notes=$(gh release view "$tag" --repo "$repo" --json body --jq .body)
+first_line=${notes%%$'\n'*}
+first_line=${first_line%$'\r'}
+after_first=${notes#*$'\n'}
+attachment='^https://github\.com/user-attachments/assets/[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$'
+if [[ ! "$first_line" =~ $attachment || ( "$notes" == *$'\n'* && "$after_first" != $'\n'* && "$after_first" != $'\r\n'* ) ]]; then
+    echo "Release $tag needs a bare GitHub video attachment on the first line, followed by a blank line." >&2
     exit 1
 fi
-echo "Release $tag has an uploaded demo and a notes link."
+
+rendered=$(gh api markdown --method POST -f mode=gfm -f "context=$repo" -f "text=$first_line")
+if ! grep -Eq '<video[[:space:]][^>]*[[:space:]]controls(=|[[:space:]>])' <<<"$rendered"; then
+    echo "GitHub did not render the first attachment for release $tag as a video player." >&2
+    exit 1
+fi
+echo "Release $tag starts with an inline video player."
