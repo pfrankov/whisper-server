@@ -125,7 +125,7 @@ final class ModelManager: @unchecked Sendable {
     @Published private(set) var isModelReady: Bool = false
     
     /// Flags to prevent duplicate preparation per provider
-    private var isPreparingWhisperModel: Bool = false
+    private static let whisperCacheAccess = ModelCacheAccess()
     private var fluidPreparationID: UUID?
 
     private let fileManager = FileManager.default
@@ -146,7 +146,6 @@ final class ModelManager: @unchecked Sendable {
     private let prepareFluidModel: (FluidTranscriptionService.ModelDescriptor) async throws -> Void
 
     init(
-        automaticallyPrepareModels: Bool = true,
         prepareFluidModel: @escaping (FluidTranscriptionService.ModelDescriptor) async throws -> Void = ModelManager.prepareFluidModel
     ) {
         self.prepareFluidModel = prepareFluidModel
@@ -169,7 +168,6 @@ final class ModelManager: @unchecked Sendable {
         }
         NotificationCenter.default.post(name: .modelManagerDidUpdate, object: self)
         suppressAutoPrepare = false
-        if automaticallyPrepareModels { checkAndPrepareSelectedModel() }
     }
 
     // MARK: - Public Methods
@@ -213,7 +211,6 @@ final class ModelManager: @unchecked Sendable {
         fluidPreparationTask?.cancel()
         fluidPreparationTask = nil
 
-        isPreparingWhisperModel = false
         fluidPreparationID = nil
 
         // Reset user defaults
@@ -656,6 +653,12 @@ final class ModelManager: @unchecked Sendable {
         }
     }
 
+    func prepareSelectedModelIfNeeded() {
+        guard !isModelReady, whisperPreparationTask == nil, fluidPreparationTask == nil,
+              downloadProgress == nil else { return }
+        checkAndPrepareSelectedModel()
+    }
+
     func checkAndPrepareSelectedModel() {
         let previousFluidTask = fluidPreparationTask
         previousFluidTask?.cancel()
@@ -797,6 +800,13 @@ final class ModelManager: @unchecked Sendable {
             }
             throw ModelPreparationError.modelNotFound(identifier)
         }
+        // A menu preparation and a request share the same files and URLSession state.
+        return try await Self.whisperCacheAccess.withAccess(to: modelsDir.resolvingSymlinksInPath()) {
+            try await self.prepareWhisperModel(model, in: modelsDir)
+        }
+    }
+
+    private func prepareWhisperModel(_ model: Model, in modelsDir: URL) async throws -> (binPath: URL, encoderDir: URL) {
         try Task.checkCancellation()
 
         await MainActor.run {
@@ -809,16 +819,6 @@ final class ModelManager: @unchecked Sendable {
             }
             self.suppressAutoPrepare = false
         }
-
-        await MainActor.run {
-            self.isPreparingWhisperModel = true
-        }
-        let resetPreparing: () -> Void = {
-            Task { @MainActor in
-                self.isPreparingWhisperModel = false
-            }
-        }
-        defer { resetPreparing() }
 
         try Task.checkCancellation()
         let filesExist = checkModelFilesExist(model: model, directory: modelsDir)

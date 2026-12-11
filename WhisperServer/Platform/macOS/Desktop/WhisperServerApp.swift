@@ -32,7 +32,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     
     override init() {
         let qa = OfflineQA.configuration
-        let models = ModelManager(automaticallyPrepareModels: qa == nil)
+        let models = ModelManager()
         modelManager = models
         serverCoordinator = ServerCoordinator(modelManager: models, port: qa?.port ?? 12017)
         menuBarService = qa == nil ? MenuBarService(modelManager: models) : nil
@@ -46,7 +46,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menuBarService.setServerCoordinator(serverCoordinator)
         serverCoordinator.setMenuBarService(menuBarService)
         modelObserver.setMenuBarService(menuBarService)
-        modelObserver.setServerCoordinator(serverCoordinator)
     }
     
     // MARK: - Application Lifecycle

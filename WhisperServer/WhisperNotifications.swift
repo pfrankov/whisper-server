@@ -7,7 +7,6 @@ extension Notification.Name {
     static let modelManagerProgressChanged = Notification.Name("ModelManagerProgressChanged")
     static let modelIsReady = Notification.Name("ModelIsReady")
     static let modelPreparationFailed = Notification.Name("ModelPreparationFailed")
-    static let tinyModelAutoSelected = Notification.Name("TinyModelAutoSelected")
     static let whisperMetalActivated = Notification.Name("WhisperMetalActivated")
     static let transcriptionProgressUpdated = Notification.Name("TranscriptionProgressUpdated")
 }
