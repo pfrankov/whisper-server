@@ -38,7 +38,7 @@ jobs:
             bash -ec '
               export PATH="/opt/rust/bin:$PATH"
               apt-get update -qq
-              DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends python3 cmake ffmpeg
+              DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends python3 build-essential cmake ffmpeg
               swift --version
               rustc --version
               scripts/build_headless.sh --test
