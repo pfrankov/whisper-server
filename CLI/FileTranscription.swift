@@ -24,6 +24,9 @@ enum FileTranscription {
             } catch is WaveAudio.Failure {
                 throw Abort(.badRequest, reason: "Expected a valid audio file in a supported format.")
             }
+            if model.isCohere, samples.count > 600 * 16_000 {
+                throw Abort(.badRequest, reason: "Cohere supports up to 10 minutes.")
+            }
             if model == .gigaAM {
                 guard samples.count <= 600 * 16_000 else {
                     throw Abort(.badRequest, reason: "GigaAM supports up to 10 minutes.")
@@ -70,6 +73,10 @@ enum FileTranscription {
                         throw Abort(.badRequest, reason: "Invalid TinyASR language")
                     }
                     try await decoder.decode(samples, language: parsed, emit: emit)
+                } else if model == .unified && input.streaming {
+                    try await engine.recognizeWindows(samples, model: model, seconds: 8) { segment in
+                        try await emit(.init(text: segment.text, start: segment.startTime, end: segment.endTime))
+                    }
                 } else {
                     let segments = try await engine.recognize(samples, model: model, language: language, prompt: prompt)
                     for segment in segments {

@@ -7,8 +7,8 @@ enum HeadlessServer {
         if selected == .gigaAM && !GigaAMTranscriptionService.available {
             throw Command.Invalid("Start the GigaAM worker and set GIGAAM_ROOT.")
         }
-        if selected.isNemotron && !selected.available {
-            throw Command.Invalid("Install the requested Nemotron model with scripts/setup_runtime.py and set WHISPER_RUNTIME_DIR.")
+        if selected.usesWorker && !selected.available {
+            throw Command.Invalid("Install the requested model with scripts/setup_runtime.py and set WHISPER_RUNTIME_DIR.")
         }
         let key = ProcessInfo.processInfo.environment["WHISPER_API_KEY"]
         if let key, key.isEmpty || key.utf8.count > 128 || !key.utf8.allSatisfy({ (33...126).contains($0) }) {
@@ -74,17 +74,17 @@ enum HeadlessServer {
             let resident = await engine.resident
             let local = model.asset?.present(in: engine.directory) ?? model.available
             return .init(model: model.rawValue, mode: mode, availability: local ? .local : .missing,
-                         resident: model == .tinyASR || resident == model)
+                         resident: model == .tinyASR || (mode != .live && resident == model))
         }
         let catalog = LiveModelCatalog(defaultModelID: id) { model, language in
-            if let name = model, let choice = FileModel(id: name), choice.isNemotron {
+            if let name = model, let choice = FileModel(id: name), choice.usesWorker, choice.capabilities.liveAudio {
                 let code = ASRLanguage.normalize(language)
                 do { try choice.validate(language: code) }
                 catch { throw Abort(.badRequest, reason: error.localizedDescription) }
                 return LiveModel(
                     id: choice.rawValue, heavy: true, downloadsMissingAssets: false,
                     checkAvailability: { choice.available },
-                    createSession: { try await RecognitionSession.make(model: choice, language: code) }
+                    createSession: { try await RecognitionSession.make(model: choice, language: code, live: true) }
                 )
             }
             if let model, FileModel(id: model) == .gigaAM {

@@ -24,7 +24,8 @@ final class CommandTests: XCTestCase {
 
     func testInvalidArgumentsFailBeforeStartingAServer() {
         for args in [
-            ["other"], ["serve", "--port", "0"], ["serve", "--port", "65536"], ["serve", "--host"],
+            ["other"], ["serve", "--diarize"], ["transcribe", "test.wav", "--diarize"],
+            ["serve", "--port", "0"], ["serve", "--port", "65536"], ["serve", "--host"],
             ["serve", "--models", "--port"], ["serve", "--port", "9901", "--port", "9902"],
             ["serve", "--language", "ru"], ["transcribe"], ["transcribe", "test.wav", "--language", "es"],
             ["transcribe", "test.wav", "--host", "localhost"]
@@ -57,6 +58,27 @@ extension CommandTests {
         XCTAssertNoThrow(try FileModel.nemotronMulti.validate(language: "ru-RU"))
         XCTAssertThrowsError(try FileModel.nemotronMulti.validate(language: "--check"))
         XCTAssertThrowsError(try FileModel.nemotronMulti.validate(language: "en", prompt: "hello"))
+    }
+
+    func testWindowModelContracts() throws {
+        XCTAssertEqual(FileModel(id: "nemotron-unified"), .unified)
+        XCTAssertNoThrow(try FileModel.unified.validate(language: "ru-RU"))
+        XCTAssertThrowsError(try FileModel.unified.validate(language: "ja"))
+        XCTAssertTrue(FileModel.unified.capabilities.liveAudio)
+        XCTAssertEqual(FileModel.unified.capabilities.streamOutput, .incremental)
+        let withSpeakers = ASRAPICapabilities.speechModel(
+            cohere: true, incremental: false, live: true, speakers: true, policy: .selectable, languages: nil
+        )
+        XCTAssertNoThrow(try withSpeakers.validate(format: .diarizedJson, stream: true, diarize: true, prompt: nil))
+        XCTAssertTrue(FileModel.cohereNano.capabilities.liveAudio)
+        XCTAssertFalse(FileModel.cohere.capabilities.liveAudio)
+        for choice in [FileModel.cohere, .cohereNano] {
+            XCTAssertNoThrow(try choice.validate(language: "ja"))
+            XCTAssertThrowsError(try choice.validate(language: "ru"))
+            let formats = SpeakerRecognition.directory == nil ? ["text", "json"] : ["text", "json", "diarized_json"]
+            XCTAssertEqual(Set(choice.capabilities.fileFormats), Set(formats))
+            XCTAssertThrowsError(try choice.capabilities.validate(format: .srt, stream: false, diarize: false, prompt: nil))
+        }
     }
 
     func testParakeetLanguages() throws {

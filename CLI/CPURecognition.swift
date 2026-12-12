@@ -29,11 +29,11 @@ actor CPURecognition {
     }
 
     private var context: Context?
-    private var nemotron: (model: FileModel, language: String?, session: RecognitionSession)?
+    private var external: (model: FileModel, language: String?, session: RecognitionSession)?
     nonisolated let directory: URL
     nonisolated let offline: Bool
     private let threads = Int32(max(1, min(4, ProcessInfo.processInfo.activeProcessorCount)))
-    var resident: FileModel? { context?.model ?? nemotron?.model }
+    var resident: FileModel? { context?.model ?? external?.model }
 
     init(directory: URL, offline: Bool) {
         self.directory = directory
@@ -43,25 +43,25 @@ actor CPURecognition {
     }
 
     func prepare(_ model: FileModel, language: String?) async throws {
-        if model.isNemotron {
-            guard nemotron?.model != model || nemotron?.language != language else { return }
+        if model.usesWorker {
+            guard external?.model != model || external?.language != language else { return }
             context = nil
-            nemotron = nil
-            nemotron = (model, language, try await RecognitionSession.make(model: model, language: language))
+            external = nil
+            external = (model, language, try await RecognitionSession.make(model: model, language: language, live: false))
             return
         }
         guard model != resident, let asset = model.asset else { return }
         let file = try await asset.prepare(in: directory, offline: offline)
         try Task.checkCancellation()
         context = nil
-        nemotron = nil
+        external = nil
         context = try Context(model: model, file: file)
     }
 
     /// Keep a full sentence together. Prefer a pause near the model window boundary.
-    static func windows(_ samples: [Float]) -> [Range<Int>] {
+    static func windows(_ samples: [Float], seconds: Int = 30) -> [Range<Int>] {
         let rate = Int(AudioFileLimits.targetRate)
-        let limit = 30 * rate
+        let limit = seconds * rate
         guard samples.count > limit else { return [samples.indices] }
         let speech = WhisperVoiceActivity.ranges(in: samples)
         let pauses = zip(speech, speech.dropFirst()).map { ($0.upperBound + $1.lowerBound) / 2 }
@@ -69,30 +69,40 @@ actor CPURecognition {
         var start = 0
         while start < samples.count {
             let end = min(start + limit, samples.count)
-            let pause = end == samples.count ? nil : pauses.last { $0 <= end && $0 >= end - 10 * rate }
+            let pause = end == samples.count ? nil : pauses.last { $0 <= end && $0 >= end - min(10, seconds / 2) * rate }
             result.append(start..<(pause ?? end))
             start = pause ?? end
         }
         return result
     }
 
-    func recognize(_ samples: [Float], model: FileModel, language: String?, prompt: String?) async throws
-        -> [WhisperSubtitleFormatter.TranscriptionSegment] {
-        if let worker = nemotron, worker.model == model, !samples.isEmpty {
-            var segments = [WhisperSubtitleFormatter.TranscriptionSegment]()
-            do {
-                for range in Self.windows(samples) {
-                    let text = try await worker.session.recognize(samples[range])
-                    let rate = AudioFileLimits.targetRate
-                    if !text.isEmpty {
-                        segments.append(.init(startTime: Double(range.lowerBound) / rate,
-                                              endTime: Double(range.upperBound) / rate, text: text))
-                    }
-                }
-            } catch {
-                nemotron = nil
+    func recognizeWindows(
+        _ samples: [Float], model: FileModel, seconds: Int,
+        emit: (WhisperSubtitleFormatter.TranscriptionSegment) async throws -> Void
+    ) async throws {
+        guard let worker = external, worker.model == model, !samples.isEmpty else {
+            throw Command.Invalid("Recognition model or audio is missing.")
+        }
+        let rate = AudioFileLimits.targetRate
+        for range in Self.windows(samples, seconds: seconds) {
+            let text: String
+            do { text = try await worker.session.recognize(samples[range]) }
+            catch {
+                external = nil
                 throw error
             }
+            if !text.isEmpty {
+                try await emit(.init(startTime: Double(range.lowerBound) / rate,
+                                     endTime: Double(range.upperBound) / rate, text: text))
+            }
+        }
+    }
+
+    func recognize(_ samples: [Float], model: FileModel, language: String?, prompt: String?) async throws
+        -> [WhisperSubtitleFormatter.TranscriptionSegment] {
+        if model.usesWorker {
+            var segments = [WhisperSubtitleFormatter.TranscriptionSegment]()
+            try await recognizeWindows(samples, model: model, seconds: 30) { segments.append($0) }
             return segments
         }
         guard let context, context.model == model, !samples.isEmpty else {

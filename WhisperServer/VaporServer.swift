@@ -9,13 +9,9 @@ extension ASRAPICapabilities {
             || NemotronTranscriptionService.variant(forModelID: model.id) == .english
         let languagePolicy: LanguagePolicy = fixedEnglish ? .fixed : (model.parakeetVersion == .v3 ? .automatic : .selectable)
         let languageCodes = fixedEnglish ? ["en"] : (cohere ? CohereAsrConfig.Language.allCases.map(\.rawValue) : nil)
-        return Self(
-            files: cohere ? textAndJSON + [.diarizedJson] : Format.allCases,
-            streams: textAndJSON + [.diarizedJson],
-            output: model.id == NemotronTranscriptionService.unifiedModelID ? .incremental : .final,
-            diarization: cohere ? [.json, .diarizedJson] : [.json, .verboseJson, .diarizedJson],
-            streamDiarization: [.json, .diarizedJson], liveAudio: model.supportsLiveStreaming,
-            languagePolicy: languagePolicy, languageCodes: languageCodes
+        return speechModel(
+            cohere: cohere, incremental: model.id == NemotronTranscriptionService.unifiedModelID,
+            live: model.supportsLiveStreaming, speakers: true, policy: languagePolicy, languages: languageCodes
         )
     }
 

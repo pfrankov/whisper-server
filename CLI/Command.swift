@@ -16,6 +16,7 @@ struct Command {
     var prompt: String?
     var format = Format.text
     var offline = false
+    var diarize = false
 
     static let help = """
     Usage:
@@ -25,17 +26,19 @@ struct Command {
     Options:
       --model ID          tinyasr (default), tiny-q5_1, medium-q5_0, large-v3-turbo-q5_0,
                           parakeet-tdt-0.6b-v2, parakeet-tdt-0.6b-v3, gigaam-v4-rnnt,
-                          nemotron-en or nemotron-multilingual
+                          nemotron-en, nemotron-multilingual, nemotron-unified,
+                          cohere-transcribe-2.0-nano or cohere-transcribe-2.0
       --models DIRECTORY  Local model cache
       --offline           Never download missing weights
       --format FORMAT     text (default), json, verbose_json, srt, vtt or diarized_json
+      --diarize           Add speaker labels to supported JSON formats
       --prompt TEXT       Initial context for Whisper
 
     Serve runs in the foreground on 127.0.0.1:12017 by default. Stop with Ctrl-C or SIGTERM.
     Set WHISPER_API_KEY to require a bearer token for non-loopback clients.
     Transcribe prints the text of one audio file to stdout without starting a server.
     For gigaam-v4-rnnt, start its separate worker and set GIGAAM_ROOT.
-    For Nemotron or speaker labels, run scripts/setup_runtime.py and set WHISPER_RUNTIME_DIR.
+    For Nemotron, Cohere or speaker labels, run scripts/setup_runtime.py and set WHISPER_RUNTIME_DIR.
     Models default to the TinyASRModels directory next to the executable.
     """
 
@@ -60,6 +63,10 @@ struct Command {
                 continue
             }
             guard seen.insert(option).inserted else { throw Invalid("Repeated option: \(option)") }
+            if !isServer && option == "--diarize" {
+                diarize = true
+                continue
+            }
             if option == "--offline" {
                 offline = true
                 continue
@@ -95,6 +102,10 @@ struct Command {
         }
         self.models = models
         if let file {
+            if format == .diarizedJson { diarize = true }
+            if diarize && !model.capabilities.diarizationFormats.contains(format.rawValue) {
+                throw Invalid("Speaker labels require an installed speaker runtime, a supported model and a JSON format.")
+            }
             guard model.capabilities.fileFormats.contains(format.rawValue) else {
                 throw Invalid("Unsupported output format for this model.")
             }

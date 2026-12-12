@@ -10,6 +10,9 @@ enum FileModel: String, CaseIterable, Sendable {
     case whisperMedium = "medium-q5_0"
     case whisperTurbo = "large-v3-turbo-q5_0"
     case gigaAM = "gigaam-v4-rnnt"
+    case cohere = "cohere-transcribe-2.0"
+    case cohereNano = "cohere-transcribe-2.0-nano"
+    case unified = "nemotron-labs-unified-asr-0.6b"
     case nemotronEN = "nemotron-speech-streaming-en-0.6b"
     case nemotronMulti = "nemotron-3.5-asr-streaming-multilingual-0.6b"
     case parakeetV2 = "parakeet-tdt-0.6b-v2"
@@ -24,6 +27,7 @@ enum FileModel: String, CaseIterable, Sendable {
 
     var aliases: [String]? {
         switch self {
+        case .unified: return ["nemotron-unified"]
         case .nemotronEN: return ["nemotron", "nemotron-en", "nemotron-streaming-en"]
         case .nemotronMulti: return ["nemotron-multilingual", "nemotron-3.5", "nemotron-3.5-asr"]
         case .parakeet: return ["default", "fluid-default"]
@@ -31,11 +35,24 @@ enum FileModel: String, CaseIterable, Sendable {
         }
     }
 
-    var isNemotron: Bool { self == .nemotronEN || self == .nemotronMulti }
+    var isCohere: Bool { self == .cohere || self == .cohereNano }
+    var isNemotron: Bool { self == .nemotronEN || self == .nemotronMulti || self == .unified }
+    var usesWorker: Bool { isNemotron || isCohere }
+
+    private var languages: [String]? {
+        if englishOnly { return ["en"] }
+        if isCohere { return ["ar", "de", "el", "en", "es", "fr", "it", "ja", "ko", "nl", "pl", "pt", "vi", "zh"] }
+        if self == .unified {
+            return ["bg", "hr", "cs", "da", "nl", "en", "et", "fi", "fr", "de", "el", "hu", "it",
+                    "lv", "lt", "mt", "pl", "pt", "ro", "sk", "sl", "es", "sv", "ru", "uk"]
+        }
+        return nil
+    }
+
     var englishOnly: Bool { self == .parakeetV2 || self == .nemotronEN }
     var available: Bool {
         if self == .gigaAM { return GigaAMTranscriptionService.available }
-        if isNemotron { return RecognitionSession.installed(self) }
+        if usesWorker { return RecognitionSession.installed(self) }
         return true
     }
 
@@ -45,14 +62,13 @@ enum FileModel: String, CaseIterable, Sendable {
         switch self {
         case .tinyASR: return .tiny
         case .gigaAM: return .gigaam(live: true)
-        case .parakeet, .parakeetV2, .nemotronEN, .nemotronMulti:
-            let speakers = SpeakerRecognition.directory != nil
-            let files = ASRAPICapabilities.Format.allCases.filter { speakers || $0 != .diarizedJson }
-            return .init(files: files, streams: speakers ? [.text, .json, .diarizedJson] : [.text, .json],
-                         output: .final, diarization: speakers ? [.json, .verboseJson, .diarizedJson] : [],
-                         streamDiarization: speakers ? [.json, .diarizedJson] : [],
-                         liveAudio: isNemotron, languagePolicy: englishOnly ? .fixed : (isNemotron ? .selectable : .automatic),
-                         languageCodes: englishOnly ? ["en"] : nil)
+        case .cohere, .cohereNano, .parakeet, .parakeetV2, .nemotronEN, .nemotronMulti, .unified:
+            return .speechModel(
+                cohere: isCohere, incremental: self == .unified, live: isNemotron || self == .cohereNano,
+                speakers: SpeakerRecognition.directory != nil,
+                policy: englishOnly ? .fixed : (self == .parakeet ? .automatic : .selectable),
+                languages: languages
+            )
         default: return .whisper
         }
     }
@@ -68,15 +84,29 @@ enum FileModel: String, CaseIterable, Sendable {
             )
         }
         return APIModelResource(
-            id: rawValue, object: "model", ownedBy: isParakeet || isNemotron ? "nvidia" : "whisperserver", created: 0,
-            provider: isNemotron ? "nemotron" : (isParakeet ? "parakeet" : "whisper"),
+            id: rawValue, object: "model", ownedBy: owner, created: 0,
+            provider: provider,
             name: displayName,
             type: "audio.transcription", aliases: aliases,
             supportsStreaming: true, supportsLiveStreaming: capabilities.liveAudio, capabilities: capabilities, isDefault: self == selected
         )
     }
 
+    private var owner: String {
+        if isCohere { return "cohere" }
+        return isParakeet || isNemotron ? "nvidia" : "whisperserver"
+    }
+
+    private var provider: String {
+        if isCohere { return "cohere" }
+        if isNemotron { return "nemotron" }
+        return isParakeet ? "parakeet" : "whisper"
+    }
+
     private var displayName: String {
+        if self == .unified { return "Nemotron Labs Unified ASR (CPU)" }
+        if self == .cohere { return "Cohere Transcribe 2 (CPU)" }
+        if self == .cohereNano { return "Cohere Transcribe 2 Nano (CPU)" }
         if self == .nemotronEN { return "Nemotron Streaming EN (CPU)" }
         if self == .nemotronMulti { return "Nemotron 3.5 Streaming Multilingual (CPU)" }
         if isParakeet { return "Parakeet TDT 0.6B \(rawValue.suffix(2)) (CPU)" }
@@ -97,6 +127,11 @@ enum FileModel: String, CaseIterable, Sendable {
             guard GigaAMTranscriptionService.supportsLanguage(language) else {
                 throw Command.Invalid("GigaAM supports Russian and English.")
             }
+        case .cohere, .cohereNano, .unified:
+            let primary = language.prefix { $0 != "-" && $0 != "_" }
+            guard languages?.contains(String(primary)) == true else {
+                throw Command.Invalid("Unsupported language for \(displayName).")
+            }
         case .nemotronMulti:
             guard language.utf8.count <= 32, language.first?.isLetter == true,
                   language.allSatisfy({ $0.isASCII && ($0.isLetter || $0 == "-" || $0 == "_") }) else {
@@ -116,7 +151,7 @@ enum FileModel: String, CaseIterable, Sendable {
 
     var asset: Asset? {
         switch self {
-        case .tinyASR, .gigaAM, .nemotronEN, .nemotronMulti: return nil
+        case .tinyASR, .gigaAM, .nemotronEN, .nemotronMulti, .unified, .cohere, .cohereNano: return nil
         case .whisperTiny:
             return Asset(filename: "ggml-\(rawValue).bin", bytes: 32_152_673,
                          sha: "818710568da3ca15689e31a743197b520007872ff9576237bda97bd1b469c3d7")

@@ -30,6 +30,9 @@ enum WhisperServerCLI {
                 }
                 let data = try Data(contentsOf: file, options: .mappedIfSafe)
                 let samples = try await AudioInput.decode(data)
+                if command.model.isCohere, samples.count > 600 * 16_000 {
+                    throw Command.Invalid("Cohere supports up to 10 minutes.")
+                }
                 if command.model == .gigaAM {
                     let text = try await GigaAMTranscriptionService.recognize(samples) { _ in }
                     if command.format == .text { print(text) }
@@ -46,7 +49,7 @@ enum WhisperServerCLI {
                     }
                 } else {
                     try await engine.prepare(command.model, language: language)
-                    if command.format == .diarizedJson {
+                    if command.diarize {
                         let result = try await SpeakerRecognition.recognize(samples, model: command.model, engine: engine)
                         print(try result.render(command.format))
                         return

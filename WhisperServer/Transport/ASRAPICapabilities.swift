@@ -63,6 +63,21 @@ struct ASRAPICapabilities: Content {
              languagePolicy: .automatic, languageCodes: ["en", "ru"])
     }
 
+    /// The desktop and console use the same file and live contracts for these model families.
+    static func speechModel(
+        cohere: Bool, incremental: Bool, live: Bool, speakers: Bool,
+        policy: LanguagePolicy, languages: [String]?
+    ) -> Self {
+        let streams = textAndJSON + (speakers ? [.diarizedJson] : [])
+        let labels: [Format] = speakers ? [.json, .diarizedJson] : []
+        return Self(
+            files: cohere ? streams : (speakers ? Format.allCases : withoutDiarization),
+            streams: streams, output: incremental ? .incremental : .final,
+            diarization: cohere || !speakers ? labels : [.json, .verboseJson, .diarizedJson],
+            streamDiarization: labels, liveAudio: live, languagePolicy: policy, languageCodes: languages
+        )
+    }
+
     func validate(
         format: Format, stream: Bool, diarize: Bool, prompt: String?
     ) throws {

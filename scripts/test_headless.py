@@ -24,6 +24,8 @@ MODEL = "tinyasr-en-ru-uk"
 WHISPER = "tiny-q5_1"
 PARAKEET = "parakeet-tdt-0.6b-v3"
 NEMOTRON = {"nemotron-speech-streaming-en-0.6b", "nemotron-3.5-asr-streaming-multilingual-0.6b"}
+COHERE = "cohere-transcribe-2.0"
+WINDOW_MODELS = {COHERE, COHERE + "-nano", "nemotron-labs-unified-asr-0.6b"}
 ENDPOINT = "/v1/audio/transcriptions"
 
 
@@ -141,9 +143,10 @@ def check_server(process, port, transcript):
     optional = set()
     if root := os.environ.get("WHISPER_RUNTIME_DIR"):
         optional = {name for name in NEMOTRON if (Path(root) / name / "tokens.txt").exists()}
+        optional.update(name for name in WINDOW_MODELS if (Path(root) / name / "model.safetensors").exists())
     required = {MODEL, WHISPER, "medium-q5_0", "large-v3-turbo-q5_0", "parakeet-tdt-0.6b-v2", PARAKEET}
     assert set(entries) == required | optional, entries.keys()
-    assert {name for name, item in entries.items() if item["supports_live_streaming"]} == {MODEL} | optional
+    assert {name for name, item in entries.items() if item["supports_live_streaming"]} == {MODEL} | (optional - {COHERE})
     model = entries[MODEL]
     assert model["id"] == MODEL and "tinyasr" in model["aliases"], model
     assert catalog["defaults"] == dict.fromkeys(("batch", "file_stream", "live"), MODEL), catalog
@@ -155,17 +158,39 @@ def check_server(process, port, transcript):
     check_live(base, FIXTURE)
     check_realtime(base, FIXTURE)
     for name in sorted(optional):
-        status = request(port, ENDPOINT + "/status?mode=live&model=" + name)
-        assert status["availability"] == "local" and not status["resident"], status
-        options = dict(model=name, audio=FIXTURE.read_bytes(), language="en")
-        check_text(request(port, ENDPOINT, **options)["text"])
-        events = request(port, ENDPOINT, **options, stream="true", mime="text/event-stream")
-        assert_transcript(events, check_text, minimum_deltas=1)
-        if "multilingual" not in name:
-            request(port, ENDPOINT, model=name, audio=FIXTURE.read_bytes(), language="ru", status=400)
-        check_live_model(base, FIXTURE, name, "en", ["country"])
-        check_realtime(base, FIXTURE, model=name, expected_model=name)
-        print(f"{name} batch, SSE, native live and Realtime passed.", flush=True)
+        check_optional(port, name)
+
+
+def check_optional(port, name):
+    base = f"http://{HOST}:{port}"
+    status = request(port, ENDPOINT + "/status?model=" + name)
+    assert status["availability"] == "local" and not status["resident"], status
+    options = dict(model=name, audio=FIXTURE.read_bytes(), language="en")
+    check_text(request(port, ENDPOINT, **options)["text"])
+    events = request(port, ENDPOINT, **options, stream="true", mime="text/event-stream")
+    assert_transcript(events, check_text, minimum_deltas=2 if name == "nemotron-labs-unified-asr-0.6b" else 1)
+    if name.startswith(COHERE) or name == "nemotron-speech-streaming-en-0.6b":
+        request(port, ENDPOINT, model=name, audio=FIXTURE.read_bytes(), language="ru", status=400)
+    if name.startswith(COHERE):
+        request(port, ENDPOINT, **options, response_format="srt", status=400)
+        if (Path(os.environ["WHISPER_RUNTIME_DIR"]) / "speaker_turns.py").exists():
+            labeled = request(port, ENDPOINT, **options, diarize="true")
+            assert labeled["speaker_segments"][0]["speaker"] == "A", labeled
+            check_text(labeled["text"])
+            labeled_sse = request(port, ENDPOINT, **options, response_format="diarized_json",
+                                  stream="true", mime="text/event-stream")
+            labels = read_stream(labeled_sse)
+            assert labels[0]["speaker"] == "A", labels
+            check_text(labels[-1]["text"])
+    live = ENDPOINT + "/status?mode=live&model=" + name
+    if name == COHERE:
+        request(port, live, status=400)
+        print(f"{name} batch and file SSE passed, live mode rejected.", flush=True)
+        return
+    assert request(port, live)["availability"] == "local"
+    check_live_model(base, FIXTURE, name, "en", ["country"])
+    check_realtime(base, FIXTURE, model=name, expected_model=name)
+    print(f"{name} batch, SSE, native live and Realtime passed.", flush=True)
 
 
 def main():
@@ -180,7 +205,7 @@ def main():
     env = {k: v for k, v in os.environ.items() if k not in ("DISPLAY", "WAYLAND_DISPLAY", "WHISPER_API_KEY", "GIGAAM_ROOT")}
     with tempfile.TemporaryDirectory() as work:
         def run(*options):
-            return subprocess.check_output([binary, *options], cwd=work, env=env, text=True, timeout=90).strip()
+            return subprocess.check_output([binary, *options], cwd=work, env=env, text=True, timeout=300).strip()
 
         help_text = run("--help")
         assert "serve" in help_text and "transcribe" in help_text, help_text
@@ -189,8 +214,21 @@ def main():
         transcript = run("transcribe", FIXTURE, "--language", "en", *model_options)
         check_text(transcript)
         print(f"CLI transcript: {transcript}", flush=True)
+        offline = [binary, "transcribe", FIXTURE, "--models", work, "--model", WHISPER, "--offline"]
+        missing = subprocess.run(offline, cwd=work, env=env, text=True, capture_output=True, timeout=15)
+        assert missing.returncode == 1 and "offline mode" in missing.stderr, missing
+        damaged = Path(work) / ("ggml-" + WHISPER + ".bin")
+        damaged.write_bytes(b"damaged")
+        invalid = subprocess.run(offline, cwd=work, env=env, text=True, capture_output=True, timeout=15)
+        assert invalid.returncode == 1 and "checksum failed" in invalid.stderr, invalid
+        damaged.unlink()
         direct = run("transcribe", FIXTURE, "--language", "en", "--model", WHISPER, "--format", "json", *model_options)
         check_text(json.loads(direct)["text"])
+        if root := env.get("WHISPER_RUNTIME_DIR"):
+            if (Path(root) / "speaker_turns.py").exists():
+                result = run("transcribe", FIXTURE, "--model", PARAKEET, "--format", "json",
+                             "--diarize", *model_options)
+                assert json.loads(result)["speaker_segments"][0]["speaker"] == "A", result
         with socket.socket() as reservation:
             reservation.bind((HOST, 0))
             port = reservation.getsockname()[1]

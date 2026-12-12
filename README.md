@@ -2,7 +2,7 @@
 
 Run the OpenAI-compatible transcription API as a macOS menu bar app or as a
 [command-line program on Linux and macOS](#command-line-server-on-linux-and-macos).
-The console build runs without a desktop session and can also transcribe a WAV file directly.
+The console build runs without a desktop session and can also transcribe an audio file directly.
 
 ![WhisperServer 3.0.0: stream transcription events and export timed SRT subtitles](docs/media/file-transcription.gif)
 
@@ -33,7 +33,8 @@ Use Ctrl-C or SIGTERM to stop. If the menu bar app is running, choose another po
 `serve --port 12018`. Choose a default file model with `serve --model large-v3-turbo-q5_0`.
 The console runs TinyASR, three Whisper variants and Parakeet TDT v2/v3 on CPU. It accepts
 WAV, MP3, M4A, AAC, FLAC, OGG and WebM files. TinyASR handles both live protocols.
-Optional local components add [Nemotron EN and Multilingual](docs/portability.md#optional-speech-models),
+Optional local components add
+[three Nemotron models and both Cohere Transcribe 2 models](docs/portability.md#optional-speech-models),
 [speaker labels for Parakeet and Nemotron](docs/portability.md#speaker-labels)
 and [GigaAM v4 file and live input](docs/gigaam.md#console-setup).
 The first request for a missing Whisper or Parakeet model downloads and verifies its weights.

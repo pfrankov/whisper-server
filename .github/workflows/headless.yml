@@ -42,7 +42,8 @@ jobs:
               swift --version
               rustc --version
               export WHISPER_RUNTIME_DIR=/tmp/whisper-runtime
-              python3 scripts/setup_runtime.py "$WHISPER_RUNTIME_DIR" --speakers --model nemotron-3.5-asr-streaming-multilingual-0.6b
+              python3 scripts/setup_runtime.py "$WHISPER_RUNTIME_DIR" --speakers \
+                --model nemotron-3.5-asr-streaming-multilingual-0.6b --model cohere-transcribe-2.0-nano
               scripts/build_headless.sh --test
             '
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6

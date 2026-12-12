@@ -68,12 +68,11 @@ Parakeet deliver their file events after inference. Whisper accepts an initial p
 
 Native live audio and [OpenAI Realtime](openai-realtime-transcription.md) use the
 same routes, PCM contracts and shared session limit as the desktop app. The optional
-[GigaAM worker](gigaam.md) adds bilingual file and live transcription. Nemotron Unified and Cohere remain desktop-only.
+[GigaAM worker](gigaam.md) adds bilingual file and live transcription.
 
 ## Optional speech models
 
-Install the local Python 3.12 runtime in a trusted directory. Use one or both model
-flags. Set the same absolute directory for the CLI or service that should use them.
+Install the local Python 3.12 runtime in a trusted directory. Repeat `--model` for the models you need. Set the same absolute directory for the CLI or service that should use them.
 
 ```sh
 export WHISPER_RUNTIME_DIR="$PWD/.build/headless/runtime"
@@ -88,8 +87,29 @@ The 560 ms INT8 [sherpa-onnx exports](https://github.com/k2-fsa/sherpa-onnx/rele
 download during setup (464 MB English, 475 MB multilingual). Both support CLI, file HTTP, SSE,
 native live and OpenAI Realtime. Select the live model explicitly in each session. The
 multilingual variant supports automatic language selection and locale hints such as `ru-RU`.
-Each live session owns a separate CPU process connected by a private socket. Install
-speaker detection in the same directory to add file speaker labels.
+The following additional models run on CPU with PyTorch and Transformers. The installer
+checks the pinned weights, configuration and tokenizer files before loading. Inference
+runs offline in a private process. The GGML and Python file engines share one resident
+model slot. Each live session uses its own process and memory.
+
+| Additional model | Weights | Supported operations |
+|---|---|---|
+| [`nemotron-labs-unified-asr-0.6b`](https://huggingface.co/nyamkhuu/Nemotron-Labs-Unified-ASR-0.6B-hf) | 2.51 GB | 25 languages including Russian. Files, subtitles, SSE, speaker labels, native live and Realtime |
+| [`cohere-transcribe-2.0-nano`](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano) | 912 MB | 14 languages excluding Russian. Text, JSON, SSE, native live and Realtime |
+| [`cohere-transcribe-2.0`](https://huggingface.co/CohereLabs/cohere-transcribe-2.0) | 4.29 GB | Same file modes as Nano. File input only |
+
+```sh
+python3.12 scripts/setup_runtime.py "$WHISPER_RUNTIME_DIR" --model cohere-transcribe-2.0-nano
+.build/headless/whisper-server transcribe jfk.wav --model cohere-transcribe-2.0-nano --language en
+```
+
+Both Cohere models accept up to ten minutes of audio and support `diarize=true` on
+JSON and `diarized_json`, including file SSE, when speaker detection is installed.
+Unified sends incremental file SSE updates on completed windows of up to eight seconds. Budget extra memory
+for float32 inference (over 8 GB for the full Cohere model). Unified and Nano live
+sessions preview the current utterance after two seconds, then revise it at a pause,
+after twelve seconds of continuous input or on finish. Timings for Parakeet and
+Nemotron files cover recognition windows. CPU outputs can differ from Core ML.
 
 ## Speaker labels
 
@@ -105,7 +125,8 @@ python3.12 scripts/setup_runtime.py "$WHISPER_RUNTIME_DIR" --speakers
 ```
 
 Set the same environment variable on the server to enable `response_format=diarized_json`,
-including file SSE. For JSON or verbose JSON with speaker labels use `diarize=true`.
+including file SSE. For JSON or supported verbose JSON with speaker labels use
+`diarize=true` over HTTP or `--diarize` with `transcribe --format json`.
 Each speaker turn is transcribed individually and overlapping intervals are clipped
 to avoid duplicate audio. Labels apply within one recording. Simultaneous speech is not separated.
 

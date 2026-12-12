@@ -8,8 +8,10 @@ actor RecognitionSession: LiveASRSession {
     private var snapshot = ""
 
     static func installed(_ model: FileModel) -> Bool {
-        guard model.isNemotron, let root = RecognitionRuntime.root else { return false }
-        let files = ["encoder.int8.onnx", "decoder.int8.onnx", "joiner.int8.onnx", "tokens.txt"]
+        guard model.usesWorker, let root = RecognitionRuntime.root else { return false }
+        let files = model.isCohere || model == .unified
+            ? ["model.safetensors", "config.json", "processor_config.json", "tokenizer.json"]
+            : ["encoder.int8.onnx", "decoder.int8.onnx", "joiner.int8.onnx", "tokens.txt"]
         return RecognitionRuntime.has(["recognition_worker.py"] + files.map { model.rawValue + "/" + $0 }, in: root)
     }
 
@@ -18,18 +20,19 @@ actor RecognitionSession: LiveASRSession {
         self.socket = socket
     }
 
-    static func make(model: FileModel, language: String?) async throws -> RecognitionSession {
+    static func make(model: FileModel, language: String?, live: Bool) async throws -> RecognitionSession {
         guard installed(model), let root = RecognitionRuntime.root else {
-            throw Command.Invalid("Install the requested Nemotron model with scripts/setup_runtime.py and set WHISPER_RUNTIME_DIR.")
+            throw Command.Invalid("Install the requested model with scripts/setup_runtime.py and set WHISPER_RUNTIME_DIR.")
         }
         let child = Process()
         child.executableURL = root.appendingPathComponent("venv/bin/python")
         let code = language?.prefix(while: { $0 != "-" && $0 != "_" }).lowercased()
-        child.arguments = ["-I", root.appendingPathComponent("recognition_worker.py").path, model.rawValue, code ?? "auto"]
+        child.arguments = ["-I", root.appendingPathComponent("recognition_worker.py").path,
+                           model.rawValue, code ?? "auto", live ? "live" : "file"]
         child.environment = ["PATH": "/usr/bin:/bin", "PYTHONUTF8": "1"]
         let socket = try await WorkerSocket.launch(child)
         let session = RecognitionSession(worker: child, socket: socket)
-        guard try await session.receive().isEmpty else { throw Command.Invalid("Nemotron startup failed.") }
+        guard try await session.receive().isEmpty else { throw Command.Invalid("Recognition worker startup failed.") }
         return session
     }
 
@@ -43,14 +46,14 @@ actor RecognitionSession: LiveASRSession {
         let size = Int(header.withUnsafeBytes { $0.loadUnaligned(as: UInt32.self).littleEndian })
         if size == 0 { return "" }
         guard size <= 1_048_576, let text = String(data: try await socket.receive(size), encoding: .utf8) else {
-            throw Command.Invalid("Invalid Nemotron transcript.")
+            throw Command.Invalid("Invalid worker transcript.")
         }
         return text
     }
 
     private func exchange(_ samples: ArraySlice<Float>) async throws -> String {
         try Task.checkCancellation()
-        guard !finished, samples.count <= 480_000 else { throw Command.Invalid("Invalid Nemotron frame.") }
+        guard !finished, samples.count <= 480_000 else { throw Command.Invalid("Invalid recognition frame.") }
         var length = UInt32(samples.count * MemoryLayout<Float>.size).littleEndian
         var data = withUnsafeBytes(of: &length) { Data($0) }
         samples.withUnsafeBytes { data.append(contentsOf: $0) }
@@ -59,12 +62,11 @@ actor RecognitionSession: LiveASRSession {
     }
 
     func recognize(_ samples: ArraySlice<Float>) async throws -> String {
-        _ = try await exchange(samples)
-        return try await exchange([])
+        try await exchange(samples)
     }
 
     func push(_ samples: [Float]) async throws -> LiveASRUpdate {
-        guard !samples.isEmpty else { throw Command.Invalid("Empty Nemotron frame.") }
+        guard !samples.isEmpty else { throw Command.Invalid("Empty recognition frame.") }
         snapshot = try await exchange(samples[...])
         return .snapshot(snapshot)
     }

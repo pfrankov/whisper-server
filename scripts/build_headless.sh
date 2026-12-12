@@ -26,6 +26,7 @@ fi
 python3 scripts/prepare_tinyasr_assets.py "$out/TinyASRModels" ${assets[@]+"${assets[@]}"}
 if [[ "$configuration" == debug ]]; then
     swift test "${flags[@]}"
+    python3 scripts/test_runtime_setup.py
     python3 scripts/test_headless.py "$out/whisper-server" --models "$out/TinyASRModels"
 fi
 echo "Ready: $out/whisper-server"
