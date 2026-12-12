@@ -94,13 +94,13 @@ extension CommandTests {
         var pcm = [Float](repeating: 0.1, count: 25 * rate)
         pcm += [Float](repeating: 0, count: rate)
         pcm += [Float](repeating: 0.1, count: 7 * rate)
-        let windows = CPURecognition.windows(pcm)
+        let windows = RecognitionEngine.windows(pcm)
         XCTAssertEqual(windows.count, 2)
         XCTAssertTrue((25 * rate...26 * rate).contains(windows[0].upperBound))
         XCTAssertEqual(windows[0].upperBound, windows[1].lowerBound)
         XCTAssertEqual(windows[1].upperBound, pcm.count)
-        XCTAssertEqual(CPURecognition.windows(Array(pcm.prefix(28 * rate))), [0..<(28 * rate)])
-        XCTAssertEqual(CPURecognition.windows([Float](repeating: 0, count: 31 * rate)),
+        XCTAssertEqual(RecognitionEngine.windows(Array(pcm.prefix(28 * rate))), [0..<(28 * rate)])
+        XCTAssertEqual(RecognitionEngine.windows([Float](repeating: 0, count: 31 * rate)),
                        [0..<(30 * rate), (30 * rate)..<(31 * rate)])
     }
 }

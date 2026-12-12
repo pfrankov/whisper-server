@@ -44,7 +44,7 @@ def normalized(value):
     return " ".join(unicodedata.normalize("NFKC", value).casefold().split())
 
 
-def smoke(base, fixture, model, language, expected, *, cold=False):
+def smoke(base, fixture, model, language, expected, *, cold=False, on_ready=None):
     pcm = load_pcm(fixture)
     params = {"language": language}
     if model is not None:
@@ -61,6 +61,8 @@ def smoke(base, fixture, model, language, expected, *, cold=False):
         assert ready == {
             "type": "ready", "sample_rate": SAMPLE_RATE, "encoding": "pcm_s16le", "channels": 1
         }, ready
+        if on_ready:
+            on_ready()
         start = time.monotonic()
         stop = threading.Event()
         first_audio = []

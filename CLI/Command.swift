@@ -39,6 +39,7 @@ struct Command {
     Transcribe prints the text of one audio file to stdout without starting a server.
     For gigaam-v4-rnnt, start its separate worker and set GIGAAM_ROOT.
     For Nemotron, Cohere or speaker labels, run scripts/setup_runtime.py and set WHISPER_RUNTIME_DIR.
+    Supported models use the GPU automatically when available. TinyASR uses the CPU.
     Models default to the TinyASRModels directory next to the executable.
     """
 

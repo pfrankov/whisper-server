@@ -40,10 +40,16 @@ let package = Package(
             ],
             sources: ["CLI", "ASRCore/Sources/WhisperASRCore", "WhisperServer/Transport", "WhisperServer/Engines"],
             linkerSettings: [
-                .linkedLibrary("tinyasr"), .linkedLibrary("whisper"), .linkedLibrary("parakeet"),
-                .linkedLibrary("ggml"), .linkedLibrary("ggml-cpu"), .linkedLibrary("ggml-base"),
-                .linkedLibrary("stdc++", .when(platforms: [.linux])),
+                .linkedLibrary("tinyasr"),
+                .linkedLibrary("whisper", .when(platforms: [.macOS])),
+                .linkedLibrary("parakeet", .when(platforms: [.macOS])),
+                .linkedLibrary("ggml", .when(platforms: [.macOS])),
+                .linkedLibrary("ggml-cpu", .when(platforms: [.macOS])),
+                .linkedLibrary("ggml-base", .when(platforms: [.macOS])),
                 .linkedLibrary("c++", .when(platforms: [.macOS])),
+                .linkedLibrary("ggml-metal", .when(platforms: [.macOS])),
+                .linkedFramework("Metal", .when(platforms: [.macOS])),
+                .linkedFramework("MetalKit", .when(platforms: [.macOS])),
                 .linkedFramework("Accelerate", .when(platforms: [.macOS]))
             ]
         ),

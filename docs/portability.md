@@ -44,6 +44,48 @@ Loopback bypasses authentication, including requests forwarded by a local proxy.
 Use a trusted network or terminate TLS and enforce authentication at the proxy.
 A service manager can run the same foreground command and stop it with SIGTERM.
 
+## Automatic GPU selection
+
+`serve` and `transcribe` select the device when loading each model. There is no
+device flag. The selected model, file formats and API remain the same on CPU.
+The default model is still TinyASR. Choose a GPU-capable model to use acceleration.
+
+| Recognition engine | macOS | Linux |
+|---|---|---|
+| Whisper and Parakeet | Metal | CUDA or Vulkan, including supported AMD and integrated GPUs |
+| Cohere Nano, Cohere Full and Nemotron Unified | PyTorch MPS | PyTorch CUDA or ROCm |
+| TinyASR, Nemotron English, Nemotron Multilingual and GigaAM | CPU | CPU |
+
+Speaker detection runs on CPU. An accelerated recognizer can still use the CPU
+for preprocessing and individual operations. Available hardware and memory vary.
+If the runtime has no usable GPU, selection resolves to CPU. A failed inference
+returns an error without retrying the recording on another device.
+
+On macOS the build embeds Metal kernels. On Linux the build detects a CUDA 12+
+toolkit with nvcc and cuBLAS and/or the Vulkan SDK. On Ubuntu install
+`libvulkan-dev glslc spirv-headers` for the Vulkan build. The host needs a compatible
+driver at runtime. A machine without either SDK builds the native engines for CPU.
+Run `scripts/build_headless.sh` again after installing an SDK. When moving a build,
+keep the linked CUDA or Vulkan runtime libraries available on the target machine.
+
+Run `scripts/setup_runtime.py` on the intended host for optional models. For PyTorch
+it checks visible NVIDIA devices and the driver version, then checks ROCm on Linux
+x86-64 with `rocminfo` and access to `/dev/kfd`. The [pinned PyTorch builds](https://pytorch.org/get-started/previous-versions/)
+use CUDA 12.6 or 12.8, ROCm 7.1, or CPU on Linux. Run setup again when changing hosts
+or upgrading the worker. The worker checks device availability again at launch.
+
+After a file request, inspect `GET /v1/models` or the status of the requested model.
+
+```sh
+curl -fsS http://127.0.0.1:12017/v1/audio/transcriptions -F file=@jfk.wav -F model=tiny-q5_1
+curl -fsS 'http://127.0.0.1:12017/v1/audio/transcriptions/status?model=tiny-q5_1'
+```
+
+A loaded model reports `device` (`gpu` or `cpu`) and `backend` (`metal`, `mps`,
+`cuda`, `rocm`, `vulkan` or `cpu`). Both fields are omitted for unloaded models.
+The catalog describes file recognition. Use `mode=live` in the status query during
+a live session to inspect its separate worker. Status requests never start a model.
+
 ## Current API
 
 | File model ID | Engine | Extra download | Options |
@@ -87,7 +129,7 @@ The 560 ms INT8 [sherpa-onnx exports](https://github.com/k2-fsa/sherpa-onnx/rele
 download during setup (464 MB English, 475 MB multilingual). Both support CLI, file HTTP, SSE,
 native live and OpenAI Realtime. Select the live model explicitly in each session. The
 multilingual variant supports automatic language selection and locale hints such as `ru-RU`.
-The following additional models run on CPU with PyTorch and Transformers. The installer
+The following additional models run with PyTorch and Transformers. The installer
 checks the pinned weights, configuration and tokenizer files before loading. Inference
 runs offline in a private process. The GGML and Python file engines share one resident
 model slot. Each live session uses its own process and memory.
@@ -109,7 +151,7 @@ Unified sends incremental file SSE updates on completed windows of up to eight s
 for float32 inference (over 8 GB for the full Cohere model). Unified and Nano live
 sessions preview the current utterance after two seconds, then revise it at a pause,
 after twelve seconds of continuous input or on finish. Timings for Parakeet and
-Nemotron files cover recognition windows. CPU outputs can differ from Core ML.
+Nemotron files cover recognition windows. Transcripts can differ from Core ML.
 
 ## Speaker labels
 
@@ -132,7 +174,7 @@ to avoid duplicate audio. Labels apply within one recording. Simultaneous speech
 
 ## Checks and boundaries
 
-Run `./scripts/build_headless.sh --test` for a debug build, Swift unit tests, real CPU
+Run `./scripts/build_headless.sh --test` for a debug build, Swift unit tests, real
 recognition and an HTTP/WebSocket smoke test on a temporary loopback port. The smoke
 test runs from a different directory with the display variables unset and verifies shutdown.
 The separate `swift test --package-path ASRCore` suite needs no model files.
@@ -140,7 +182,7 @@ The separate `swift test --package-path ASRCore` suite needs no model files.
 SwiftPM and Xcode compile the same sources from `ASRCore/Sources`, `WhisperServer/Transport`
 and `WhisperServer/Engines`. The two entry points supply their own model registry, audio
 input and credential source. Keep SwiftPM network dependencies aligned with the Xcode lockfile.
-The CLI links the Rust TinyASR library and CPU libraries from the pinned whisper.cpp source. The desktop app uses its existing XCFramework.
+The CLI links the Rust TinyASR library and native libraries from the pinned whisper.cpp source. The desktop app uses its existing XCFramework.
 
 ## Local macOS QA without duplicating models
 

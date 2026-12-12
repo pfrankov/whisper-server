@@ -38,13 +38,14 @@ jobs:
             bash -ec '
               export PATH="/opt/rust/bin:$PATH"
               apt-get update -qq
-              DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends python3 python3-venv build-essential cmake ffmpeg
+              DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends python3 python3-venv build-essential cmake ffmpeg libvulkan-dev glslc spirv-headers
               swift --version
               rustc --version
               export WHISPER_RUNTIME_DIR=/tmp/whisper-runtime
               python3 scripts/setup_runtime.py "$WHISPER_RUNTIME_DIR" --speakers \
                 --model nemotron-3.5-asr-streaming-multilingual-0.6b --model cohere-transcribe-2.0-nano
-              scripts/build_headless.sh --test
+              WHISPER_EXPECT_NATIVE=cpu scripts/build_headless.sh --test
+              grep -q libggml-vulkan .build/headless/whisper-build/ggml-link.txt
             '
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         if: runner.os == 'macOS'
@@ -60,6 +61,8 @@ jobs:
           fi
           export WHISPER_RUNTIME_DIR="$RUNNER_TEMP/whisper-runtime"
           python3 scripts/setup_runtime.py "$WHISPER_RUNTIME_DIR" --speakers --model nemotron-speech-streaming-en-0.6b
+          WHISPER_EXPECT_NATIVE="$(swift -e 'import Metal; print(MTLCreateSystemDefaultDevice() == nil ? "cpu" : "metal")')"
+          export WHISPER_EXPECT_NATIVE
           scripts/build_headless.sh --test
       - name: Verify the locked Swift dependencies
         run: git diff --exit-code -- Package.resolved

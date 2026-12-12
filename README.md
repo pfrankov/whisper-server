@@ -31,7 +31,9 @@ curl -fsS http://127.0.0.1:12017/v1/audio/transcriptions -F file=@jfk.wav -F lan
 
 Use Ctrl-C or SIGTERM to stop. If the menu bar app is running, choose another port with
 `serve --port 12018`. Choose a default file model with `serve --model large-v3-turbo-q5_0`.
-The console runs TinyASR, three Whisper variants and Parakeet TDT v2/v3 on CPU. It accepts
+The console runs TinyASR, three Whisper variants and Parakeet TDT v2/v3.
+Both commands [select acceleration automatically](docs/portability.md#automatic-gpu-selection)
+for supported engines. The default model remains TinyASR on CPU. The console accepts
 WAV, MP3, M4A, AAC, FLAC, OGG and WebM files. TinyASR handles both live protocols.
 Optional local components add
 [three Nemotron models and both Cohere Transcribe 2 models](docs/portability.md#optional-speech-models),
@@ -163,7 +165,7 @@ curl -fsS 'http://localhost:12017/v1/audio/transcriptions/status?mode=live&langu
 ```
 
 Status never downloads or starts inference. `availability: "local"` means the assets (or local
-worker descriptor) were found for that mode and language. Only TinyASR reports `resident`.
+worker descriptor) were found for that mode and language. The macOS app reports `resident` for TinyASR. The console also reports the loaded model’s `device` and `backend`.
 Use `mode=file_stream&diarize=true` to check the recognition path used for streamed files with
 speaker labels; the status does not check the speaker detector separately.
 

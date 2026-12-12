@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build the CPU engines from the same whisper.cpp revision as the macOS SDK.
+# Build the native engines from the same whisper.cpp revision as the macOS SDK.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 root="$PWD/.build/headless"
@@ -13,9 +13,14 @@ if ! git -C "$src" cat-file -e "$revision^{commit}" 2>/dev/null; then
 fi
 git -C "$src" checkout --quiet --detach "$revision"
 git -C "$src" diff --quiet "$revision" --
+if [[ "$(uname -s)" == Darwin ]]; then
+    platform=(-DGGML_METAL=ON -DGGML_METAL_EMBED_LIBRARY=ON -DCMAKE_OSX_SYSROOT="$(xcrun --show-sdk-path)")
+else
+    platform=("-DCMAKE_PROJECT_whisper.cpp_INCLUDE=$PWD/scripts/linux_asr.cmake")
+fi
 cmake -S "$src" -B "$root/whisper-build" -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_INSTALL_PREFIX="$root/whisper-sdk" -DCMAKE_INSTALL_LIBDIR=lib \
     -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DBUILD_SHARED_LIBS=OFF -DWHISPER_BUILD_TESTS=OFF -DWHISPER_BUILD_EXAMPLES=OFF \
-    -DWHISPER_BUILD_SERVER=OFF -DGGML_METAL=OFF -DGGML_NATIVE=OFF -DGGML_OPENMP=OFF -DGGML_BLAS=OFF
+    -DWHISPER_BUILD_SERVER=OFF "${platform[@]}" -DGGML_NATIVE=OFF -DGGML_OPENMP=OFF -DGGML_BLAS=OFF
 cmake --build "$root/whisper-build" --config Release -j 4
 cmake --install "$root/whisper-build" --config Release

@@ -104,12 +104,12 @@ enum FileModel: String, CaseIterable, Sendable {
     }
 
     private var displayName: String {
-        if self == .unified { return "Nemotron Labs Unified ASR (CPU)" }
-        if self == .cohere { return "Cohere Transcribe 2 (CPU)" }
-        if self == .cohereNano { return "Cohere Transcribe 2 Nano (CPU)" }
-        if self == .nemotronEN { return "Nemotron Streaming EN (CPU)" }
-        if self == .nemotronMulti { return "Nemotron 3.5 Streaming Multilingual (CPU)" }
-        if isParakeet { return "Parakeet TDT 0.6B \(rawValue.suffix(2)) (CPU)" }
+        if self == .unified { return "Nemotron Labs Unified ASR" }
+        if self == .cohere { return "Cohere Transcribe 2" }
+        if self == .cohereNano { return "Cohere Transcribe 2 Nano" }
+        if self == .nemotronEN { return "Nemotron Streaming EN" }
+        if self == .nemotronMulti { return "Nemotron 3.5 Streaming Multilingual" }
+        if isParakeet { return "Parakeet TDT 0.6B \(rawValue.suffix(2))" }
         return "Whisper " + rawValue
     }
 

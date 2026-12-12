@@ -22,6 +22,8 @@ struct APIModelResource: Content {
     let supportsLiveStreaming: Bool
     let capabilities: ASRAPICapabilities
     let isDefault: Bool?
+    var device: String?
+    var backend: String?
 
     enum CodingKeys: String, CodingKey {
         case id
@@ -36,6 +38,7 @@ struct APIModelResource: Content {
         case supportsLiveStreaming = "supports_live_streaming"
         case capabilities
         case isDefault = "default"
+        case device, backend
     }
 
     static func tiny(isDefault: Bool) -> Self {

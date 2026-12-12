@@ -27,5 +27,7 @@ enum ASRModelReadiness {
         let mode: Mode
         let availability: Availability
         let resident: Bool?
+        var device: String?
+        var backend: String?
     }
 }

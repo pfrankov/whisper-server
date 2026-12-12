@@ -85,10 +85,31 @@ def check_files(port, transcript):
     print("All five file formats, incremental SSE and invalid requests passed.", flush=True)
 
 
-def check_cpu_models(port):
+def check_backend(port, name, *, live=False):
+    mode = "live" if live else "batch"
+    status = request(port, ENDPOINT + f"/status?model={name}&mode={mode}")
+    assert status["resident"], status
+    backend = status["backend"]
+    if name in (WHISPER, PARAKEET):
+        assert backend in {"metal", "vulkan", "cuda", "cpu"}, status
+        if expected := os.environ.get("WHISPER_EXPECT_NATIVE"):
+            assert backend == expected, status
+    elif name in WINDOW_MODELS:
+        assert backend in {"cuda", "rocm", "mps", "cpu"}, status
+    else:
+        assert backend == "cpu", status
+    assert status["device"] == ("cpu" if backend == "cpu" else "gpu"), status
+    if not live:
+        entry = next(m for m in request(port, "/v1/models")["data"] if m["id"] == name)
+        assert (entry["device"], entry["backend"]) == (status["device"], backend), entry
+    print(f"{name} {mode} backend: {backend}", flush=True)
+
+
+def check_native_models(port):
     for model in (WHISPER, PARAKEET):
         status_path = ENDPOINT + "/status?model=" + model
-        assert request(port, status_path)["resident"] is False
+        inactive = request(port, status_path)
+        assert inactive["resident"] is False and "backend" not in inactive and "device" not in inactive, inactive
         request(port, status_path + "&mode=live", status=400)
         options = {"model": model, "language": "en"}
         if model == WHISPER:
@@ -99,6 +120,7 @@ def check_cpu_models(port):
         assert verbose["segments"] and all(s["end"] >= s["start"] >= 0 for s in verbose["segments"])
         status = request(port, status_path)
         assert status["resident"] and status["availability"] == "local", status
+        check_backend(port, model)
         events = request(port, ENDPOINT, audio=audio, stream="true", mime="text/event-stream", **options)
         assert_transcript(events, check_text, minimum_deltas=1)
         print(f"{model} batch and file SSE passed.", flush=True)
@@ -153,7 +175,8 @@ def check_server(process, port, transcript):
     status = request(port, ENDPOINT + "/status?model=tinyasr")
     assert status["model"] == MODEL and status["mode"] == "batch" and status["availability"] == "local", status
     check_files(port, transcript)
-    check_cpu_models(port)
+    check_backend(port, MODEL)
+    check_native_models(port)
     base = f"http://{HOST}:{port}"
     check_live(base, FIXTURE)
     check_realtime(base, FIXTURE)
@@ -167,6 +190,7 @@ def check_optional(port, name):
     assert status["availability"] == "local" and not status["resident"], status
     options = dict(model=name, audio=FIXTURE.read_bytes(), language="en")
     check_text(request(port, ENDPOINT, **options)["text"])
+    check_backend(port, name)
     events = request(port, ENDPOINT, **options, stream="true", mime="text/event-stream")
     assert_transcript(events, check_text, minimum_deltas=2 if name == "nemotron-labs-unified-asr-0.6b" else 1)
     if name.startswith(COHERE) or name == "nemotron-speech-streaming-en-0.6b":
@@ -188,7 +212,7 @@ def check_optional(port, name):
         print(f"{name} batch and file SSE passed, live mode rejected.", flush=True)
         return
     assert request(port, live)["availability"] == "local"
-    check_live_model(base, FIXTURE, name, "en", ["country"])
+    check_live_model(base, FIXTURE, name, "en", ["country"], on_ready=lambda: check_backend(port, name, live=True))
     check_realtime(base, FIXTURE, model=name, expected_model=name)
     print(f"{name} batch, SSE, native live and Realtime passed.", flush=True)
 

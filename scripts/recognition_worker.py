@@ -1,4 +1,4 @@
-"""One CPU recognizer per isolated file or live session, over a private socket."""
+"""One recognizer per isolated file or live session, over a private socket."""
 import os
 from pathlib import Path
 import struct
@@ -8,6 +8,8 @@ import numpy as np
 
 
 class StreamingRecognizer:
+    backend = "cpu"
+
     def __init__(self, directory, language):
         import sherpa_onnx as asr
 
@@ -49,13 +51,21 @@ class WindowRecognizer:
         from transformers import AutoModelForSpeechSeq2Seq, AutoProcessor, Nemotron3_5AsrForRNNT
 
         torch.set_num_threads(4)
+        device = "cpu"
+        if torch.cuda.is_available():
+            device = "cuda"
+        elif torch.backends.mps.is_available():
+            device = "mps"
         self.cohere = directory.name.startswith("cohere-")
         self.language = language
         self.processor = AutoProcessor.from_pretrained(directory, local_files_only=True)
         engine = AutoModelForSpeechSeq2Seq if self.cohere else Nemotron3_5AsrForRNNT
         self.model = engine.from_pretrained(
             directory, dtype=torch.float32, local_files_only=True, use_safetensors=True
-        ).eval()
+        ).to(device).eval()
+        self.backend = self.model.device.type
+        if self.backend == "cuda" and torch.version.hip:
+            self.backend = "rocm"
         self.pending = []
         self.count = 0
         self.committed = ""
@@ -70,14 +80,14 @@ class WindowRecognizer:
             if self.cohere:
                 language = None if self.language == "auto" else self.language
                 inputs = self.processor.apply_transcription_request(audio, language=language)
-                output = self.model.generate(**inputs)
+                output = self.model.generate(**inputs.to(self.model.device))
                 return self.processor.decode(
-                    output, skip_special_tokens=True, audio_chunk_index=inputs["audio_chunk_index"]
+                    output.cpu(), skip_special_tokens=True, audio_chunk_index=inputs["audio_chunk_index"]
                 )[0].strip()
             inputs = self.processor(audio, sampling_rate=16000, language=self.language, return_tensors="pt")
             # At 80 ms per encoder step, a 30 s window has at most 376 steps.
-            output = self.model.generate(**inputs, max_new_tokens=4096)
-            return self.processor.batch_decode(output.sequences, skip_special_tokens=True)[0].strip()
+            output = self.model.generate(**inputs.to(self.model.device), max_new_tokens=4096)
+            return self.processor.batch_decode(output.sequences.cpu(), skip_special_tokens=True)[0].strip()
 
     def process(self, samples):
         if samples.size:
@@ -112,7 +122,7 @@ def main(name, language, mode="check"):
     recognizer = engine(directory, language)
     if language == "--check":
         return
-    reply("")
+    reply(recognizer.backend)
     while header := sys.stdin.buffer.read(4):
         size, = struct.unpack("<I", header)
         if size % 4 or size > 4 * 16000 * 30:

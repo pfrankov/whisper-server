@@ -2,7 +2,7 @@ import Foundation
 import Vapor
 
 enum FileTranscription {
-    static func register(on app: Application, decoder: TinyASRDecoder, engine: CPURecognition, selected: FileModel) {
+    static func register(on app: Application, decoder: TinyASRDecoder, engine: RecognitionEngine, selected: FileModel) {
         FileTranscriptionRequest.register(on: app) { request, input, lease in
             guard let model = FileModel(id: input.model ?? selected.rawValue) else {
                 throw Abort(.notFound, reason: "The requested model is not available")

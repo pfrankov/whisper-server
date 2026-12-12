@@ -2,6 +2,9 @@ import Foundation
 
 /// A private process owns one recognizer. Files reuse it across independent windows.
 actor RecognitionSession: LiveASRSession {
+    nonisolated let model: FileModel
+    nonisolated let backend: ComputeBackend
+    nonisolated var running: Bool { worker.isRunning }
     private let worker: Process
     private let socket: WorkerSocket
     private var finished = false
@@ -15,7 +18,9 @@ actor RecognitionSession: LiveASRSession {
         return RecognitionRuntime.has(["recognition_worker.py"] + files.map { model.rawValue + "/" + $0 }, in: root)
     }
 
-    private init(worker: Process, socket: WorkerSocket) {
+    private init(worker: Process, socket: WorkerSocket, model: FileModel, backend: ComputeBackend) {
+        self.model = model
+        self.backend = backend
         self.worker = worker
         self.socket = socket
     }
@@ -30,10 +35,21 @@ actor RecognitionSession: LiveASRSession {
         child.arguments = ["-I", root.appendingPathComponent("recognition_worker.py").path,
                            model.rawValue, code ?? "auto", live ? "live" : "file"]
         child.environment = ["PATH": "/usr/bin:/bin", "PYTHONUTF8": "1"]
+        for key in ["CUDA_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES", "LD_LIBRARY_PATH"] {
+            child.environment?[key] = ProcessInfo.processInfo.environment[key]
+        }
         let socket = try await WorkerSocket.launch(child)
-        let session = RecognitionSession(worker: child, socket: socket)
-        guard try await session.receive().isEmpty else { throw Command.Invalid("Recognition worker startup failed.") }
-        return session
+        do {
+            let name = try await receive(from: socket)
+            guard let backend = ComputeBackend(rawValue: name) else {
+                throw Command.Invalid("Unknown worker backend. Run scripts/setup_runtime.py again.")
+            }
+            return RecognitionSession(worker: child, socket: socket, model: model, backend: backend)
+        } catch {
+            socket.cancel()
+            if child.isRunning { child.terminate() }
+            throw error
+        }
     }
 
     deinit {
@@ -41,7 +57,7 @@ actor RecognitionSession: LiveASRSession {
         if worker.isRunning { worker.terminate() }
     }
 
-    private func receive() async throws -> String {
+    private static func receive(from socket: WorkerSocket) async throws -> String {
         let header = try await socket.receive(4)
         let size = Int(header.withUnsafeBytes { $0.loadUnaligned(as: UInt32.self).littleEndian })
         if size == 0 { return "" }
@@ -58,7 +74,7 @@ actor RecognitionSession: LiveASRSession {
         var data = withUnsafeBytes(of: &length) { Data($0) }
         samples.withUnsafeBytes { data.append(contentsOf: $0) }
         try await socket.send(data)
-        return try await receive()
+        return try await Self.receive(from: socket)
     }
 
     func recognize(_ samples: ArraySlice<Float>) async throws -> String {

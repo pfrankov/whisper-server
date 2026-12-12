@@ -2,21 +2,26 @@ import CWhisper
 import Foundation
 
 /// One resident ggml context. The upload lease covers both model loading and decoding.
-actor CPURecognition {
+actor RecognitionEngine {
     private final class Context {
         let model: FileModel
         let pointer: OpaquePointer
+        let backend: ComputeBackend
 
         init(model: FileModel, file: URL) throws {
             self.model = model
+            let selection = ComputeBackend.native
+            backend = selection.backend
             let loaded: OpaquePointer?
             if model.isParakeet {
                 var options = parakeet_context_default_params()
-                options.use_gpu = false
+                options.use_gpu = backend != .cpu
+                options.gpu_device = selection.ordinal
                 loaded = file.path.withCString { parakeet_init_from_file_with_params($0, options) }
             } else {
                 var options = whisper_context_default_params()
-                options.use_gpu = false
+                options.use_gpu = backend != .cpu
+                options.gpu_device = selection.ordinal
                 loaded = file.path.withCString { whisper_init_from_file_with_params($0, options) }
             }
             guard let loaded else { throw Command.Invalid("Could not load \(model.rawValue).") }
@@ -30,6 +35,7 @@ actor CPURecognition {
 
     private var context: Context?
     private var external: (model: FileModel, language: String?, session: RecognitionSession)?
+    private weak var liveSession: RecognitionSession?
     nonisolated let directory: URL
     nonisolated let offline: Bool
     private let threads = Int32(max(1, min(4, ProcessInfo.processInfo.activeProcessorCount)))
@@ -42,9 +48,28 @@ actor CPURecognition {
         parakeet_log_set({ _, _, _ in }, nil)
     }
 
+    func makeLiveSession(model: FileModel, language: String?) async throws -> RecognitionSession {
+        let session = try await RecognitionSession.make(model: model, language: language, live: true)
+        liveSession = session
+        return session
+    }
+
+    func backends(live: Bool = false) -> [FileModel: ComputeBackend] {
+        var result: [FileModel: ComputeBackend] = [.tinyASR: .cpu]
+        if GigaAMTranscriptionService.available { result[.gigaAM] = .cpu }
+        if live {
+            if let session = liveSession, session.running { result[session.model] = session.backend }
+        } else if let context {
+            result[context.model] = context.backend
+        } else if let session = external?.session, session.running {
+            result[session.model] = session.backend
+        }
+        return result
+    }
+
     func prepare(_ model: FileModel, language: String?) async throws {
         if model.usesWorker {
-            guard external?.model != model || external?.language != language else { return }
+            if let external, external.model == model, external.language == language, external.session.running { return }
             context = nil
             external = nil
             external = (model, language, try await RecognitionSession.make(model: model, language: language, live: false))

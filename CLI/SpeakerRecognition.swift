@@ -16,7 +16,7 @@ struct SpeakerRecognition {
 
     let wire: OpenAIAudioWire.Diarized
 
-    static func recognize(_ samples: [Float], model: FileModel, engine: CPURecognition) async throws -> Self {
+    static func recognize(_ samples: [Float], model: FileModel, engine: RecognitionEngine) async throws -> Self {
         guard let root = directory else { throw Command.Invalid("Set up speaker diarization first.") }
         let turns: [Turn] = try await withCheckedThrowingContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {

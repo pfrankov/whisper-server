@@ -3,7 +3,7 @@ import NIOCore
 import Vapor
 
 enum HeadlessServer {
-    static func run(host: String, port: Int, decoder: TinyASRDecoder, engine: CPURecognition, selected: FileModel) async throws {
+    static func run(host: String, port: Int, decoder: TinyASRDecoder, engine: RecognitionEngine, selected: FileModel) async throws {
         if selected == .gigaAM && !GigaAMTranscriptionService.available {
             throw Command.Invalid("Start the GigaAM worker and set GIGAAM_ROOT.")
         }
@@ -44,12 +44,18 @@ enum HeadlessServer {
         return parsed
     }
 
-    private static func register(on app: Application, decoder: TinyASRDecoder, engine: CPURecognition, selected: FileModel) {
+    private static func register(on app: Application, decoder: TinyASRDecoder, engine: RecognitionEngine, selected: FileModel) {
         let id = TinyASRService.id
-        app.get("v1", "models") { _ -> APIModelListResponse in
+        app.get("v1", "models") { _ async -> APIModelListResponse in
+            let active = await engine.backends()
             let models = FileModel.allCases.filter(\.available)
             return APIModelListResponse(
-                object: "list", data: models.map { $0.resource(selected: selected) },
+                object: "list", data: models.map { model in
+                    var item = model.resource(selected: selected)
+                    item.device = active[model]?.device
+                    item.backend = active[model]?.rawValue
+                    return item
+                },
                 defaults: .init(batch: selected.rawValue, fileStream: selected.rawValue, live: id), stream_event_formats: ["openai"]
             )
         }
@@ -67,14 +73,10 @@ enum HeadlessServer {
             }
             do { try model.validate(language: ASRLanguage.normalize(options.language)) }
             catch { throw Abort(.badRequest, reason: error.localizedDescription) }
-            if model == .gigaAM {
-                let ready = GigaAMTranscriptionService.available
-                return .init(model: model.rawValue, mode: mode, availability: ready ? .local : .missing, resident: ready)
-            }
-            let resident = await engine.resident
+            let backend = await engine.backends(live: mode == .live)[model]
             let local = model.asset?.present(in: engine.directory) ?? model.available
             return .init(model: model.rawValue, mode: mode, availability: local ? .local : .missing,
-                         resident: model == .tinyASR || (mode != .live && resident == model))
+                         resident: backend != nil, device: backend?.device, backend: backend?.rawValue)
         }
         let catalog = LiveModelCatalog(defaultModelID: id) { model, language in
             if let name = model, let choice = FileModel(id: name), choice.usesWorker, choice.capabilities.liveAudio {
@@ -84,7 +86,7 @@ enum HeadlessServer {
                 return LiveModel(
                     id: choice.rawValue, heavy: true, downloadsMissingAssets: false,
                     checkAvailability: { choice.available },
-                    createSession: { try await RecognitionSession.make(model: choice, language: code, live: true) }
+                    createSession: { try await engine.makeLiveSession(model: choice, language: code) }
                 )
             }
             if let model, FileModel(id: model) == .gigaAM {

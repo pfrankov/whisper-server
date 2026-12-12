@@ -11,7 +11,7 @@ enum WhisperServerCLI {
         do {
             guard let executable = Bundle.main.executableURL else { throw CocoaError(.fileNoSuchFile) }
             let command = try Command(arguments: arguments, executable: executable.resolvingSymlinksInPath())
-            let engine = CPURecognition(directory: command.models, offline: command.offline)
+            let engine = RecognitionEngine(directory: command.models, offline: command.offline)
             func tinyASR() async throws -> TinyASRDecoder {
                 try await TinyASRService.load(
                     from: command.models, threads: UInt32(max(1, min(4, ProcessInfo.processInfo.activeProcessorCount)))

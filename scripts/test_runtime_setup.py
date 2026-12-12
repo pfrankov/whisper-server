@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from setup_runtime import asset
+from setup_runtime import asset, torch_install
 
 
 class Response(BytesIO):
@@ -14,6 +14,23 @@ class Response(BytesIO):
         super().__init__(data)
         self.status = 206 if offset else 200
         self.headers = {"Content-Range": f"bytes {offset}-5/6"} if offset else {}
+
+
+class TorchSelectionTest(unittest.TestCase):
+    @patch("setup_runtime.sys.platform", "linux")
+    @patch("setup_runtime.platform.machine", return_value="x86_64")
+    def testSelectLocalBuild(self, _):
+        for version, amd, build in [
+            (0, False, "cpu"), (12050, False, "cpu"), (12060, False, "cu126"),
+            (12080, False, "cu128"), (13000, False, "cu128"), (0, True, "rocm7.1"),
+        ]:
+            with patch("setup_runtime.cuda_version", return_value=version), \
+                    patch("setup_runtime.rocm_available", return_value=amd):
+                self.assertEqual(torch_install()[-1], "torch==2.10.0+" + build)
+
+    @patch("setup_runtime.sys.platform", "darwin")
+    def testMacUsesStandardWheel(self):
+        self.assertEqual(torch_install(), ["torch==2.10.0"])
 
 
 class AssetTest(unittest.TestCase):

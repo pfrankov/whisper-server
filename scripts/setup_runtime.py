@@ -1,6 +1,9 @@
 """Stage the optional local recognition runtime and verified model files."""
 import argparse
+import ctypes
 import hashlib
+import os
+import platform
 from pathlib import Path
 import shutil
 import subprocess
@@ -131,6 +134,46 @@ def install_streaming(root, name):
             (Path(temp) / filename).replace(target / filename)
 
 
+def cuda_version():
+    """Probe the visible driver, including device masks and container permissions."""
+    try:
+        driver = ctypes.CDLL("libcuda.so.1")
+        version = ctypes.c_int()
+        count = ctypes.c_int()
+        if (driver.cuInit(0) == 0 and driver.cuDeviceGetCount(ctypes.byref(count)) == 0
+                and count.value > 0 and driver.cuDriverGetVersion(ctypes.byref(version)) == 0):
+            return version.value
+    except (OSError, AttributeError):
+        pass
+    return 0
+
+
+def rocm_available():
+    if not os.access("/dev/kfd", os.R_OK | os.W_OK) or not shutil.which("rocminfo"):
+        return False
+    try:
+        probe = subprocess.run(["rocminfo"], capture_output=True, timeout=10, text=True, check=True)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return any(line.strip().startswith("Name:") and "gfx" in line for line in probe.stdout.splitlines())
+
+
+def torch_install():
+    if sys.platform != "linux":
+        return ["torch==2.10.0"]
+    version = cuda_version()
+    if version >= 12080:
+        build = "cu128"
+    elif version >= 12060:
+        build = "cu126"
+    elif platform.machine() == "x86_64" and rocm_available():
+        build = "rocm7.1"
+    else:
+        build = "cpu"
+    # The local version suffix also upgrades a previously installed CPU wheel.
+    return ["--index-url", f"https://download.pytorch.org/whl/{build}", f"torch==2.10.0+{build}"]
+
+
 def setup(root, speakers, models):
     root.mkdir(exist_ok=True, parents=True)
     env = root / "venv"
@@ -141,8 +184,7 @@ def setup(root, speakers, models):
     if speakers or STREAMING.keys() & set(models):
         requirements.append("sherpa-onnx==2.0.4")
     if TRANSFORMERS.keys() & set(models):
-        index = ["--index-url", "https://download.pytorch.org/whl/cpu"] if sys.platform == "linux" else []
-        subprocess.run(pip + index + ["torch==2.10.0"], check=True, timeout=600)
+        subprocess.run(pip + torch_install(), check=True, timeout=900)
         requirements.append("transformers==5.27.1")
     subprocess.run(pip + requirements, check=True, timeout=300)
     script = root / "recognition_worker.py"

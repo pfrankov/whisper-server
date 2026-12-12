@@ -1,0 +1,27 @@
+# Included in the pinned whisper.cpp project after compiler detection.
+# Swift links the same backend targets CMake actually built.
+set(GGML_CUDA OFF CACHE BOOL "" FORCE)
+set(GGML_VULKAN OFF CACHE BOOL "" FORCE)
+set(backends ggml ggml-cpu)
+find_package(CUDAToolkit 12 QUIET)
+if(CUDAToolkit_FOUND AND CUDAToolkit_NVCC_EXECUTABLE AND TARGET CUDA::cublas AND TARGET CUDA::cudart)
+    set(GGML_CUDA ON CACHE BOOL "" FORCE)
+    set(GGML_CUDA_NO_VMM ON CACHE BOOL "" FORCE)
+    set(GGML_CUDA_NCCL OFF CACHE BOOL "" FORCE)
+    list(APPEND backends ggml-cuda CUDA::cublas CUDA::cudart)
+endif()
+
+find_package(Vulkan QUIET)
+find_package(SPIRV-Headers CONFIG QUIET)
+if(Vulkan_FOUND AND Vulkan_GLSLC_EXECUTABLE AND SPIRV-Headers_FOUND)
+    set(GGML_VULKAN ON CACHE BOOL "" FORCE)
+    list(APPEND backends ggml-vulkan Vulkan::Vulkan)
+endif()
+
+list(APPEND backends ggml-base)
+set(link_inputs "")
+foreach(lib IN LISTS backends)
+    string(APPEND link_inputs "$<TARGET_FILE:${lib}>\n")
+endforeach()
+file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/ggml-link.txt" CONTENT "${link_inputs}")
+message(STATUS "WhisperServer ggml targets: ${backends}")
