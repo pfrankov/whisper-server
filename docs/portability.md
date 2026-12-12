@@ -52,6 +52,7 @@ A service manager can run the same foreground command and stop it with SIGTERM.
 | `tiny-q5_1` | Whisper Tiny | 32 MB | Whisper languages and prompt |
 | `medium-q5_0` | Whisper Medium | 539 MB | Whisper languages and prompt |
 | `large-v3-turbo-q5_0` | Whisper Large v3 Turbo | 574 MB | Whisper languages and prompt |
+| `parakeet-tdt-0.6b-v2` | NVIDIA Parakeet TDT v2 [Q4 conversion](https://huggingface.co/JoaoZaokk/parakeet-tdt-0.6b-v2-ggml) | 350 MB | English only |
 | `parakeet-tdt-0.6b-v3` | Parakeet TDT v3 Q4 | 356 MB | Automatic language detection. Timings cover each recognition window |
 
 `GET /v1/models` lists the available engines. Select a file default with `--model` or override
@@ -67,12 +68,11 @@ Parakeet deliver their file events after inference. Whisper accepts an initial p
 
 Native live audio and [OpenAI Realtime](openai-realtime-transcription.md) use the
 same routes, PCM contracts and shared session limit as the desktop app. The optional
-[GigaAM worker](gigaam.md) adds bilingual file and live transcription. Parakeet v2,
-Nemotron and Cohere remain desktop-only.
+[GigaAM worker](gigaam.md) adds bilingual file and live transcription. Nemotron and Cohere remain desktop-only.
 
 ## Speaker labels
 
-Parakeet v3 can identify speakers locally with the optional sherpa-onnx runtime.
+Parakeet v2 and v3 can identify speakers locally with the optional sherpa-onnx runtime.
 Use Python 3.12 with venv and install it in a trusted directory. Initial setup downloads
 the Reverb v1 segmentation model and the 3D-Speaker embedding model with SHA-256 checks.
 

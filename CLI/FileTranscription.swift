@@ -54,12 +54,12 @@ enum FileTranscription {
             if input.diarize {
                 if input.streaming {
                     return OpenAIAudioWire.stream(request, cleanup: lease.release) { emit in
-                        let result = try await SpeakerRecognition.recognize(samples, engine: engine).wire
+                        let result = try await SpeakerRecognition.recognize(samples, model: model, engine: engine).wire
                         for segment in result.segments { try await emit(.segment(segment)) }
                         return .init(text: result.text, speakerStatus: result.speaker_segments_status)
                     }
                 }
-                let result = try await SpeakerRecognition.recognize(samples, engine: engine)
+                let result = try await SpeakerRecognition.recognize(samples, model: model, engine: engine)
                 return input.format.response(body: try result.render(input.format))
             }
             let language = input.language

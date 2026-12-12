@@ -1,7 +1,5 @@
 import Foundation
-#if os(Linux)
-import FoundationNetworking
-#endif
+import AsyncHTTPClient
 import CWhisper
 import Crypto
 import Vapor
@@ -12,6 +10,7 @@ enum FileModel: String, CaseIterable, Sendable {
     case whisperMedium = "medium-q5_0"
     case whisperTurbo = "large-v3-turbo-q5_0"
     case gigaAM = "gigaam-v4-rnnt"
+    case parakeetV2 = "parakeet-tdt-0.6b-v2"
     case parakeet = "parakeet-tdt-0.6b-v3"
 
     init?(id: String) {
@@ -21,17 +20,20 @@ enum FileModel: String, CaseIterable, Sendable {
         else { self.init(rawValue: id) }
     }
 
+    var isParakeet: Bool { self == .parakeet || self == .parakeetV2 }
+
     var capabilities: ASRAPICapabilities {
         switch self {
         case .tinyASR: return .tiny
         case .gigaAM: return .gigaam(live: true)
-        case .parakeet:
+        case .parakeet, .parakeetV2:
             let speakers = SpeakerRecognition.directory != nil
             let files = ASRAPICapabilities.Format.allCases.filter { speakers || $0 != .diarizedJson }
             return .init(files: files, streams: speakers ? [.text, .json, .diarizedJson] : [.text, .json],
                          output: .final, diarization: speakers ? [.json, .verboseJson, .diarizedJson] : [],
                          streamDiarization: speakers ? [.json, .diarizedJson] : [],
-                         liveAudio: false, languagePolicy: .automatic)
+                         liveAudio: false, languagePolicy: self == .parakeetV2 ? .fixed : .automatic,
+                         languageCodes: self == .parakeetV2 ? ["en"] : nil)
         default: return .whisper
         }
     }
@@ -47,9 +49,9 @@ enum FileModel: String, CaseIterable, Sendable {
             )
         }
         return APIModelResource(
-            id: rawValue, object: "model", ownedBy: self == .parakeet ? "nvidia" : "whisperserver", created: 0,
-            provider: self == .parakeet ? "parakeet" : "whisper",
-            name: self == .parakeet ? "Parakeet TDT 0.6B v3 (CPU)" : "Whisper " + rawValue,
+            id: rawValue, object: "model", ownedBy: isParakeet ? "nvidia" : "whisperserver", created: 0,
+            provider: isParakeet ? "parakeet" : "whisper",
+            name: isParakeet ? "Parakeet TDT 0.6B \(rawValue.suffix(2)) (CPU)" : "Whisper " + rawValue,
             type: "audio.transcription", aliases: self == .parakeet ? ["default", "fluid-default"] : nil,
             supportsStreaming: true, supportsLiveStreaming: false, capabilities: capabilities, isDefault: self == selected
         )
@@ -68,6 +70,10 @@ enum FileModel: String, CaseIterable, Sendable {
         case .gigaAM:
             guard GigaAMTranscriptionService.supportsLanguage(language) else {
                 throw Command.Invalid("GigaAM supports Russian and English.")
+            }
+        case .parakeetV2:
+            guard language == "en" || language.hasPrefix("en-") || language.hasPrefix("en_") else {
+                throw Command.Invalid("Parakeet v2 supports English only.")
             }
         case .parakeet: break // Parakeet v3 detects the language itself.
         default:
@@ -89,6 +95,10 @@ enum FileModel: String, CaseIterable, Sendable {
         case .whisperTurbo:
             return Asset(filename: "ggml-\(rawValue).bin", bytes: 574_041_195,
                          sha: "f3d8dc1fb1ba4700e8f550d84f8c05187d53fea2dfcbdd7988f74b81e401f8ff")
+        case .parakeetV2:
+            return Asset(filename: "ggml-\(rawValue)-q4_0.bin", bytes: 350_355_828,
+                         sha: "177dc926c2b6c14a34c167f740042275a300f0f0f910aa3934bb368ea2089e2b",
+                         source: "JoaoZaokk/parakeet-tdt-0.6b-v2-ggml/resolve/873e1ee9a7e4871e407c77b2f413d8a5e8c0af17")
         case .parakeet:
             return Asset(filename: "ggml-\(rawValue)-q4_0.bin", bytes: 355_615_679,
                          sha: "aa7fe2f5fb47d863ca23e8b1d490632d63a2599f515268b6d6bd656158dad45e",
@@ -119,7 +129,7 @@ enum FileModel: String, CaseIterable, Sendable {
                 hash.update(data: chunk)
             }
             guard count == bytes, hash.finalize().map({ String(format: "%02x", $0) }).joined() == sha else {
-                throw Command.Invalid("Model checksum failed for \(filename).")
+                throw Command.Invalid("Model checksum failed for \(filename) (\(count) of \(bytes) bytes).")
             }
         }
 
@@ -133,32 +143,30 @@ enum FileModel: String, CaseIterable, Sendable {
                 throw Command.Invalid("Missing model \(filename) in offline mode.")
             }
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-            let config = URLSessionConfiguration.ephemeral
-            config.timeoutIntervalForResource = 600
-            let session = URLSession(configuration: config)
-            defer { session.invalidateAndCancel() }
-            let (temporary, response) = try await session.download(from: url, delegate: Limit(bytes))
-            defer { try? FileManager.default.removeItem(at: temporary) }
-            guard (response as? HTTPURLResponse)?.statusCode == 200 else {
-                throw Command.Invalid("Could not download \(filename).")
-            }
-            try verify(temporary)
             let staging = directory.appendingPathComponent(".\(UUID().uuidString).partial")
+            guard FileManager.default.createFile(atPath: staging.path, contents: nil, attributes: [.posixPermissions: 0o600])
+            else { throw Command.Invalid("Cannot create a temporary model file.") }
             defer { try? FileManager.default.removeItem(at: staging) }
-            try FileManager.default.moveItem(at: temporary, to: staging)
+            let response = try await HTTPClient.shared.execute(
+                HTTPClientRequest(url: url.absoluteString), timeout: .seconds(600)
+            )
+            guard response.status == .ok else {
+                throw Command.Invalid("Could not download \(filename) (HTTP \(response.status.code)).")
+            }
+            do {
+                let handle = try FileHandle(forWritingTo: staging)
+                defer { try? handle.close() }
+                var remaining = bytes
+                for try await chunk in response.body {
+                    try Task.checkCancellation()
+                    remaining -= chunk.readableBytes
+                    guard remaining >= 0 else { throw Command.Invalid("Oversized model file: \(filename).") }
+                    try handle.write(contentsOf: Data(chunk.readableBytesView))
+                }
+            }
+            try verify(staging)
             try FileManager.default.moveItem(at: staging, to: file)
             return file
-        }
-
-        private final class Limit: NSObject, URLSessionDownloadDelegate {
-            let cap: Int
-            init(_ cap: Int) { self.cap = cap }
-            func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
-                            didFinishDownloadingTo location: URL) {}
-            func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didWriteData: Int64,
-                            totalBytesWritten: Int64, totalBytesExpectedToWrite: Int64) {
-                if totalBytesWritten > cap || totalBytesExpectedToWrite > cap { downloadTask.cancel() }
-            }
         }
     }
 }

@@ -10,7 +10,7 @@ actor CPURecognition {
         init(model: FileModel, file: URL) throws {
             self.model = model
             let loaded: OpaquePointer?
-            if model == .parakeet {
+            if model.isParakeet {
                 var options = parakeet_context_default_params()
                 options.use_gpu = false
                 loaded = file.path.withCString { parakeet_init_from_file_with_params($0, options) }
@@ -24,7 +24,7 @@ actor CPURecognition {
         }
 
         deinit {
-            if model == .parakeet { parakeet_free(pointer) } else { whisper_free(pointer) }
+            if model.isParakeet { parakeet_free(pointer) } else { whisper_free(pointer) }
         }
     }
 
@@ -75,7 +75,7 @@ actor CPURecognition {
         let pointer = context.pointer
         let rate = Int(AudioFileLimits.targetRate)
         var segments = [WhisperSubtitleFormatter.TranscriptionSegment]()
-        if model == .parakeet {
+        if model.isParakeet {
             var params = parakeet_full_default_params(PARAKEET_SAMPLING_GREEDY)
             params.no_context = true
             params.n_threads = threads

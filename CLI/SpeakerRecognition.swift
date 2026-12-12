@@ -21,7 +21,7 @@ struct SpeakerRecognition {
 
     let wire: OpenAIAudioWire.Diarized
 
-    static func recognize(_ samples: [Float], engine: CPURecognition) async throws -> Self {
+    static func recognize(_ samples: [Float], model: FileModel, engine: CPURecognition) async throws -> Self {
         guard let root = directory else { throw Command.Invalid("Set up speaker diarization first.") }
         let turns: [Turn] = try await withCheckedThrowingContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
@@ -55,7 +55,7 @@ struct SpeakerRecognition {
             guard end - start >= 320 else { continue }
             previousEnd = end
             let parts = try await engine.recognize(
-                Array(samples[start..<end]), model: .parakeet, language: nil, prompt: nil
+                Array(samples[start..<end]), model: model, language: nil, prompt: nil
             )
             let text = parts.map(\.text).joined(separator: " ")
             guard !text.isEmpty else { continue }

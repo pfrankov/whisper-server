@@ -23,7 +23,8 @@ struct Command {
       whisper-server transcribe FILE [--language CODE] [--prompt TEXT] [--format FORMAT] [OPTIONS]
 
     Options:
-      --model ID          tinyasr (default), tiny-q5_1, medium-q5_0, large-v3-turbo-q5_0, parakeet-tdt-0.6b-v3
+      --model ID          tinyasr (default), tiny-q5_1, medium-q5_0, large-v3-turbo-q5_0,
+                          parakeet-tdt-0.6b-v2, parakeet-tdt-0.6b-v3 or gigaam-v4-rnnt
       --models DIRECTORY  Local model cache
       --offline           Never download missing weights
       --format FORMAT     text (default), json, verbose_json, srt, vtt or diarized_json

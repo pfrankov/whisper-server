@@ -136,7 +136,7 @@ def check_server(process, port, transcript):
         raise TimeoutError("Server did not start listening")
 
     entries = {item["id"]: item for item in catalog["data"]}
-    assert set(entries) == {MODEL, WHISPER, "medium-q5_0", "large-v3-turbo-q5_0", PARAKEET}, entries.keys()
+    assert set(entries) == {MODEL, WHISPER, "medium-q5_0", "large-v3-turbo-q5_0", "parakeet-tdt-0.6b-v2", PARAKEET}, entries.keys()
     assert [name for name, item in entries.items() if item["supports_live_streaming"]] == [MODEL]
     model = entries[MODEL]
     assert model["id"] == MODEL and "tinyasr" in model["aliases"], model

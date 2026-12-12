@@ -6,6 +6,7 @@ let package = Package(
     platforms: [.macOS(.v27)],
     products: [.executable(name: "whisper-server", targets: ["WhisperServerCLI"])],
     dependencies: [
+        .package(url: "https://github.com/swift-server/async-http-client.git", exact: "1.26.1"),
         .package(url: "https://github.com/vapor/vapor.git", exact: "4.115.0"),
         .package(url: "https://github.com/apple/swift-nio.git", exact: "2.103.0"),
         .package(url: "https://github.com/apple/swift-crypto.git", exact: "3.15.1")
@@ -17,6 +18,7 @@ let package = Package(
             name: "WhisperServerCLI",
             dependencies: [
                 "TinyASR", "CWhisper",
+                .product(name: "AsyncHTTPClient", package: "async-http-client"),
                 .product(name: "Vapor", package: "vapor"),
                 .product(name: "NIOCore", package: "swift-nio"),
                 .product(name: "NIOHTTP1", package: "swift-nio"),

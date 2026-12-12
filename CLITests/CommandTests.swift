@@ -49,6 +49,14 @@ extension CommandTests {
         XCTAssertThrowsError(try Command(arguments: ["transcribe", "a.mp3", "--prompt", "x"], executable: executable))
     }
 
+    func testParakeetLanguages() throws {
+        for language in ["en", "en-us", "auto"] {
+            XCTAssertNoThrow(try FileModel.parakeetV2.validate(language: language))
+        }
+        XCTAssertThrowsError(try FileModel.parakeetV2.validate(language: "ru"))
+        XCTAssertNoThrow(try FileModel.parakeet.validate(language: "ru"))
+    }
+
     func testSpeechWindowsKeepContextAndBoundContinuousAudio() {
         let rate = 16_000
         var pcm = [Float](repeating: 0.1, count: 25 * rate)
