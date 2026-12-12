@@ -2,68 +2,7 @@ import Foundation
 import Vapor
 import FluidAudio
 
-/// The same upload contract drives model discovery and request validation.
-struct ASRAPICapabilities: Content {
-    typealias Format = WhisperSubtitleFormatter.ResponseFormat
-    enum StreamOutput: String, Codable { case final, incremental }
-    enum LanguagePolicy: String, Codable { case fixed, automatic, selectable }
-
-    let fileFormats: [String]
-    let streamFormats: [String]
-    let streamOutput: StreamOutput
-    let diarizationFormats: [String]
-    let streamDiarizationFormats: [String]
-    let streamOutputWithDiarization: StreamOutput?
-    let languagePolicy: LanguagePolicy
-    let languageCodes: [String]?
-    let allowsPrompt: Bool
-    let liveAudio: Bool
-
-    enum CodingKeys: String, CodingKey {
-        case fileFormats = "file_formats"
-        case streamFormats = "stream_formats"
-        case streamOutput = "stream_output"
-        case diarizationFormats = "diarization_formats"
-        case streamDiarizationFormats = "stream_diarization_formats"
-        case streamOutputWithDiarization = "stream_output_with_diarization"
-        case languagePolicy = "language_policy"
-        case languageCodes = "language_codes"
-        case allowsPrompt = "allows_prompt"
-        case liveAudio = "live_audio"
-    }
-
-    private init(
-        files: [Format], streams: [Format], output: StreamOutput,
-        diarization: [Format] = [], streamDiarization: [Format] = [],
-        allowsPrompt: Bool = false, liveAudio: Bool,
-        languagePolicy: LanguagePolicy = .selectable, languageCodes: [String]? = nil
-    ) {
-        self.fileFormats = files.map(\.rawValue)
-        self.streamFormats = streams.map(\.rawValue)
-        self.streamOutput = output
-        self.diarizationFormats = diarization.map(\.rawValue)
-        self.streamDiarizationFormats = streamDiarization.map(\.rawValue)
-        self.streamOutputWithDiarization = streamDiarization.isEmpty ? nil : .final
-        self.languagePolicy = languagePolicy
-        self.languageCodes = languageCodes
-        self.allowsPrompt = allowsPrompt
-        self.liveAudio = liveAudio
-    }
-
-    private static let textAndJSON: [Format] = [.text, .json]
-    private static let withoutDiarization = Format.allCases.filter { $0 != .diarizedJson }
-    static let whisper = Self(
-        files: withoutDiarization, streams: textAndJSON, output: .final,
-        allowsPrompt: true, liveAudio: false
-    )
-    static let tiny = Self(
-        files: withoutDiarization, streams: textAndJSON, output: .incremental, liveAudio: true,
-        languageCodes: ["en", "ru", "uk"]
-    )
-    static func gigaam(live: Bool) -> Self {
-        Self(files: textAndJSON, streams: textAndJSON, output: .incremental, liveAudio: live,
-             languagePolicy: .automatic, languageCodes: ["en", "ru"])
-    }
+extension ASRAPICapabilities {
     static func fluid(_ model: FluidTranscriptionService.ModelDescriptor) -> Self {
         let cohere = model.cohereModel != nil
         let fixedEnglish = model.parakeetVersion == .v2
@@ -95,22 +34,6 @@ struct ASRAPICapabilities: Content {
             } catch {
                 throw Abort(.badRequest, reason: "Unsupported Cohere transcription language.")
             }
-        }
-    }
-
-    func validate(
-        format: Format, stream: Bool, diarize: Bool, prompt: String?
-    ) throws {
-        let formats = stream ? streamFormats : fileFormats
-        guard formats.contains(format.rawValue) else {
-            throw Abort(.badRequest, reason: "Unsupported response_format for this model and mode; allowed: " + formats.joined(separator: ", "))
-        }
-        let speakerFormats = stream ? streamDiarizationFormats : diarizationFormats
-        guard !diarize || speakerFormats.contains(format.rawValue) else {
-            throw Abort(.badRequest, reason: "diarize=true is not supported for this model, mode or response_format")
-        }
-        guard allowsPrompt || prompt?.isEmpty != false else {
-            throw Abort(.badRequest, reason: "prompt is not supported for this model")
         }
     }
 }
@@ -236,68 +159,6 @@ final class VaporServer {
         }
     }
 
-    /// REST response model for GET /v1/models
-    private struct APIModelListResponse: Content {
-        let object: String
-        let data: [APIModelResource]
-        let defaults: ASRModelReadiness.Defaults
-        let stream_event_formats: [String]
-    }
-
-    /// Individual model descriptor for API responses
-    private struct APIModelResource: Content {
-        let id: String
-        let object: String
-        let ownedBy: String
-        let created: Int
-        let provider: String
-        let name: String
-        let type: String
-        let aliases: [String]?
-        let supportsStreaming: Bool
-        let supportsLiveStreaming: Bool
-        let capabilities: ASRAPICapabilities
-        let isDefault: Bool?
-
-        enum CodingKeys: String, CodingKey {
-            case id
-            case object
-            case ownedBy = "owned_by"
-            case created
-            case provider
-            case name
-            case type
-            case aliases
-            case supportsStreaming = "supports_streaming"
-            case supportsLiveStreaming = "supports_live_streaming"
-            case capabilities
-            case isDefault = "default"
-        }
-    }
-
-    /// Parses response format string, returning json as default when nil
-    /// - Throws: Abort(.badRequest) for unsupported formats provided by the client
-    private func parseResponseFormat(_ raw: String?) throws -> WhisperSubtitleFormatter.ResponseFormat {
-        guard let raw else { return .json }
-        if let format = WhisperSubtitleFormatter.ResponseFormat(
-            rawValue: raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        ) {
-            return format
-        }
-        throw Abort(.badRequest, reason: "Unsupported response_format '\(raw)'")
-    }
-
-    /// Maps response format to content-type when not using SSE
-    private func contentType(for format: WhisperSubtitleFormatter.ResponseFormat) -> String {
-        switch format {
-        case .json, .diarizedJson: return "application/json"
-        case .text: return "text/plain; charset=utf-8"
-        case .srt: return "application/x-subrip"
-        case .vtt: return "text/vtt"
-        case .verboseJson: return "application/json"
-        }
-    }
-
     private func serializeSpeakerSegments(_ segments: [FluidTranscriptionService.SpeakerSegment]) -> [[String: Any]] {
         segments.map { segment in
             [
@@ -322,40 +183,6 @@ final class VaporServer {
         return payload
     }
 
-    private func verboseJSON(
-        for result: FluidTranscriptionService.TranscriptionResult,
-        includeDiarization: Bool
-    ) -> String? {
-        let segmentDicts: [[String: Any]] = result.segments.enumerated().compactMap { index, segment in
-            let trimmedText = segment.text.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmedText.isEmpty else { return nil }
-            return [
-                "id": index,
-                "start": segment.startTime,
-                "end": segment.endTime,
-                "text": trimmedText
-            ]
-        }
-
-        var payload = fluidJSONPayload(result, includeDiarization: includeDiarization)
-        payload["segments"] = segmentDicts
-        payload["duration"] = result.duration
-        payload["task"] = "transcribe"
-
-        guard JSONSerialization.isValidJSONObject(payload),
-              let data = try? JSONSerialization.data(withJSONObject: payload, options: .prettyPrinted),
-              let json = String(data: data, encoding: .utf8) else {
-            return nil
-        }
-        return json
-    }
-
-    /// Encodes a JSON object to String (UTF-8). Returns nil on failure.
-    private func jsonString(_ object: Any) -> String? {
-        guard JSONSerialization.isValidJSONObject(object) else { return nil }
-        return (try? JSONSerialization.data(withJSONObject: object)).flatMap { String(data: $0, encoding: .utf8) }
-    }
-
     /// Ensures the requested Whisper model is available and resets the context if needed
     private func prepareWhisperModelForRequest(_ requestedModelID: String?) async throws -> (binPath: URL, encoderDir: URL) {
         let paths = try await modelManager.prepareModelForUse(modelID: requestedModelID)
@@ -371,43 +198,6 @@ final class VaporServer {
         return paths
     }
 
-    private func tinyASRBatch(
-        upload: URL, language: TinyASRDecoder.Language, format: WhisperSubtitleFormatter.ResponseFormat
-    ) async throws -> Response {
-        let progress = ProgressTracker(modelName: TinyASRService.name)
-        var segments: [WhisperSubtitleFormatter.TranscriptionSegment] = []
-        let duration = try await TinyASRService.transcribe(at: upload, language: language) { piece in
-            segments.append(.init(startTime: piece.start, endTime: piece.end, text: piece.text))
-        }
-        progress.markComplete()
-        let transcript = segments.map(\.text).joined(separator: " ")
-        let output: String
-        switch format {
-        case .text: output = transcript
-        case .srt: output = WhisperTranscriptionService.formatAsSRT(segments: segments)
-        case .vtt: output = WhisperTranscriptionService.formatAsVTT(segments: segments)
-        case .diarizedJson:
-            throw Abort(.badRequest, reason: "TinyASR does not support diarization")
-        case .json, .verboseJson:
-            let result = FluidTranscriptionService.TranscriptionResult(
-                text: transcript, segments: segments, duration: duration, speakerSegments: []
-            )
-            let encoded = format == .json
-                ? jsonString(["text": transcript]) : verboseJSON(for: result, includeDiarization: false)
-            guard let encoded else { throw Abort(.internalServerError, reason: "Could not encode TinyASR output") }
-            output = encoded
-        }
-        var headers = HTTPHeaders()
-        headers.add(name: "Content-Type", value: contentType(for: format))
-        return Response(status: .ok, headers: headers, body: .init(string: output))
-    }
-
-    private func fileResponse(_ format: WhisperSubtitleFormatter.ResponseFormat, body: String) -> Response {
-        var headers = HTTPHeaders()
-        headers.replaceOrAdd(name: "Content-Type", value: contentType(for: format))
-        return Response(status: .ok, headers: headers, body: .init(string: body))
-    }
-
     private func fluidFileResponse(
         _ result: FluidTranscriptionService.TranscriptionResult, format: ASRAPICapabilities.Format, diarize: Bool
     ) throws -> Response {
@@ -416,13 +206,17 @@ final class VaporServer {
         case .text: body = result.text
         case .srt: body = WhisperSubtitleFormatter.formatAsSRT(segments: result.segments)
         case .vtt: body = WhisperSubtitleFormatter.formatAsVTT(segments: result.segments)
-        case .json: body = jsonString(fluidJSONPayload(result, includeDiarization: diarize))
-        case .verboseJson: body = verboseJSON(for: result, includeDiarization: diarize)
+        case .json: body = OpenAIAudioWire.jsonString(fluidJSONPayload(result, includeDiarization: diarize))
+        case .verboseJson:
+            body = OpenAIAudioWire.verboseJSON(
+                payload: fluidJSONPayload(result, includeDiarization: diarize),
+                segments: result.segments, duration: result.duration
+            )
         case .diarizedJson:
             body = String(decoding: try JSONEncoder().encode(OpenAIAudioWire.diarized(result)), as: UTF8.self)
         }
         guard let body else { throw Abort(.internalServerError, reason: "Could not encode transcription") }
-        return fileResponse(format, body: body)
+        return format.response(body: body)
     }
 
     /// The file is already complete; this does not imply a streaming input encoder.
@@ -545,14 +339,7 @@ final class VaporServer {
                 )
             }
 
-            let tinyASR = APIModelResource(
-                id: TinyASRService.id, object: "model", ownedBy: "tinyasr", created: 0,
-                provider: ModelManager.Provider.tinyasr.rawValue, name: TinyASRService.name,
-                type: "audio.transcription", aliases: [TinyASRService.alias], supportsStreaming: true,
-                supportsLiveStreaming: true,
-                capabilities: .tiny,
-                isDefault: currentProvider == .tinyasr
-            )
+            let tinyASR = APIModelResource.tiny(isDefault: currentProvider == .tinyasr)
             var models = whisperModels + fluidModels + [tinyASR]
             if let installation = GigaAMTranscriptionService.Installation.find() {
                 models.append(APIModelResource(
@@ -580,64 +367,11 @@ final class VaporServer {
         ASRLiveRoute.register(on: app, catalog: MacLiveASR.catalog, sessions: MacLiveASR.sessions)
         OpenAIRealtimeTranscription.register(on: app, catalog: MacLiveASR.catalog, sessions: MacLiveASR.sessions)
 
-        app.on(.POST, "v1", "audio", "transcriptions", body: .stream) { [self] req async throws -> Response in
-            guard let lease = fileSlot.acquire() else {
-                throw Abort(.tooManyRequests, reason: "Another file transcription is in progress")
-            }
-            defer { withExtendedLifetime(lease) {} }
-            try Task.checkCancellation()
-            struct TranscriptionRequest: Decodable {
-                var file: File
-                var language: String?
-                var prompt: String?
-                var response_format: String?
-                var stream: Bool?
-                var model: String? // Extension: when omitted, use the app's selected model.
-                var diarize: Bool?
-                var temperature: Double?
-                var chunking_strategy: String?
-                // MultipartKit decodes OpenAI's name[]=value parts under the base name.
-                var timestamp_granularities: [String]?
-                var include: [String]?
-                var keywords: [String]?
-                var languages: [String]?
-                var known_speaker_names: [String]?
-                var known_speaker_references: [String]?
-            }
-
-            let input = try await BoundedMultipartUpload.decode(TranscriptionRequest.self, from: req)
-            guard input.file.data.readableBytes > 0 else {
-                throw Abort(.badRequest, reason: "The uploaded file is empty")
-            }
-            let format = try parseResponseFormat(input.response_format)
-            let streaming = input.stream == true
-            let diarize = format == .diarizedJson || input.diarize == true
-            let language = ASRLanguage.normalize(input.language)
-            let explicitModel = input.model?.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard explicitModel?.isEmpty != true else {
-                throw Abort(.badRequest, reason: "model must not be blank; omit it to use the selected model")
-            }
-            guard input.temperature == nil || input.temperature == 0 else {
-                throw Abort(.badRequest, reason: "Only temperature=0 is supported")
-            }
-            guard input.chunking_strategy == nil || input.chunking_strategy == "auto" else {
-                throw Abort(.badRequest, reason: "Only chunking_strategy=auto is supported")
-            }
-            if let granularities = input.timestamp_granularities, !granularities.isEmpty {
-                guard !streaming, format == .verboseJson, granularities == ["segment"] else {
-                    throw Abort(.badRequest, reason: "Only segment timestamps in non-streaming verbose_json are supported")
-                }
-            }
-            let unsupported: [(String, [String]?)] = [
-                ("include", input.include), ("keywords", input.keywords),
-                ("languages", input.languages),
-                ("known_speaker_names", input.known_speaker_names),
-                ("known_speaker_references", input.known_speaker_references)
-            ]
-            if let (name, _) = unsupported.first(where: { $0.1?.isEmpty == false }) {
-                throw Abort(.badRequest, reason: "\(name) is not supported by this server")
-            }
-
+        FileTranscriptionRequest.register(on: app, fileSlot: fileSlot) { [self] req, input, lease in
+            let format = input.format
+            let streaming = input.streaming
+            let diarize = input.diarize
+            let language = input.language
             let ext = URL(fileURLWithPath: input.file.filename).pathExtension
             let allowed = !ext.isEmpty && ext.utf8.count <= 12 && ext.utf8.allSatisfy {
                 (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0)
@@ -647,7 +381,7 @@ final class VaporServer {
             lease.addCleanup { try? FileManager.default.removeItem(at: upload) }
             try Task.checkCancellation()
 
-            guard let model = explicitModel ?? ASRModelReadiness.defaults(for: modelManager).batch else {
+            guard let model = input.model ?? ASRModelReadiness.defaults(for: modelManager).batch else {
                 throw Abort(.badRequest, reason: "No default model is configured; supply model")
             }
             if model.caseInsensitiveCompare(GigaAMTranscriptionService.modelID) == .orderedSame {
@@ -674,10 +408,10 @@ final class VaporServer {
                 }
                 do {
                     let text = try await GigaAMTranscriptionService.transcribe(upload, installation: installation)
-                    guard let body = format == .json ? jsonString(["text": text]) : text else {
+                    guard let body = format == .json ? OpenAIAudioWire.jsonString(["text": text]) : text else {
                         throw Abort(.internalServerError, reason: "Could not encode transcription")
                     }
-                    return fileResponse(format, body: body)
+                    return format.response(body: body)
                 } catch GigaAMTranscriptionService.Failure.invalidAudio {
                     throw Abort(.badRequest, reason: "GigaAM requires valid audio up to 10 minutes long.")
                 } catch GigaAMTranscriptionService.Failure.workerUnavailable {
@@ -686,30 +420,13 @@ final class VaporServer {
             }
 
             if TinyASRService.matches(model) {
-                guard let parsed = TinyASRDecoder.Language.parse(language) else {
-                    throw Abort(.badRequest, reason: "TinyASR supports English, Russian and Ukrainian")
-                }
-                try ASRAPICapabilities.tiny.validate(
-                    format: format, stream: streaming, diarize: diarize, prompt: input.prompt
-                )
+                let parsed = try input.tinyASRLanguage()
                 try await req.fileio.writeFile(input.file.data, at: upload.path)
-                if streaming {
-                    return OpenAIAudioWire.stream(req, cleanup: lease.release) { emit in
-                        let progress = ProgressTracker(modelName: TinyASRService.name)
-                        var text = ""
-                        _ = try await TinyASRService.transcribe(at: upload, language: parsed) { piece in
-                            let delta = text.isEmpty ? piece.text : " " + piece.text
-                            try await emit(.delta(delta))
-                            text.append(delta)
-                        }
-                        progress.markComplete()
-                        return .init(text: text)
-                    }
-                }
-                do {
-                    return try await tinyASRBatch(upload: upload, language: parsed, format: format)
-                } catch TinyASRDecoder.Failure.invalidAudio {
-                    throw Abort(.badRequest, reason: "TinyASR requires a valid audio file")
+                return try await input.tinyASRResponse(req, lease: lease) { emit in
+                    let progress = ProgressTracker(modelName: TinyASRService.name)
+                    let duration = try await TinyASRService.transcribe(at: upload, language: parsed, emit: emit)
+                    progress.markComplete()
+                    return duration
                 }
             }
 
@@ -752,18 +469,18 @@ final class VaporServer {
                 guard let result = WhisperTranscriptionService.transcribeAudio(
                     at: upload, language: language, prompt: input.prompt, modelPaths: paths, modelName: whisper.name
                 ) else { throw Abort(.internalServerError, reason: "Transcription failed") }
-                guard let body = format == .json ? jsonString(["text": result]) : result else {
+                guard let body = format == .json ? OpenAIAudioWire.jsonString(["text": result]) : result else {
                     throw Abort(.internalServerError, reason: "Could not encode transcription")
                 }
-                return fileResponse(format, body: body)
+                return format.response(body: body)
             case .srt, .vtt, .verboseJson:
                 guard let segments = WhisperTranscriptionService.transcribeAudioWithTimestamps(
                     at: upload, language: language, prompt: input.prompt, modelPaths: paths, modelName: whisper.name
                 ) else { throw Abort(.internalServerError, reason: "Transcription failed") }
                 switch format {
-                case .srt: return fileResponse(format, body: WhisperSubtitleFormatter.formatAsSRT(segments: segments))
-                case .vtt: return fileResponse(format, body: WhisperSubtitleFormatter.formatAsVTT(segments: segments))
-                default: return fileResponse(format, body: WhisperSubtitleFormatter.formatAsVerboseJSON(segments: segments))
+                case .srt: return format.response(body: WhisperSubtitleFormatter.formatAsSRT(segments: segments))
+                case .vtt: return format.response(body: WhisperSubtitleFormatter.formatAsVTT(segments: segments))
+                default: return format.response(body: WhisperSubtitleFormatter.formatAsVerboseJSON(segments: segments))
                 }
             case .diarizedJson:
                 throw Abort(.badRequest, reason: "The selected model does not support diarization")

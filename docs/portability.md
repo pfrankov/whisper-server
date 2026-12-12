@@ -1,24 +1,61 @@
-# Preparing for Ubuntu and Windows
+# Headless WhisperServer
 
-WhisperServer still ships only on macOS. The portable tests do not build a
-Linux/Windows app, load model weights, or establish which engines will ship there.
+The SwiftPM executable runs in the foreground on Linux and macOS without a window server,
+Keychain, an application bundle or a logged-in desktop user. The macOS GUI remains an Xcode target.
+Windows is not a tested target.
 
-| Layer | Reuse on another OS | What needs an adapter |
-|---|---|---|
-| `ASRCore/` | OpenAI file event encoding, subtitle formatting, speaker labels, PCM resampling, session admission, recognition lifecycle and its tests | A recognizer that implements `LiveASRSession`; no Apple or model SDK import in the core |
-| HTTP and WebSocket (`WhisperServer/Transport/` and `VaporServer.swift`) | JSON Schemas, authentication expectations, native and OpenAI transcriptions protocols, SDK and paced audio checks | Choose a server entry point and credential storage. Live routes take a `LiveModelCatalog` and share one admission limit |
-| Recognition | Model discovery interface, audio and transcript contract, client expectations | `MacLiveASR` supplies the macOS engines. Replace only unavailable backends; do not advertise models or capabilities without verifying them |
-| Desktop and system integration | Behavior that clients observe from the API | Menu bar, launch-at-login, Keychain, app lifecycle, AVFoundation, native model packaging/signing |
+## Run from source
 
-The first headless port should compose the live routes with a new backend registry;
-keep the same contract tests and fixtures. Batch recognition, readiness/status and
-desktop settings still have macOS dependencies in the app target. Split those at
-their existing call sites as real replacements are added, rather than adding
-conditional compilation to the API contract or stubbing unavailable models.
+Use Swift 6.4 with a native C toolchain, Git, Python 3.9+ and rustup with Rust 1.91.1.
+On macOS use Apple Silicon and macOS 27 or later. Select the full Xcode installation
+for XCTest. The Linux CI job uses Ubuntu 26.04 on x86-64.
 
-Run `swift test --package-path ASRCore` on any machine with the supported Swift
-toolchain. The Ubuntu CI job checks the core and schemas; macOS CI still builds the
-app and checks actual recognition, model timing, native WebSocket and SDK clients.
+```sh
+rustup toolchain install 1.91.1 --profile minimal
+./scripts/build_headless.sh
+.build/headless/whisper-server --help
+.build/headless/whisper-server transcribe jfk.wav --language en
+.build/headless/whisper-server serve --host 127.0.0.1 --port 12017
+```
+
+The build produces `.build/headless/whisper-server` and an adjacent `TinyASRModels/` directory.
+Keep them together on the same platform with the Swift runtime installed, or pass
+`--models /absolute/path/to/TinyASRModels` to either command. The directory must contain
+`en-ru-uk.tzf` and `silero_vad.onnx`. Set `TINYASR_ASSETS_DIR` at build time to stage an
+existing copy. Runtime verifies both files before serving, never downloads models, and
+exits with a nonzero status on invalid assets or a bind failure.
+See [distribution notes](distribution-licensing.md) before redistributing the binary.
+
+The default bind address is loopback. For LAN access set `WHISPER_API_KEY` in the
+service environment and pass `serve --host 0.0.0.0`. Remote clients then need an
+`Authorization: Bearer …` header. Without the variable, requests are unauthenticated.
+Loopback bypasses authentication, including requests forwarded by a local proxy.
+Use a trusted network or terminate TLS and enforce authentication at the proxy.
+A service manager can run the same foreground command and stop it with SIGTERM.
+
+## Current API
+
+* `GET /v1/models` and `GET /v1/audio/transcriptions/status` describe the loaded CPU model.
+  The canonical ID is `tinyasr-en-ru-uk`, with alias `tinyasr`.
+* `POST /v1/audio/transcriptions` accepts PCM16 RIFF/WAV, mono or stereo, 8–48 kHz.
+  The multipart body is limited to 128 MiB and decoded audio to two hours. Use
+  `language=en`, `ru`, `uk` or `auto`. File formats are JSON, text, SRT, VTT and verbose JSON.
+  For incremental SSE set `stream=true` with JSON or text.
+* Native live audio and [OpenAI Realtime](openai-realtime-transcription.md) use the
+  same routes, PCM contracts and shared session limit as the desktop app.
+* The CLI does not load whisper.cpp, FluidAudio or GigaAM. It does not offer diarization.
+
+## Checks and boundaries
+
+Run `./scripts/build_headless.sh --test` for a debug build, Swift unit tests, real CPU
+recognition and an HTTP/WebSocket smoke test on a temporary loopback port. The smoke
+test runs from a different directory with the display variables unset and verifies shutdown.
+The separate `swift test --package-path ASRCore` suite needs no model files.
+
+SwiftPM and Xcode compile the same sources from `ASRCore/Sources`, `WhisperServer/Transport`
+and `WhisperServer/Engines`. The two entry points supply their own model registry, audio
+input and credential source. Keep SwiftPM network dependencies aligned with the Xcode lockfile.
+The CLI stages a native Rust static library. The desktop app uses its existing XCFramework.
 
 ## Local macOS QA without duplicating models
 

@@ -1,15 +1,11 @@
 import Foundation
 
-/// Simple fixed 3:2 polyphase FIR. The two phases sample the same low-pass
-/// kernel at integer and half-integer input positions. Delay each output by
-/// up to 24 samples (1 ms) to use genuine lookahead across packet boundaries.
-struct PCM24kTo16kResampler {
-    private static let radius = 24
-    private static let phases: [[Float]] = (0 ... 1).map { phase in
-        let radius = PCM24kTo16kResampler.radius
-        let cutoff = 0.32 // Below the 16 kHz output Nyquist, normalized to 24 kHz input.
+/// Unit-gain Hann-windowed low-pass kernel shared by realtime and file resampling.
+/// Both phase and cutoff are expressed in input sample units.
+enum PCMResamplingFilter {
+    static func coefficients(radius: Int, phase: Double, cutoff: Double) -> [Float] {
         let coefficients = (-radius ... radius).map { offset -> Double in
-            let t = Double(offset) - Double(phase) / 2
+            let t = Double(offset) - phase
             guard abs(t) < Double(radius) else { return 0 }
             let omega = 2 * Double.pi * cutoff * t
             let lowpass = t == 0 ? 2 * cutoff : sin(omega) / (Double.pi * t)
@@ -18,6 +14,18 @@ struct PCM24kTo16kResampler {
         }
         let gain = coefficients.reduce(0, +)
         return coefficients.map { Float($0 / gain) }
+    }
+}
+
+/// Simple fixed 3:2 polyphase FIR. The two phases sample the same low-pass
+/// kernel at integer and half-integer input positions. Delay each output by
+/// up to 24 samples (1 ms) to use genuine lookahead across packet boundaries.
+struct PCM24kTo16kResampler {
+    private static let radius = 24
+    private static let phases: [[Float]] = (0 ... 1).map { phase in
+        let radius = PCM24kTo16kResampler.radius
+        let cutoff = 0.32 // Below the 16 kHz output Nyquist, normalized to 24 kHz input.
+        return PCMResamplingFilter.coefficients(radius: radius, phase: Double(phase) / 2, cutoff: cutoff)
     }
 
     private var input: [Float] = []

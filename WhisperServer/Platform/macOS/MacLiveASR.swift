@@ -54,7 +54,7 @@ enum MacLiveASR {
         func createSession() async throws -> any LiveASRSession {
             switch self {
             case .tiny(let language):
-                return TinySession(try await TinyASRService.liveSession(language: language))
+                return TinyASRLiveSession(try await TinyASRService.liveSession(language: language))
             case .nemotron(_, let variant, let language):
                 return try await NemotronTranscriptionService.withCacheAccess(variant) {
                     if !available {
@@ -75,14 +75,6 @@ enum MacLiveASR {
                 return try await CohereLiveSession.make(language: language)
             }
         }
-    }
-
-    private actor TinySession: LiveASRSession {
-        let session: TinyASRDecoder.LiveSession
-        init(_ session: TinyASRDecoder.LiveSession) { self.session = session }
-        func push(_ samples: [Float]) throws -> LiveASRUpdate { .tinyEvents(try session.push(samples)) }
-        func finish() throws -> LiveASRUpdate { .tinyEvents(try session.finish()) }
-        func close() {}
     }
 
     private static func select(model rawModel: String?, language rawLanguage: String?) throws -> Selection {

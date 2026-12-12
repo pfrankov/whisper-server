@@ -1,0 +1,44 @@
+// swift-tools-version: 6.4
+import PackageDescription
+
+let package = Package(
+    name: "WhisperServer",
+    platforms: [.macOS(.v27)],
+    products: [.executable(name: "whisper-server", targets: ["WhisperServerCLI"])],
+    dependencies: [
+        .package(url: "https://github.com/vapor/vapor.git", exact: "4.115.0"),
+        .package(url: "https://github.com/apple/swift-nio.git", exact: "2.103.0"),
+        .package(url: "https://github.com/apple/swift-crypto.git", exact: "3.15.1")
+    ],
+    targets: [
+        .systemLibrary(name: "TinyASR", path: "ThirdParty/TinyASR/include"),
+        .executableTarget(
+            name: "WhisperServerCLI",
+            dependencies: [
+                "TinyASR",
+                .product(name: "Vapor", package: "vapor"),
+                .product(name: "NIOCore", package: "swift-nio"),
+                .product(name: "NIOHTTP1", package: "swift-nio"),
+                .product(name: "NIOWebSocket", package: "swift-nio"),
+                .product(name: "Crypto", package: "swift-crypto")
+            ],
+            path: ".",
+            exclude: [
+                "AGENTS.md", "ASRCore/Package.swift", "ASRCore/Tests", "CLITests", "docs",
+                "GenerateAppIcon.sh", "GenerateAppIcon.swift", "icon.png", "jfk.wav", "LICENSE",
+                "README.md", "scripts", "TESTING.md", "Tests", "ThirdParty", "WhisperServer.xcodeproj",
+                "WhisperServerTests", "test_api.sh", "test_api_lan.sh", "WhisperServer/Platform",
+                "WhisperServer/BuildPhases", "WhisperServer/Info.plist", "WhisperServer/Models.json",
+                "WhisperServer/Assets.xcassets", "WhisperServer/Preview Content",
+                "WhisperServer/WhisperServer.entitlements", "WhisperServer/WhisperServerRelease.entitlements",
+                "WhisperServer/ASRModelReadiness.swift", "WhisperServer/ModelManager.swift",
+                "WhisperServer/ModelObserver.swift", "WhisperServer/ServerCoordinator.swift",
+                "WhisperServer/VaporServer.swift", "WhisperServer/WhisperNotifications.swift"
+            ],
+            sources: ["CLI", "ASRCore/Sources/WhisperASRCore", "WhisperServer/Transport", "WhisperServer/Engines"],
+            linkerSettings: [.linkedLibrary("tinyasr")]
+        ),
+        .testTarget(name: "CLITests", dependencies: ["WhisperServerCLI"], path: "CLITests")
+    ],
+    swiftLanguageModes: [.v5]
+)

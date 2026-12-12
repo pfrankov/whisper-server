@@ -1,14 +1,39 @@
-# WhisperServer for macOS
+# WhisperServer
 
-WhisperServer is a lightweight macOS menu bar app that runs in the background.  
-It exposes a local HTTP server compatible with the OpenAI Whisper API for audio transcription.
+Run the OpenAI-compatible transcription API as a macOS menu bar app or as a
+[command-line program on Linux and macOS](#command-line-server-on-linux-and-macos).
+The console build runs without a desktop session and can also transcribe a WAV file directly.
 
 ![WhisperServer 3.0.0: stream transcription events and export timed SRT subtitles](docs/media/file-transcription.gif)
 
 The menu bar shows the server status and lets you choose a default transcription model.
 See the [latest release](https://github.com/pfrankov/whisper-server/releases/latest) for a video walkthrough of what changed.
 
-## Key features
+## Command-line server on Linux and macOS
+
+Build from source with Swift 6.4, Python 3, Git and Rust 1.91.1 via rustup.
+The first build fetches pinned Swift dependencies and verifies the TinyASR model and VAD files.
+Subsequent runs work offline.
+
+```sh
+rustup toolchain install 1.91.1 --profile minimal
+./scripts/build_headless.sh
+.build/headless/whisper-server transcribe jfk.wav --language en
+.build/headless/whisper-server serve
+```
+
+From another terminal, try a request.
+
+```sh
+curl -fsS http://127.0.0.1:12017/v1/audio/transcriptions -F file=@jfk.wav -F language=en
+```
+
+Use Ctrl-C or SIGTERM to stop. If the menu bar app is running, choose another port with
+`serve --port 12018`. The console build currently supports TinyASR on CPU (English, Russian,
+Ukrainian), PCM16 WAV files, SSE and both live WebSocket protocols.
+See [headless setup and deployment](docs/portability.md) for network access, model paths and testing.
+
+## macOS app features
 - Local HTTP server compatible with the OpenAI Whisper API
 - Menu bar application (no Dock icon)
 - OpenAI-compatible file transcription over Server-Sent Events (SSE)
@@ -17,7 +42,7 @@ See the [latest release](https://github.com/pfrankov/whisper-server/releases/lat
 - Fast, high‑quality quantized models
 - Parakeet model can transcribe ~1 hour of audio in about 1 minute
 
-## Requirements
+## macOS app requirements
 - macOS 27.0 or newer
 - Apple Silicon (ARM64) only
 

@@ -1,0 +1,149 @@
+"""Verify the console and both live protocols with the real CPU model and jfk.wav."""
+import argparse
+from contextlib import closing
+import errno
+from http.client import HTTPConnection
+import json
+import os
+from pathlib import Path
+import socket
+import subprocess
+import tempfile
+import time
+import uuid
+
+from openai_sse_contract import assert_transcript
+from test_openai_realtime import check as check_realtime
+from test_tinyasr_live import check_live
+
+
+HOST = "127.0.0.1"
+FIXTURE = Path(__file__).resolve().parents[1] / "jfk.wav"
+MODEL = "tinyasr-en-ru-uk"
+ENDPOINT = "/v1/audio/transcriptions"
+
+
+def check_text(text):
+    normalized = " ".join(text.casefold().split())
+    assert "ask not" in normalized and "your country" in normalized, text
+
+
+def request(port, path, *, status=200, mime="application/json", audio=None, **fields):
+    body = None
+    headers = {}
+    if audio is not None:
+        boundary = uuid.uuid4().hex
+        headers["Content-Type"] = f"multipart/form-data; boundary={boundary}"
+        body = b"".join(
+            f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n{value}\r\n'.encode()
+            for name, value in fields.items()
+        )
+        body += (f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="jfk.wav"\r\n'
+                 'Content-Type: audio/wav\r\n\r\n').encode() + audio + f"\r\n--{boundary}--\r\n".encode()
+    with closing(HTTPConnection(HOST, port, timeout=60 if body else 5)) as connection:
+        connection.request("POST" if body else "GET", path, body=body, headers=headers)
+        with connection.getresponse() as response:
+            data = response.read(1024 * 1024).decode()
+            assert response.status == status, (path, fields, response.status, data[:500])
+            assert response.headers.get_content_type() == mime, (fields, response.headers)
+            return json.loads(data) if mime == "application/json" else data
+
+
+def check_files(port, transcript):
+    audio = FIXTURE.read_bytes()
+
+    def post(fmt, mime="application/json", **options):
+        return request(port, ENDPOINT, mime=mime, audio=audio, language="en", response_format=fmt, **options)
+
+    for fields, status in (({"response_format": "invalid"}, 400), ({"model": "not-a-model"}, 404)):
+        error = request(port, ENDPOINT, status=status, audio=audio, **fields)["error"]
+        assert error["type"] == "invalid_request_error" and error["message"], error
+        if status == 404:
+            assert error["code"] == "model_not_found", error
+    assert request(port, ENDPOINT, status=400, audio=b"not a WAV")["error"]["type"] == "invalid_request_error"
+
+    assert post("json")["text"].strip() == transcript
+    assert post("text", "text/plain", model="tinyasr").strip() == transcript
+    verbose = post("verbose_json", model=MODEL)
+    assert verbose["text"].strip() == transcript and verbose["segments"], verbose
+    for segment in verbose["segments"]:
+        assert segment["text"] and 0 <= segment["start"] <= segment["end"], segment
+    for fmt, mime, prefix in (("srt", "application/x-subrip", "1\n"), ("vtt", "text/vtt", "WEBVTT\n")):
+        subtitles = post(fmt, mime)
+        assert subtitles.startswith(prefix) and " --> " in subtitles, subtitles
+        check_text(subtitles)
+    stream = post("json", "text/event-stream", stream="true", model="tinyasr")
+    events = assert_transcript(stream, check_text, minimum_deltas=2)
+    assert events[-1]["text"].strip() == transcript
+    print("All five file formats, incremental SSE and invalid requests passed.", flush=True)
+
+
+def check_server(process, port, transcript):
+    deadline = time.monotonic() + 45
+    while time.monotonic() < deadline:
+        if process.poll() is not None:
+            raise RuntimeError(f"Server exited during startup with status {process.returncode}")
+        try:
+            catalog = request(port, "/v1/models")
+            break
+        except ConnectionRefusedError:
+            time.sleep(0.1)
+    else:
+        raise TimeoutError("Server did not start listening")
+
+    model, = catalog["data"]
+    assert model["id"] == MODEL and "tinyasr" in model["aliases"], model
+    assert catalog["defaults"] == dict.fromkeys(("batch", "file_stream", "live"), MODEL), catalog
+    status = request(port, ENDPOINT + "/status?model=tinyasr")
+    assert status["model"] == MODEL and status["mode"] == "batch" and status["availability"] == "local", status
+    check_files(port, transcript)
+    base = f"http://{HOST}:{port}"
+    check_live(base, FIXTURE)
+    check_realtime(base, FIXTURE)
+
+
+def main():
+    if not __debug__:
+        raise SystemExit("Run without Python optimization so all checks are enabled.")
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary", type=Path)
+    parser.add_argument("--models", type=Path, required=True)
+    args = parser.parse_args()
+    binary = args.binary.resolve(strict=True)
+    models = args.models.resolve(strict=True)
+    env = {k: v for k, v in os.environ.items() if k not in ("DISPLAY", "WAYLAND_DISPLAY")}
+    with tempfile.TemporaryDirectory() as work:
+        def run(*options):
+            return subprocess.check_output([binary, *options], cwd=work, env=env, text=True, timeout=90).strip()
+
+        help_text = run("--help")
+        assert "serve" in help_text and "transcribe" in help_text, help_text
+        transcript = run("transcribe", FIXTURE, "--models", models, "--language", "en")
+        check_text(transcript)
+        print(f"CLI transcript: {transcript}", flush=True)
+        with socket.socket() as reservation:
+            reservation.bind((HOST, 0))
+            port = reservation.getsockname()[1]
+        command = [binary, "serve", "--host", HOST, "--port", str(port), "--models", models]
+        process = subprocess.Popen(command, cwd=work, env=env, stdin=subprocess.DEVNULL)
+        try:
+            check_server(process, port, transcript)
+            assert process.poll() is None, "Server exited before SIGTERM"
+        finally:
+            if process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=15)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait(timeout=5)
+                    raise
+        assert process.returncode == 0, process.returncode
+        with socket.socket() as probe:
+            probe.settimeout(2)
+            assert probe.connect_ex((HOST, port)) == errno.ECONNREFUSED, "Server port still accepting connections"
+    print("SIGTERM stopped the server and released its port.", flush=True)
+
+
+if __name__ == "__main__":
+    main()
