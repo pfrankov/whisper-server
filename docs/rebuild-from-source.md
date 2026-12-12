@@ -1,6 +1,6 @@
 # Rebuild from the WhisperServer source archive
 
-Use an Apple Silicon Mac with stable Xcode 27.2 or newer, the Xcode command-line tools,
+For the desktop app use an Apple Silicon Mac with stable Xcode 27.2 or newer, the Xcode command-line tools,
 CMake, Python 3.12 or newer, and Rust 1.91.1 for `aarch64-apple-darwin`.
 The application builds for macOS 27.0 or newer. The archive includes the exact
 project, whisper.cpp and Swift package source snapshots, TinyASR engine source,
@@ -32,3 +32,20 @@ For licenses, pinned inputs and build provenance, see `build-revisions.json`
 in the archive and `whisperserver/docs/distribution-licensing.md` within the
 project source tarball. For the public release itself use its supplied
 `build-provenance.json` and `SHA256SUMS`; those describe the signed artifact.
+
+
+## Rebuild the console program
+
+Follow the [platform prerequisites](https://github.com/pfrankov/whisper-server/blob/3.1.0/docs/portability.md)
+on macOS or Linux. Use Python 3.12 or newer for archive extraction. Extract
+`rebuild-whisperserver.py` as shown above, then run
+
+```sh
+python3 rebuild-whisperserver.py WhisperServer-source.zip ./cli-rebuild --build-cli
+./cli-rebuild/src/WhisperServer/.build/headless/whisper-server --version
+```
+
+The CLI build uses the archived whisper.cpp sources and TinyASR weights. Its Swift
+lockfile selects a subset of the archived app dependency revisions. SwiftPM still
+resolves those exact dependencies from its cache or their original repositories.
+The command also checks offline recognition using the included WAV sample.

@@ -20,6 +20,7 @@ struct Command {
 
     static let help = """
     Usage:
+      whisper-server --version
       whisper-server serve [--host ADDRESS] [--port PORT] [OPTIONS]
       whisper-server transcribe FILE [--language CODE] [--prompt TEXT] [--format FORMAT] [OPTIONS]
 

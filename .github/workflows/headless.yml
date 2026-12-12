@@ -19,7 +19,9 @@ jobs:
       matrix:
         os: [ubuntu-26.04, xcode-27]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 35
+    timeout-minutes: 55
+    env:
+      SWIFT_IMAGE: swift:6.4.3-resolute@sha256:10df901a5bd38aaffcf9e321bf7370b7cba12dc1d7c4e878bc79f3b074b79ca7
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
@@ -34,9 +36,10 @@ jobs:
           rust="$(rustup run 1.91.1 rustc --print sysroot)"
           docker run --rm --volume "$GITHUB_WORKSPACE:/src" --workdir /src \
             --volume "$rust:/opt/rust:ro" \
-            swift:6.4.3-resolute@sha256:10df901a5bd38aaffcf9e321bf7370b7cba12dc1d7c4e878bc79f3b074b79ca7 \
+            "$SWIFT_IMAGE" \
             bash -ec '
               export PATH="/opt/rust/bin:$PATH"
+              git config --global --add safe.directory /src
               apt-get update -qq
               DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends python3 python3-venv build-essential cmake ffmpeg libvulkan-dev glslc spirv-headers
               swift --version
@@ -44,8 +47,25 @@ jobs:
               export WHISPER_RUNTIME_DIR=/tmp/whisper-runtime
               python3 scripts/setup_runtime.py "$WHISPER_RUNTIME_DIR" --speakers \
                 --model nemotron-3.5-asr-streaming-multilingual-0.6b --model cohere-transcribe-2.0-nano
-              WHISPER_EXPECT_NATIVE=cpu scripts/build_headless.sh --test
+              WHISPER_EXPECT_NATIVE=cpu scripts/build_headless.sh --package
               grep -q libggml-vulkan .build/headless/whisper-build/ggml-link.txt
+            '
+      - name: Verify the Linux archive without network or build directories
+        if: runner.os == 'Linux'
+        run: |
+          docker build --build-arg "BASE=$SWIFT_IMAGE" -t whisper-cli-check - <<'DOCKERFILE'
+          ARG BASE
+          FROM ${BASE}
+          RUN apt-get update -qq && apt-get install -y --no-install-recommends libvulkan1
+          DOCKERFILE
+          docker run --rm --network none --workdir /tmp \
+            --volume "$GITHUB_WORKSPACE/.build/headless/distribution:/archives:ro" \
+            whisper-cli-check bash -euc '
+              tar -xzf /archives/whisper-server-linux-x86_64.tar.gz
+              cd whisper-server-linux-x86_64
+              ldd ./whisper-server
+              ./whisper-server --version
+              ./whisper-server transcribe jfk.wav --offline --language en | grep -i "your country"
             '
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         if: runner.os == 'macOS'
@@ -56,6 +76,9 @@ jobs:
         env:
           DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
         run: |
+          if ! xcrun metal --version >/dev/null 2>&1; then
+            xcodebuild -downloadComponent MetalToolchain
+          fi
           if ! command -v ffmpeg >/dev/null; then
             HOMEBREW_NO_AUTO_UPDATE=1 brew install ffmpeg
           fi
@@ -63,6 +86,15 @@ jobs:
           python3 scripts/setup_runtime.py "$WHISPER_RUNTIME_DIR" --speakers --model nemotron-speech-streaming-en-0.6b
           WHISPER_EXPECT_NATIVE="$(swift -e 'import Metal; print(MTLCreateSystemDefaultDevice() == nil ? "cpu" : "metal")')"
           export WHISPER_EXPECT_NATIVE
-          scripts/build_headless.sh --test
+          scripts/build_headless.sh --package
       - name: Verify the locked Swift dependencies
         run: git diff --exit-code -- Package.resolved
+      - name: Save tested release archive
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: whisper-server-${{ matrix.os }}
+          path: .build/headless/distribution/whisper-server-*.tar.gz
+          if-no-files-found: error
+          include-hidden-files: true
+          compression-level: 0
+          retention-days: 7

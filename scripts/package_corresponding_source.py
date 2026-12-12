@@ -30,15 +30,7 @@ def git(repo, *args):
     return subprocess.check_output(['git', '-C', str(repo), *args], text=True).strip()
 
 
-def package(app, output, swift_checkouts, whisper, whisper_revision):
-    project = Path(__file__).resolve().parent.parent
-    pins = json.loads((project / 'WhisperServer.xcodeproj/project.xcworkspace/'
-                      'xcshareddata/swiftpm/Package.resolved').read_text())['pins']
-    lookup = {git(p, 'rev-parse', 'HEAD'): p for p in swift_checkouts.iterdir() if (p / '.git').exists()}
-    components = [('whisperserver', project, git(project, 'rev-parse', 'HEAD')),
-                  ('whisper.cpp', whisper, whisper_revision)]
-    components.extend((p['identity'], lookup[p['state']['revision']], p['state']['revision']) for p in pins)
-    notices = app / 'Contents/Resources/Open Source Notices'
+def install_notices(project, components, notices, rust):
     check_boringssl(components)
     notice_files = (
         'LICENSE', 'docs/distribution-licensing.md', 'ThirdParty/TinyASR/LICENSE', 'ThirdParty/TinyASR/README.md',
@@ -49,10 +41,38 @@ def package(app, output, swift_checkouts, whisper, whisper_revision):
         dst = notices / 'WhisperServer' / name
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(project / name, dst)
-    rust = Path(subprocess.check_output(['rustc', '+1.91.1', '--print', 'sysroot'], text=True).strip())
     rust_notice = notices / 'Rust' / 'COPYRIGHT-library.html'
     rust_notice.parent.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(rust / 'share/doc/rust/COPYRIGHT-library.html', rust_notice)
+    for name, repo, _ in components:
+        if name == 'whisperserver':
+            continue
+        count = 0
+        for file in git(repo, 'ls-tree', '-r', '--name-only', 'HEAD').splitlines():
+            source = repo / file
+            if source.is_symlink() or not source.is_file():
+                continue
+            if not source.name.upper().startswith(('LICENSE', 'LICENCE', 'COPYING', 'NOTICE', 'COPYRIGHT')):
+                continue
+            target = notices / name / file
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(source, target)
+            count += 1
+        if count == 0:
+            raise RuntimeError(f'No license or copyright notices for {name}')
+
+
+def package(app, output, swift_checkouts, whisper, whisper_revision):
+    project = Path(__file__).resolve().parent.parent
+    pins = json.loads((project / 'WhisperServer.xcodeproj/project.xcworkspace/'
+                      'xcshareddata/swiftpm/Package.resolved').read_text())['pins']
+    lookup = {git(p, 'rev-parse', 'HEAD'): p for p in swift_checkouts.iterdir() if (p / '.git').exists()}
+    components = [('whisperserver', project, git(project, 'rev-parse', 'HEAD')),
+                  ('whisper.cpp', whisper, whisper_revision)]
+    components.extend((p['identity'], lookup[p['state']['revision']], p['state']['revision']) for p in pins)
+    notices = app / 'Contents/Resources/Open Source Notices'
+    rust = Path(subprocess.check_output(['rustc', '+1.91.1', '--print', 'sysroot'], text=True).strip())
+    install_notices(project, components, notices, rust)
     output.mkdir(parents=True, exist_ok=True)
     index = {}
     with tempfile.TemporaryDirectory() as temporary:
@@ -71,21 +91,6 @@ def package(app, output, swift_checkouts, whisper, whisper_revision):
                                    'sha256': hashlib.file_digest(binary, 'sha256').hexdigest()}
                 destination.write(archive, artifact)
                 archive.unlink()
-                if name == 'whisperserver':
-                    continue
-                count = 0
-                for file in git(repo, 'ls-tree', '-r', '--name-only', 'HEAD').splitlines():
-                    source = repo / file
-                    if source.is_symlink() or not source.is_file():
-                        continue
-                    if not source.name.upper().startswith(('LICENSE', 'LICENCE', 'COPYING', 'NOTICE', 'COPYRIGHT')):
-                        continue
-                    target = notices / name / file
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copyfile(source, target)
-                    count += 1
-                if count == 0:
-                    raise RuntimeError(f'No license or copyright notices for {name}')
             resources = app / 'Contents/Resources/TinyASRModels'
             prepare(resources, None, verify_only=True)
             index['bundled_assets'] = {}

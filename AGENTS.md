@@ -1,7 +1,7 @@
 # Repository Guidelines
 
 ## Project Structure & Module Organization
-- `CLI/` and `CLITests/`: foreground server, direct WAV transcription and tests for Linux and macOS.
+- `CLI/` and `CLITests/`: foreground server, direct audio transcription and tests for Linux and macOS.
 - `WhisperServer/`: shared transport and TinyASR engine in `Transport/` and `Engines/`. Desktop integration and Apple-specific engines live in `Platform/macOS/`.
 - `ASRCore/`: platform-independent ASR behavior and tests. Both executables compile the same sources.
 - `WhisperServer.xcodeproj/`: Xcode project and build settings.
@@ -29,7 +29,7 @@
 ## Testing Guidelines
 - Primary: run the app, then `./test_api.sh` to validate JSON/text/SRT/VTT and file SSE.
 - Run portable tests with `swift test --package-path ASRCore` (no model weights or running app).
-- Run `./scripts/build_headless.sh --test` for CLI unit tests and real TinyASR file and live requests on Linux and macOS. Desktop model tests still need macOS CI.
+- Run `./scripts/build_headless.sh --test` for CLI tests and real file and live requests on Linux and macOS. Use `--package` to test the extracted Release archive. Desktop model tests still need macOS CI.
 - Manual checks: use `curl` with `-F file=@jfk.wav` and `response_format` (`json|text|srt|vtt|verbose_json`).
 - If adding Xcode tests, follow `test[Component][Behavior]()` naming and keep tests independent of network state.
 

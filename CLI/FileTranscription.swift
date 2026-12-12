@@ -18,19 +18,16 @@ enum FileTranscription {
             }
             let samples: [Float]
             do {
-                samples = try await AudioInput.decode(Data(buffer: input.file.data))
+                samples = try await AudioInput.decode(Data(buffer: input.file.data), model: model)
             } catch WaveAudio.Failure.tooLong {
+                if model.maximumSeconds == 600 {
+                    throw Abort(.badRequest, reason: "This model supports up to 10 minutes.")
+                }
                 throw Abort(.payloadTooLarge, reason: WaveAudio.Failure.tooLong.localizedDescription)
             } catch is WaveAudio.Failure {
                 throw Abort(.badRequest, reason: "Expected a valid audio file in a supported format.")
             }
-            if model.isCohere, samples.count > 600 * 16_000 {
-                throw Abort(.badRequest, reason: "Cohere supports up to 10 minutes.")
-            }
             if model == .gigaAM {
-                guard samples.count <= 600 * 16_000 else {
-                    throw Abort(.badRequest, reason: "GigaAM supports up to 10 minutes.")
-                }
                 guard GigaAMTranscriptionService.available else {
                     throw Abort(.serviceUnavailable, reason: "Start the GigaAM worker first")
                 }

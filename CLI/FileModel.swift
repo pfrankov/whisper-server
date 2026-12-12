@@ -35,6 +35,10 @@ enum FileModel: String, CaseIterable, Sendable {
         }
     }
 
+    var maximumSeconds: Int {
+        isCohere || self == .gigaAM ? 600 : Int(AudioFileLimits.maximumDuration)
+    }
+
     var isCohere: Bool { self == .cohere || self == .cohereNano }
     var isNemotron: Bool { self == .nemotronEN || self == .nemotronMulti || self == .unified }
     var usesWorker: Bool { isNemotron || isCohere }

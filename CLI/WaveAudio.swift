@@ -9,16 +9,16 @@ enum WaveAudio {
             switch self {
             case .malformed: return "Invalid or incomplete WAV audio."
             case .unsupported: return "Expected a PCM16 WAV file with one or two channels at 8 to 48 kHz."
-            case .tooLong: return "WAV audio exceeds the maximum duration."
+            case .tooLong: return "Audio exceeds the maximum duration."
             }
         }
     }
 
-    static func decode(data: Data) throws -> [Float] {
-        try data.withUnsafeBytes(decode(bytes:))
+    static func decode(data: Data, maximumFrames: Int = AudioFileLimits.maximumOutputFrames) throws -> [Float] {
+        try data.withUnsafeBytes { try decode(bytes: $0, maximumFrames: maximumFrames) }
     }
 
-    static func decode(bytes: UnsafeRawBufferPointer) throws -> [Float] {
+    private static func decode(bytes: UnsafeRawBufferPointer, maximumFrames: Int) throws -> [Float] {
         // All integer fields are little-endian. Check each enclosing header before reading fields.
         func word(_ i: Int) -> Int { Int(bytes[i]) | (Int(bytes[i + 1]) << 8) }
         func dword(_ i: Int) -> Int { word(i) | (word(i + 2) << 16) }
@@ -61,7 +61,7 @@ enum WaveAudio {
         let frames = audio.count / (channels * 2)
         guard let limit = AudioFileLimits.outputFrames(
             inputFrames: Int64(frames), rate: Double(rate), channels: UInt32(channels)
-        ) else { throw Failure.tooLong }
+        ), limit <= maximumFrames else { throw Failure.tooLong }
 
         func mono(_ frame: Int) -> Float {
             let i = audio.lowerBound + frame * channels * 2

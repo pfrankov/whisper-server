@@ -11,6 +11,12 @@ See the [latest release](https://github.com/pfrankov/whisper-server/releases/lat
 
 ## Command-line server on Linux and macOS
 
+Download the [macOS arm64](https://github.com/pfrankov/whisper-server/releases/download/3.1.0/whisper-server-macos-arm64.tar.gz)
+or [Ubuntu 26.04 x86-64](https://github.com/pfrankov/whisper-server/releases/download/3.1.0/whisper-server-linux-x86_64.tar.gz)
+archive. Follow the [installation guide](docs/cli-install.md) for runtime requirements.
+After extracting the archive, try `./whisper-server transcribe jfk.wav --offline --language en`
+or `./whisper-server serve` in its directory.
+
 Build from source with Swift 6.4, Python 3, Git, CMake, FFmpeg 7+ and Rust 1.91.1 via rustup.
 The first build fetches pinned Swift dependencies and verifies the TinyASR model and VAD files.
 Subsequent runs work offline.

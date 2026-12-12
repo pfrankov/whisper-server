@@ -1,3 +1,4 @@
+#include <whisper-server-version.h>
 #include <ggml-backend.h>
 #include <whisper.h>
 #include <parakeet.h>

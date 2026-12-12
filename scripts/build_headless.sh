@@ -5,12 +5,13 @@ cd "$(dirname "$0")/.."
 out="$PWD/.build/headless"
 configuration=release
 case "${1:-}" in
-    --test) configuration=debug ;;
+    --test|--package) ;;
     "") ;;
-    *) echo "Usage: $0 [--test]" >&2; exit 2 ;;
+    *) echo "Usage: $0 [--test|--package]" >&2; exit 2 ;;
 esac
 command -v ffmpeg >/dev/null || { echo "Install FFmpeg 7 or newer." >&2; exit 1; }
 scripts/build_asr.sh
+python3 scripts/release_version.py "$out/whisper-sdk/include/whisper-server-version.h"
 export RUSTUP_TOOLCHAIN=1.91.1
 cargo build --manifest-path ThirdParty/TinyASR/Cargo.toml --target-dir "$out/cargo" \
     --release --features c-api --locked --offline
@@ -30,14 +31,21 @@ fi
 swift build "${flags[@]}" --product whisper-server
 bin="$(swift build -c "$configuration" --show-bin-path)"
 install -m 755 "$bin/whisper-server" "$out/whisper-server"
+if [[ "$(uname -s)" == Darwin ]]; then
+    install -m 644 "$out/whisper-sdk/bin/default.metallib" "$out/whisper-sdk/bin/ggml-tensor.metallib" "$out/"
+fi
 assets=()
 if [[ -n "${TINYASR_ASSETS_DIR:-}" ]]; then
     assets+=(--offline-assets "$TINYASR_ASSETS_DIR")
 fi
 python3 scripts/prepare_tinyasr_assets.py "$out/TinyASRModels" ${assets[@]+"${assets[@]}"}
-if [[ "$configuration" == debug ]]; then
+if [[ -n "${1:-}" ]]; then
     swift test "${flags[@]}"
     python3 scripts/test_runtime_setup.py
-    python3 scripts/test_headless.py "$out/whisper-server" --models "$out/TinyASRModels"
+    if [[ "$1" == --package ]]; then
+        python3 scripts/package_headless.py
+    else
+        python3 scripts/test_headless.py "$out/whisper-server" --models "$out/TinyASRModels"
+    fi
 fi
 echo "Ready: $out/whisper-server"

@@ -1,5 +1,8 @@
-"""Verify the console and both live protocols with the real CPU model and jfk.wav."""
+"""Verify the console and both live protocols with the actual models and jfk.wav."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
+import io
+import wave
 from contextlib import closing
 import errno
 from http.client import HTTPConnection
@@ -105,6 +108,33 @@ def check_backend(port, name, *, live=False):
     print(f"{name} {mode} backend: {backend}", flush=True)
 
 
+def recording(repeats=1, silent=False):
+    output = io.BytesIO()
+    with wave.open(str(FIXTURE)) as source, wave.open(output, "wb") as target:
+        target.setparams(source.getparams())
+        pcm = source.readframes(source.getnframes())
+        target.writeframes((bytes(len(pcm)) if silent else pcm) * repeats)
+    return output.getvalue()
+
+
+def check_concurrency(port):
+    # A long request owns the single upload slot. Control requests must complete
+    # during native inference, including when a second upload is rejected.
+    audio = recording(repeats=24)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        running = pool.submit(request, port, ENDPOINT, model=WHISPER, audio=audio, language="en")
+        time.sleep(0.1)
+        busy = request(port, ENDPOINT, status=429, audio=FIXTURE.read_bytes())
+        assert busy["error"]["message"], busy
+        start = time.monotonic()
+        check_backend(port, WHISPER)
+        elapsed = time.monotonic() - start
+        assert not running.done(), "Catalog and status waited for native recognition to finish"
+        check_text(running.result(timeout=240)["text"])
+        print(f"Status and catalog during recognition: {elapsed * 1000:.1f} ms. Busy upload rejected.", flush=True)
+    check_text(request(port, ENDPOINT, model=WHISPER, audio=FIXTURE.read_bytes(), language="en")["text"])
+
+
 def check_native_models(port):
     for model in (WHISPER, PARAKEET):
         status_path = ENDPOINT + "/status?model=" + model
@@ -123,7 +153,11 @@ def check_native_models(port):
         check_backend(port, model)
         events = request(port, ENDPOINT, audio=audio, stream="true", mime="text/event-stream", **options)
         assert_transcript(events, check_text, minimum_deltas=1)
-        print(f"{model} batch and file SSE passed.", flush=True)
+        silent = request(port, ENDPOINT, audio=recording(silent=True), model=model, language="en")
+        assert not silent["text"], silent
+        if model == WHISPER:
+            check_concurrency(port)
+        print(f"{model} batch, silence and file SSE passed.", flush=True)
     assert not request(port, ENDPOINT + "/status?model=" + WHISPER)["resident"]
     if os.environ.get("WHISPER_RUNTIME_DIR") and (Path(os.environ["WHISPER_RUNTIME_DIR"]) / "speaker_turns.py").exists():
         options = dict(model=PARAKEET, audio=FIXTURE.read_bytes(), response_format="diarized_json")
@@ -231,6 +265,7 @@ def main():
         def run(*options):
             return subprocess.check_output([binary, *options], cwd=work, env=env, text=True, timeout=300).strip()
 
+        assert run("--version").startswith("WhisperServer ")
         help_text = run("--help")
         assert "serve" in help_text and "transcribe" in help_text, help_text
         # Exercise adjacent model discovery when testing the staged distribution.
@@ -253,6 +288,9 @@ def main():
                 result = run("transcribe", FIXTURE, "--model", PARAKEET, "--format", "json",
                              "--diarize", *model_options)
                 assert json.loads(result)["speaker_segments"][0]["speaker"] == "A", result
+            for name in sorted(NEMOTRON | WINDOW_MODELS):
+                if (Path(root) / name).is_dir():
+                    check_text(run("transcribe", FIXTURE, "--model", name, "--language", "en", "--offline"))
         with socket.socket() as reservation:
             reservation.bind((HOST, 0))
             port = reservation.getsockname()[1]

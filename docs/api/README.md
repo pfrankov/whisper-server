@@ -13,6 +13,10 @@ OpenAPI generators do not implement SSE or WebSocket handling from these schemas
 
 Use an OpenAI client with `base_url` pointed at the server's `/v1` and a model ID reported by `GET /v1/models`. Check the model's capabilities before using response formats, timestamps, or streaming. Realtime transcription is a one-turn manual WebSocket subset: mono PCM16LE at 24 kHz, no VAD, and a final transcript after commit. This does not replace the native binary live endpoint. The schemas describe message shapes, not message ordering or sample counts; those constraints are documented on the relevant operations and event types.
 
+In the console server, loaded models include optional `device` and `backend` fields
+in the catalog and status responses. Use `mode=live` for a live session. An unloaded
+model has no selected device. Clients should allow these fields to be absent.
+
 ## Updating and releasing
 
 Run from the repository root:

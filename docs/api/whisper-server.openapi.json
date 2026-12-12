@@ -2,7 +2,7 @@
   "openapi": "3.1.1",
   "info": {
     "title": "WhisperServer Transcription API",
-    "version": "1.0.0",
+    "version": "1.1.0",
     "description": "Local transcription HTTP endpoints and supported WebSocket subsets."
   },
   "servers": [
@@ -611,6 +611,24 @@
       "Model": {
         "type": "object",
         "properties": {
+          "device": {
+            "type": "string",
+            "enum": [
+              "cpu",
+              "gpu"
+            ]
+          },
+          "backend": {
+            "type": "string",
+            "enum": [
+              "cpu",
+              "metal",
+              "mps",
+              "cuda",
+              "rocm",
+              "vulkan"
+            ]
+          },
           "id": {
             "type": "string",
             "minLength": 1
@@ -818,6 +836,24 @@
           },
           "resident": {
             "type": "boolean"
+          },
+          "device": {
+            "type": "string",
+            "enum": [
+              "cpu",
+              "gpu"
+            ]
+          },
+          "backend": {
+            "type": "string",
+            "enum": [
+              "cpu",
+              "metal",
+              "mps",
+              "cuda",
+              "rocm",
+              "vulkan"
+            ]
           }
         },
         "required": [

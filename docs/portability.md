@@ -4,11 +4,13 @@ The SwiftPM executable runs in the foreground on Linux and macOS without a windo
 Keychain, an application bundle or a logged-in desktop user. The macOS GUI remains an Xcode target.
 Windows is not a tested target.
 
+For prebuilt release archives, see [CLI installation](https://github.com/pfrankov/whisper-server/blob/3.1.0/docs/cli-install.md).
+
 ## Run from source
 
 Use Swift 6.4 with a native C toolchain, Git, CMake, FFmpeg 7+, Python 3.9+ and rustup with Rust 1.91.1.
 On macOS use Apple Silicon and macOS 27 or later. Select the full Xcode installation
-for XCTest. The Linux CI job uses Ubuntu 26.04 on x86-64.
+for XCTest and install the Metal toolchain with `xcodebuild -downloadComponent MetalToolchain`. The Linux CI job uses Ubuntu 26.04 on x86-64.
 
 ```sh
 rustup toolchain install 1.91.1 --profile minimal
@@ -19,6 +21,7 @@ rustup toolchain install 1.91.1 --profile minimal
 ```
 
 The build produces `.build/headless/whisper-server` and an adjacent `TinyASRModels/` directory.
+On macOS this also produces `default.metallib` and `ggml-tensor.metallib`.
 Keep them together on the same platform with the Swift runtime installed, or pass
 `--models /absolute/path/to/TinyASRModels` to either command. The directory must contain
 `en-ru-uk.tzf` and `silero_vad.onnx`. Set `TINYASR_ASSETS_DIR` at build time to stage an
@@ -61,7 +64,7 @@ for preprocessing and individual operations. Available hardware and memory vary.
 If the runtime has no usable GPU, selection resolves to CPU. A failed inference
 returns an error without retrying the recording on another device.
 
-On macOS the build embeds Metal kernels. On Linux the build detects a CUDA 12+
+On macOS the build compiles Metal kernels ahead of time. On Linux the build detects a CUDA 12+
 toolkit with nvcc and cuBLAS and/or the Vulkan SDK. On Ubuntu install
 `libvulkan-dev glslc spirv-headers` for the Vulkan build. The host needs a compatible
 driver at runtime. A machine without either SDK builds the native engines for CPU.
@@ -174,10 +177,11 @@ to avoid duplicate audio. Labels apply within one recording. Simultaneous speech
 
 ## Checks and boundaries
 
-Run `./scripts/build_headless.sh --test` for a debug build, Swift unit tests, real
+Run `./scripts/build_headless.sh --test` for an optimized build, Swift unit tests, real
 recognition and an HTTP/WebSocket smoke test on a temporary loopback port. The smoke
 test runs from a different directory with the display variables unset and verifies shutdown.
-The separate `swift test --package-path ASRCore` suite needs no model files.
+Use `./scripts/build_headless.sh --package` to run the suite against a fresh extraction of
+the release archive. The separate `swift test --package-path ASRCore` suite needs no model files.
 
 SwiftPM and Xcode compile the same sources from `ASRCore/Sources`, `WhisperServer/Transport`
 and `WhisperServer/Engines`. The two entry points supply their own model registry, audio

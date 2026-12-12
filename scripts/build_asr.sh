@@ -4,17 +4,23 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 root="$PWD/.build/headless"
 revision=1da4dc82fa7996d4edda05890dca65aeceaafd6d
-src="$root/whisper.cpp"
-if [[ ! -d "$src/.git" ]]; then
-    git init -q "$src"
+if [[ -n "${WHISPER_CPP_SOURCE:-}" ]]; then
+    # scripts/rebuild_from_source.py already verified the archived component.
+    src="$WHISPER_CPP_SOURCE"
+    test -f "$src/src/whisper.cpp"
+else
+    src="$root/whisper.cpp"
+    if [[ ! -d "$src/.git" ]]; then
+        git init -q "$src"
+    fi
+    if ! git -C "$src" cat-file -e "$revision^{commit}" 2>/dev/null; then
+        git -C "$src" fetch --depth 1 https://github.com/ggml-org/whisper.cpp.git "$revision"
+    fi
+    git -C "$src" checkout --quiet --detach "$revision"
+    git -C "$src" diff --quiet "$revision" --
 fi
-if ! git -C "$src" cat-file -e "$revision^{commit}" 2>/dev/null; then
-    git -C "$src" fetch --depth 1 https://github.com/ggml-org/whisper.cpp.git "$revision"
-fi
-git -C "$src" checkout --quiet --detach "$revision"
-git -C "$src" diff --quiet "$revision" --
 if [[ "$(uname -s)" == Darwin ]]; then
-    platform=(-DGGML_METAL=ON -DGGML_METAL_EMBED_LIBRARY=ON -DCMAKE_OSX_SYSROOT="$(xcrun --show-sdk-path)")
+    platform=(-DGGML_METAL=ON -DGGML_METAL_EMBED_LIBRARY=OFF -DCMAKE_OSX_SYSROOT="$(xcrun --show-sdk-path)")
 else
     platform=("-DCMAKE_PROJECT_whisper.cpp_INCLUDE=$PWD/scripts/linux_asr.cmake")
 fi

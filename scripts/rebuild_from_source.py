@@ -2,6 +2,7 @@
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -49,7 +50,6 @@ def unpack(archive, work):
 
 
 def build(app, sdk, work):
-    import os
     lock = app / 'WhisperServer.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved'
     expected = lock.read_bytes()
     subprocess.run(['bash', str(app / 'scripts/build_whisper_sdk.sh'), str(sdk)], check=True)
@@ -70,8 +70,15 @@ if __name__ == '__main__':
     parser.add_argument('archive', type=Path)
     parser.add_argument('work', type=Path)
     parser.add_argument('--build', action='store_true')
+    parser.add_argument('--build-cli', action='store_true')
     args = parser.parse_args()
     work = args.work.resolve()
     app, sdk = unpack(args.archive, work)
     if args.build:
         build(app, sdk, work)
+    if args.build_cli:
+        env = dict(os.environ, TINYASR_ASSETS_DIR=str(work / "models"), WHISPER_CPP_SOURCE=str(sdk))
+        subprocess.run(["bash", "scripts/build_headless.sh"], cwd=app, env=env, check=True)
+        executable = app / ".build/headless/whisper-server"
+        subprocess.run([executable, "transcribe", app / "jfk.wav", "--offline", "--language", "en"],
+                       env=env, check=True, timeout=60)

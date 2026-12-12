@@ -22,6 +22,15 @@ final class WaveAudioTests: XCTestCase {
         return Data("RIFF".utf8) + littleEndian(body.count, bytes: 4) + body
     }
 
+    func testDecodedFrameLimitAppliesBeforeResampling() throws {
+        let data = wav([1, 2, 3, 4], rate: 8_000)
+        XCTAssertEqual(try WaveAudio.decode(data: data, maximumFrames: 8).count, 8)
+        XCTAssertThrowsError(try WaveAudio.decode(data: data, maximumFrames: 7))
+        XCTAssertEqual(FileModel.cohereNano.maximumSeconds, 600)
+        XCTAssertEqual(FileModel.gigaAM.maximumSeconds, 600)
+        XCTAssertEqual(FileModel.whisperTurbo.maximumSeconds, 7200)
+    }
+
     func testPCM16PreservesSignedSamplesAndSkipsPaddedChunks() throws {
         let data = wav([.min, -16_384, 0, .max], metadata: true)
         XCTAssertEqual(try WaveAudio.decode(data: data), [-1, -0.5, 0, 32_767.0 / 32_768])

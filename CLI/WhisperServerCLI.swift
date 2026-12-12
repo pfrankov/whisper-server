@@ -1,9 +1,14 @@
+import CWhisper
 import Foundation
 
 @main
 enum WhisperServerCLI {
     static func main() async {
         let arguments = Array(CommandLine.arguments.dropFirst())
+        if arguments == ["--version"] {
+            print(WHISPER_SERVER_VERSION)
+            return
+        }
         if arguments.isEmpty || arguments.contains("--help") || arguments.contains("-h") {
             print(Command.help)
             return
@@ -29,10 +34,7 @@ enum WhisperServerCLI {
                     throw Command.Invalid("GigaAM supports files up to 32 MiB.")
                 }
                 let data = try Data(contentsOf: file, options: .mappedIfSafe)
-                let samples = try await AudioInput.decode(data)
-                if command.model.isCohere, samples.count > 600 * 16_000 {
-                    throw Command.Invalid("Cohere supports up to 10 minutes.")
-                }
+                let samples = try await AudioInput.decode(data, model: command.model)
                 if command.model == .gigaAM {
                     let text = try await GigaAMTranscriptionService.recognize(samples) { _ in }
                     if command.format == .text { print(text) }
