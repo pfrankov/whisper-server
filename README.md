@@ -1,14 +1,55 @@
-# WhisperServer for macOS
+# WhisperServer
 
-WhisperServer is a lightweight macOS menu bar app that runs in the background.  
-It exposes a local HTTP server compatible with the OpenAI Whisper API for audio transcription.
+Run the OpenAI-compatible transcription API as a macOS menu bar app or as a
+[command-line program on Linux and macOS](#command-line-server-on-linux-and-macos).
+The console build runs without a desktop session and can also transcribe an audio file directly.
 
 ![WhisperServer 3.0.0: stream transcription events and export timed SRT subtitles](docs/media/file-transcription.gif)
 
 The menu bar shows the server status and lets you choose a default transcription model.
 See the [latest release](https://github.com/pfrankov/whisper-server/releases/latest) for a video walkthrough of what changed.
 
-## Key features
+## Command-line server on Linux and macOS
+
+Download the [macOS arm64](https://github.com/pfrankov/whisper-server/releases/download/3.1.0/whisper-server-macos-arm64.tar.gz)
+or [Ubuntu 26.04 x86-64](https://github.com/pfrankov/whisper-server/releases/download/3.1.0/whisper-server-linux-x86_64.tar.gz)
+archive. Follow the [installation guide](docs/cli-install.md) for runtime requirements.
+After extracting the archive, try `./whisper-server transcribe jfk.wav --offline --language en`
+or `./whisper-server serve` in its directory.
+
+Build from source with Swift 6.4, Python 3, Git, CMake, FFmpeg 7+ and Rust 1.91.1 via rustup.
+The first build fetches pinned Swift dependencies and verifies the TinyASR model and VAD files.
+Subsequent runs work offline.
+
+```sh
+rustup toolchain install 1.91.1 --profile minimal
+./scripts/build_headless.sh
+.build/headless/whisper-server transcribe jfk.wav --language en
+.build/headless/whisper-server transcribe jfk.wav --model tiny-q5_1 --language en --format srt
+.build/headless/whisper-server serve
+```
+
+From another terminal, try a request.
+
+```sh
+curl -fsS http://127.0.0.1:12017/v1/audio/transcriptions -F file=@jfk.wav -F language=en
+```
+
+Use Ctrl-C or SIGTERM to stop. If the menu bar app is running, choose another port with
+`serve --port 12018`. Choose a default file model with `serve --model large-v3-turbo-q5_0`.
+The console runs TinyASR, three Whisper variants and Parakeet TDT v2/v3.
+Both commands [select acceleration automatically](docs/portability.md#automatic-gpu-selection)
+for supported engines. The default model remains TinyASR on CPU. The console accepts
+WAV, MP3, M4A, AAC, FLAC, OGG and WebM files. TinyASR handles both live protocols.
+Optional local components add
+[three Nemotron models and both Cohere Transcribe 2 models](docs/portability.md#optional-speech-models),
+[speaker labels for Parakeet and Nemotron](docs/portability.md#speaker-labels)
+and [GigaAM v4 file and live input](docs/gigaam.md#console-setup).
+The first request for a missing Whisper or Parakeet model downloads and verifies its weights.
+Use `--offline` to restrict the process to local models.
+See [headless setup and deployment](docs/portability.md) for network access, model paths and testing.
+
+## macOS app features
 - Local HTTP server compatible with the OpenAI Whisper API
 - Menu bar application (no Dock icon)
 - OpenAI-compatible file transcription over Server-Sent Events (SSE)
@@ -17,7 +58,7 @@ See the [latest release](https://github.com/pfrankov/whisper-server/releases/lat
 - Fast, high‑quality quantized models
 - Parakeet model can transcribe ~1 hour of audio in about 1 minute
 
-## Requirements
+## macOS app requirements
 - macOS 27.0 or newer
 - Apple Silicon (ARM64) only
 
@@ -130,7 +171,7 @@ curl -fsS 'http://localhost:12017/v1/audio/transcriptions/status?mode=live&langu
 ```
 
 Status never downloads or starts inference. `availability: "local"` means the assets (or local
-worker descriptor) were found for that mode and language. Only TinyASR reports `resident`.
+worker descriptor) were found for that mode and language. The macOS app reports `resident` for TinyASR. The console also reports the loaded model’s `device` and `backend`.
 Use `mode=file_stream&diarize=true` to check the recognition path used for streamed files with
 speaker labels; the status does not check the speaker detector separately.
 

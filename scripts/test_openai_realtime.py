@@ -25,7 +25,7 @@ def pcm24k(fixture):
     return struct.pack(f"<{len(expanded)}h", *expanded)
 
 
-def check(base, fixture):
+def check(base, fixture, model="tinyasr", expected_model="tinyasr-en-ru-uk"):
     endpoint = "/v1/realtime"
     for query, origin, status in (
         ("intent=transcription", "https://example.test", 403),
@@ -56,7 +56,7 @@ def check(base, fixture):
             "type": "transcription",
             "audio": {"input": {
                 "format": {"type": "audio/pcm", "rate": 24000},
-                "transcription": {"model": "tinyasr", "language": "en"},
+                "transcription": {"model": model, "language": "en"},
                 "turn_detection": {"type": "server_vad"},
             }},
         }
@@ -67,7 +67,7 @@ def check(base, fixture):
         send("session.update", session=configuration)
         updated = read("session.updated")["session"]
         assert created["id"] == updated["id"], (created, updated)
-        assert updated["audio"]["input"]["transcription"] == {"model": "tinyasr-en-ru-uk", "language": "en"}, updated
+        assert updated["audio"]["input"]["transcription"] == {"model": expected_model, "language": "en"}, updated
 
         send("input_audio_buffer.commit", event_id="test_empty")
         error = read("error")["error"]

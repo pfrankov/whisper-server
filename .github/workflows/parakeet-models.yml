@@ -37,7 +37,7 @@ jobs:
   native-parakeet:
     if: github.event.pull_request.head.repo.full_name == github.repository
     runs-on: xcode-27
-    timeout-minutes: 60
+    timeout-minutes: 75
     env:
       DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
       WHISPER_REVISION: 1da4dc82fa7996d4edda05890dca65aeceaafd6d
@@ -104,6 +104,8 @@ jobs:
           cmp "$QA_ROOT/evidence/Package.resolved" WhisperServer.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved
       - name: Sign, package and verify Release archive
         run: python3 scripts/package_release.py
+      - name: Test an extracted app copy without outgoing network access or cached Whisper models
+        run: python3 scripts/test_offline_app.py
       - name: Ordinary extracted signed Release Parakeet API scenarios
         run: python3 scripts/test_parakeet_native.py api Distribution
       - name: Save evidence
@@ -115,13 +117,11 @@ jobs:
           if-no-files-found: warn
           retention-days: 7
 
-      - name: Save verified API schema release candidates
-        if: always()
+      - name: Save verified application, source archive, schemas and provenance
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: whisper-server-api-schemas
-          path: |
-            ${{ runner.temp }}/parakeet-qa/distribution/whisper-server.openapi.json
-            ${{ runner.temp }}/parakeet-qa/distribution/whisper-server-events.schema.json
-          if-no-files-found: warn
+          name: whisper-server-desktop
+          path: ${{ runner.temp }}/parakeet-qa/distribution/
+          if-no-files-found: error
+          compression-level: 0
           retention-days: 7

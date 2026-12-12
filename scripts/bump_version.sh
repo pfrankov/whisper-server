@@ -114,9 +114,10 @@ esac
 NEW_VERSION="$MAJOR.$MINOR.$PATCH"
 echo "Bumping version: $CURRENT_VERSION -> $NEW_VERSION"
 
-# Update MARKETING_VERSION in project.pbxproj (all occurrences)
-echo "Updating MARKETING_VERSION in project to $NEW_VERSION"
-LC_ALL=C sed -i '' -E "s/(MARKETING_VERSION = )[0-9]+\.[0-9]+\.[0-9]+;/\\1$NEW_VERSION;/g" "$PBXPROJ_PATH"
+if [[ -n "$BUILD_NUMBER" && ! "$BUILD_NUMBER" =~ ^[0-9]+$ ]]; then
+  echo "Expected a numeric build number." >&2
+  exit 1
+fi
 
 # Ensure Info.plist uses $(MARKETING_VERSION) as CFBundleShortVersionString
 PLIST_SHORT_VER=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$PLIST_PATH" 2>/dev/null || echo "")
@@ -143,8 +144,32 @@ fi
 # Xcode generates CFBundleVersion from CURRENT_PROJECT_VERSION, so keep the
 # project setting and the source plist synchronized.
 FINAL_BUILD=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$PLIST_PATH")
-echo "Updating CURRENT_PROJECT_VERSION in project to $FINAL_BUILD"
-LC_ALL=C sed -i '' -E "s/(CURRENT_PROJECT_VERSION = )[0-9]+;/\\1$FINAL_BUILD;/g" "$PBXPROJ_PATH"
+# Scope both settings to the application. Test targets have independent versions.
+python3 - "$PBXPROJ_PATH" "$NEW_VERSION" "$FINAL_BUILD" <<'PYTHON'
+from pathlib import Path
+import re
+import sys
+
+project, version, build = sys.argv[1:]
+path = Path(project)
+updated = []
+
+def update(match):
+    block = match.group()
+    if 'PRODUCT_BUNDLE_IDENTIFIER = pfrankov.WhisperServer;' not in block:
+        return block
+    for setting, value in (("MARKETING_VERSION", version), ("CURRENT_PROJECT_VERSION", build)):
+        block, count = re.subn(rf"\b{setting} = [^;]+;", f"{setting} = {value};", block)
+        if count != 1:
+            raise SystemExit(f"Unexpected {setting} count in application target")
+    updated.append(block)
+    return block
+
+result = re.sub(r"buildSettings = \{[^}]+\};", update, path.read_text())
+if len(updated) != 2:
+    raise SystemExit("Expected the Debug and Release application settings")
+path.write_text(result)
+PYTHON
 
 git -C "$REPO_ROOT" add "$PLIST_PATH" "$PBXPROJ_PATH"
 echo "Staged Info.plist and project.pbxproj."

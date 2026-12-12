@@ -39,7 +39,12 @@ CAPS = {
     "stream_output_with_diarization": OUTCOME, "language_policy": token("fixed", "automatic", "selectable"),
     "language_codes": array(S), "allows_prompt": B, "live_audio": B,
 }
+DEVICE = {
+    "device": token("cpu", "gpu"),
+    "backend": token("cpu", "metal", "mps", "cuda", "rocm", "vulkan"),
+}
 MODEL = {
+    **DEVICE,
     "id": ID, "object": lit("model"), "created": typ("integer", minimum=0), "owned_by": S,
     "provider": ID, "name": S, "type": lit("audio.transcription"), "aliases": array(S),
     "supports_streaming": B, "supports_live_streaming": B, "capabilities": ref("ModelCapabilities"), "default": B,
@@ -69,11 +74,11 @@ D = {
     "Models": obj({"object": lit("list"), "data": array(ref("Model")),
                    "defaults": ref("ModelDefaults"),
                    "stream_event_formats": array(token("openai"))}, ("object", "data", "defaults", "stream_event_formats")),
-    "Model": obj(MODEL, (k for k in MODEL if k not in ("aliases", "default"))),
+    "Model": obj(MODEL, (k for k in MODEL if k not in ("aliases", "default", *DEVICE))),
     "ModelDefaults": obj(MODEL_DEFAULTS, ("live",)),
     "ModelCapabilities": obj(CAPS, (k for k in CAPS if k not in ("stream_output_with_diarization", "language_codes"))),
     "ModelStatus": obj({"model": ID, "mode": MODE, "availability": token("local", "missing"),
-                        "resident": B}, ("model", "mode", "availability")),
+                        "resident": B, **DEVICE}, ("model", "mode", "availability")),
 }
 SSE_TYPES = ("TranscriptionTextDelta", "TranscriptionTextSegment", "TranscriptionTextDone", "TranscriptionStreamError")
 D["TranscriptionSSEEvent"] = union(*SSE_TYPES)
@@ -220,7 +225,7 @@ PATHS["/v1/realtime"] = {"get": {
 def build():
     media = {
         "openapi": "3.1.1",
-        "info": {"title": "WhisperServer Transcription API", "version": "1.0.0",
+        "info": {"title": "WhisperServer Transcription API", "version": "1.1.0",
                  "description": "Local transcription HTTP endpoints and supported WebSocket subsets."},
         "servers": [{"url": "http://localhost:12017"}],
         "security": [{}, {"bearerAuth": []}],

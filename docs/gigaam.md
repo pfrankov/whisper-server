@@ -4,7 +4,30 @@ GigaAM is a separate, opt-in Russian and English transcription model. It runs lo
 using the upstream Python ONNX streaming runner on CPU and does not change your
 selected model unless you choose it from the menu. The model will not be downloaded by an API request.
 
-## Setup
+## Console setup
+
+Use an absolute, private directory and Python 3.12. The CLI and the worker need the
+same `GIGAAM_ROOT`. No macOS application container is required.
+
+```sh
+export GIGAAM_ROOT="$PWD/.build/headless/gigaam"
+PYTHON=python3.12 bash scripts/setup_gigaam.sh
+bash scripts/setup_gigaam.sh --serve
+```
+
+In a second terminal at the repository root, run
+
+```sh
+export GIGAAM_ROOT="$PWD/.build/headless/gigaam"
+.build/headless/whisper-server transcribe jfk.wav --model gigaam-v4-rnnt
+.build/headless/whisper-server serve --model gigaam-v4-rnnt
+```
+
+The console uses the worker’s authenticated streaming connection for files and live inputs.
+A worker handles one such recording at a time. Stop the worker with Ctrl-C when finished.
+The CLI checks its lock and descriptor before listing the model.
+
+## Desktop setup
 
 Open WhisperServer once to create its macOS sandbox container. On Apple Silicon,
 run from this checkout with native arm64 Python 3.12 and Git:

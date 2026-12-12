@@ -5,6 +5,15 @@ the same release PR. Test the packaged app, including startup with no cached
 models and no network access. Use the existing required CI and independent review
 before merging.
 
+## Candidate artifacts
+
+Use the same tested commit for all release files. The native Parakeet job saves
+`whisper-server-desktop` after testing the signed, extracted app. Both headless
+jobs save their tested CLI archives. Compare the source manifest, desktop and CLI
+provenance revisions with the tag and verify both CLI version strings. Include the
+two CLI archives, app, source, schemas, provenance and demo in the release and
+recompute SHA256SUMS over all other files. Download and verify the published files.
+
 ## Demo video (required for every release)
 
 1. Use the release candidate. Show the most important change in a short clip

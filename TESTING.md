@@ -1,8 +1,16 @@
 # WhisperServer — Testing Guide (Simple)
 
-This document shows how to test WhisperServer quickly and reliably. The server is compatible with the OpenAI Whisper API and runs on your Mac.
+## Headless server on Linux and macOS
 
-## TL;DR
+Follow the [build prerequisites](docs/portability.md), then run `./scripts/build_headless.sh --test`.
+This builds the native TinyASR engine, checks the command line and WAV reader, starts a
+temporary loopback server without a display and sends real audio to the HTTP, SSE and
+WebSocket routes. No desktop app or running server is required.
+
+To check a release build, run `./scripts/build_headless.sh` and then
+`python3 scripts/test_headless.py .build/headless/whisper-server --models .build/headless/TinyASRModels`.
+
+## macOS desktop app
 1) Start the app (menu bar) and wait until the server is ready at http://localhost:12017
 2) Put a small audio file in the project root (for example `jfk.wav`)
 3) Run the test script: `./test_api.sh`

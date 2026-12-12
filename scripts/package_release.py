@@ -4,7 +4,7 @@ import json
 import os
 from pathlib import Path
 import plistlib
-import re
+from release_version import expected_app_version
 import shutil
 import subprocess
 
@@ -24,22 +24,6 @@ def run(*args):
 def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
-
-
-def expected_app_version():
-    project = Path('WhisperServer.xcodeproj/project.pbxproj').read_text()
-    settings = [
-        block for block in re.findall(r'buildSettings = \{[^}]+\};', project)
-        if 'PRODUCT_BUNDLE_IDENTIFIER = pfrankov.WhisperServer;' in block
-    ]
-    versions = {re.search(r'\bMARKETING_VERSION = ([^;]+);', block).group(1).strip() for block in settings}
-    builds = {re.search(r'\bCURRENT_PROJECT_VERSION = ([^;]+);', block).group(1).strip() for block in settings}
-    assert len(versions) == len(builds) == 1, 'Inconsistent app versions in project.pbxproj'
-    version = next(iter(versions))
-    build = next(iter(builds))
-    source_info = plistlib.loads(Path('WhisperServer/Info.plist').read_bytes())
-    assert source_info['CFBundleVersion'] == build, 'Source plist and project build numbers differ'
-    return version, build
 
 
 expected_version, expected_build = expected_app_version()

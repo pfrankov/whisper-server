@@ -332,6 +332,24 @@
     "Model": {
       "type": "object",
       "properties": {
+        "device": {
+          "type": "string",
+          "enum": [
+            "cpu",
+            "gpu"
+          ]
+        },
+        "backend": {
+          "type": "string",
+          "enum": [
+            "cpu",
+            "metal",
+            "mps",
+            "cuda",
+            "rocm",
+            "vulkan"
+          ]
+        },
         "id": {
           "type": "string",
           "minLength": 1
@@ -539,6 +557,24 @@
         },
         "resident": {
           "type": "boolean"
+        },
+        "device": {
+          "type": "string",
+          "enum": [
+            "cpu",
+            "gpu"
+          ]
+        },
+        "backend": {
+          "type": "string",
+          "enum": [
+            "cpu",
+            "metal",
+            "mps",
+            "cuda",
+            "rocm",
+            "vulkan"
+          ]
         }
       },
       "required": [

@@ -1,0 +1,4 @@
+module CWhisper [system] {
+    header "engine.h"
+    export *
+}

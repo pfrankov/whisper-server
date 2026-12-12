@@ -68,7 +68,9 @@ def verify(base, audio, diarized):
             assert error.code == 'model_not_found' and error.param == 'model', error
         else:
             raise AssertionError('The SDK did not receive the typed HTTP model error')
-    print('OpenAI SDK: batch, streamed deltas/done, diarization and HTTP errors passed')
+    print('OpenAI SDK: batch, streamed deltas/done and HTTP errors passed')
+    if diarized:
+        print('OpenAI SDK: diarization passed')
 
 
 def verify_realtime(base, audio):
