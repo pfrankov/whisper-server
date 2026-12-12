@@ -33,7 +33,8 @@ Use Ctrl-C or SIGTERM to stop. If the menu bar app is running, choose another po
 `serve --port 12018`. Choose a default file model with `serve --model large-v3-turbo-q5_0`.
 The console runs TinyASR, three Whisper variants and Parakeet TDT v2/v3 on CPU. It accepts
 WAV, MP3, M4A, AAC, FLAC, OGG and WebM files. TinyASR handles both live protocols.
-Optional local components add [speaker labels for Parakeet](docs/portability.md#speaker-labels)
+Optional local components add [Nemotron EN and Multilingual](docs/portability.md#optional-speech-models),
+[speaker labels for Parakeet and Nemotron](docs/portability.md#speaker-labels)
 and [GigaAM v4 file and live input](docs/gigaam.md#console-setup).
 The first request for a missing Whisper or Parakeet model downloads and verifies its weights.
 Use `--offline` to restrict the process to local models.

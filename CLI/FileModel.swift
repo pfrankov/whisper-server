@@ -10,14 +10,33 @@ enum FileModel: String, CaseIterable, Sendable {
     case whisperMedium = "medium-q5_0"
     case whisperTurbo = "large-v3-turbo-q5_0"
     case gigaAM = "gigaam-v4-rnnt"
+    case nemotronEN = "nemotron-speech-streaming-en-0.6b"
+    case nemotronMulti = "nemotron-3.5-asr-streaming-multilingual-0.6b"
     case parakeetV2 = "parakeet-tdt-0.6b-v2"
     case parakeet = "parakeet-tdt-0.6b-v3"
 
     init?(id: String) {
         let id = id.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if TinyASRService.matches(id) { self = .tinyASR }
-        else if id == "default" || id == "fluid-default" { self = .parakeet }
+        else if let model = Self.allCases.first(where: { $0.aliases?.contains(id) == true }) { self = model }
         else { self.init(rawValue: id) }
+    }
+
+    var aliases: [String]? {
+        switch self {
+        case .nemotronEN: return ["nemotron", "nemotron-en", "nemotron-streaming-en"]
+        case .nemotronMulti: return ["nemotron-multilingual", "nemotron-3.5", "nemotron-3.5-asr"]
+        case .parakeet: return ["default", "fluid-default"]
+        default: return nil
+        }
+    }
+
+    var isNemotron: Bool { self == .nemotronEN || self == .nemotronMulti }
+    var englishOnly: Bool { self == .parakeetV2 || self == .nemotronEN }
+    var available: Bool {
+        if self == .gigaAM { return GigaAMTranscriptionService.available }
+        if isNemotron { return RecognitionSession.installed(self) }
+        return true
     }
 
     var isParakeet: Bool { self == .parakeet || self == .parakeetV2 }
@@ -26,14 +45,14 @@ enum FileModel: String, CaseIterable, Sendable {
         switch self {
         case .tinyASR: return .tiny
         case .gigaAM: return .gigaam(live: true)
-        case .parakeet, .parakeetV2:
+        case .parakeet, .parakeetV2, .nemotronEN, .nemotronMulti:
             let speakers = SpeakerRecognition.directory != nil
             let files = ASRAPICapabilities.Format.allCases.filter { speakers || $0 != .diarizedJson }
             return .init(files: files, streams: speakers ? [.text, .json, .diarizedJson] : [.text, .json],
                          output: .final, diarization: speakers ? [.json, .verboseJson, .diarizedJson] : [],
                          streamDiarization: speakers ? [.json, .diarizedJson] : [],
-                         liveAudio: false, languagePolicy: self == .parakeetV2 ? .fixed : .automatic,
-                         languageCodes: self == .parakeetV2 ? ["en"] : nil)
+                         liveAudio: isNemotron, languagePolicy: englishOnly ? .fixed : (isNemotron ? .selectable : .automatic),
+                         languageCodes: englishOnly ? ["en"] : nil)
         default: return .whisper
         }
     }
@@ -49,12 +68,19 @@ enum FileModel: String, CaseIterable, Sendable {
             )
         }
         return APIModelResource(
-            id: rawValue, object: "model", ownedBy: isParakeet ? "nvidia" : "whisperserver", created: 0,
-            provider: isParakeet ? "parakeet" : "whisper",
-            name: isParakeet ? "Parakeet TDT 0.6B \(rawValue.suffix(2)) (CPU)" : "Whisper " + rawValue,
-            type: "audio.transcription", aliases: self == .parakeet ? ["default", "fluid-default"] : nil,
-            supportsStreaming: true, supportsLiveStreaming: false, capabilities: capabilities, isDefault: self == selected
+            id: rawValue, object: "model", ownedBy: isParakeet || isNemotron ? "nvidia" : "whisperserver", created: 0,
+            provider: isNemotron ? "nemotron" : (isParakeet ? "parakeet" : "whisper"),
+            name: displayName,
+            type: "audio.transcription", aliases: aliases,
+            supportsStreaming: true, supportsLiveStreaming: capabilities.liveAudio, capabilities: capabilities, isDefault: self == selected
         )
+    }
+
+    private var displayName: String {
+        if self == .nemotronEN { return "Nemotron Streaming EN (CPU)" }
+        if self == .nemotronMulti { return "Nemotron 3.5 Streaming Multilingual (CPU)" }
+        if isParakeet { return "Parakeet TDT 0.6B \(rawValue.suffix(2)) (CPU)" }
+        return "Whisper " + rawValue
     }
 
     func validate(language: String?, prompt: String? = nil) throws {
@@ -71,9 +97,14 @@ enum FileModel: String, CaseIterable, Sendable {
             guard GigaAMTranscriptionService.supportsLanguage(language) else {
                 throw Command.Invalid("GigaAM supports Russian and English.")
             }
-        case .parakeetV2:
+        case .nemotronMulti:
+            guard language.utf8.count <= 32, language.first?.isLetter == true,
+                  language.allSatisfy({ $0.isASCII && ($0.isLetter || $0 == "-" || $0 == "_") }) else {
+                throw Command.Invalid("Invalid language code.")
+            }
+        case .parakeetV2, .nemotronEN:
             guard language == "en" || language.hasPrefix("en-") || language.hasPrefix("en_") else {
-                throw Command.Invalid("Parakeet v2 supports English only.")
+                throw Command.Invalid("\(displayName) supports English only.")
             }
         case .parakeet: break // Parakeet v3 detects the language itself.
         default:
@@ -85,7 +116,7 @@ enum FileModel: String, CaseIterable, Sendable {
 
     var asset: Asset? {
         switch self {
-        case .tinyASR, .gigaAM: return nil
+        case .tinyASR, .gigaAM, .nemotronEN, .nemotronMulti: return nil
         case .whisperTiny:
             return Asset(filename: "ggml-\(rawValue).bin", bytes: 32_152_673,
                          sha: "818710568da3ca15689e31a743197b520007872ff9576237bda97bd1b469c3d7")

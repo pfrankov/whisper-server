@@ -68,17 +68,38 @@ Parakeet deliver their file events after inference. Whisper accepts an initial p
 
 Native live audio and [OpenAI Realtime](openai-realtime-transcription.md) use the
 same routes, PCM contracts and shared session limit as the desktop app. The optional
-[GigaAM worker](gigaam.md) adds bilingual file and live transcription. Nemotron and Cohere remain desktop-only.
+[GigaAM worker](gigaam.md) adds bilingual file and live transcription. Nemotron Unified and Cohere remain desktop-only.
+
+## Optional speech models
+
+Install the local Python 3.12 runtime in a trusted directory. Use one or both model
+flags. Set the same absolute directory for the CLI or service that should use them.
+
+```sh
+export WHISPER_RUNTIME_DIR="$PWD/.build/headless/runtime"
+python3.12 scripts/setup_runtime.py "$WHISPER_RUNTIME_DIR" \
+  --model nemotron-speech-streaming-en-0.6b \
+  --model nemotron-3.5-asr-streaming-multilingual-0.6b
+.build/headless/whisper-server transcribe jfk.wav --model nemotron-en --language en
+.build/headless/whisper-server serve --model nemotron-multilingual
+```
+
+The 560 ms INT8 [sherpa-onnx exports](https://github.com/k2-fsa/sherpa-onnx/releases/tag/asr-models)
+download during setup (464 MB English, 475 MB multilingual). Both support CLI, file HTTP, SSE,
+native live and OpenAI Realtime. Select the live model explicitly in each session. The
+multilingual variant supports automatic language selection and locale hints such as `ru-RU`.
+Each live session owns a separate CPU process connected by a private socket. Install
+speaker detection in the same directory to add file speaker labels.
 
 ## Speaker labels
 
-Parakeet v2 and v3 can identify speakers locally with the optional sherpa-onnx runtime.
+Parakeet and Nemotron can identify speakers locally with the optional sherpa-onnx runtime.
 Use Python 3.12 with venv and install it in a trusted directory. Initial setup downloads
 the Reverb v1 segmentation model and the 3D-Speaker embedding model with SHA-256 checks.
 
 ```sh
-export WHISPER_SPEAKER_DIR="$PWD/.build/headless/speakers"
-python3.12 scripts/setup_speakers.py "$WHISPER_SPEAKER_DIR"
+export WHISPER_RUNTIME_DIR="$PWD/.build/headless/runtime"
+python3.12 scripts/setup_runtime.py "$WHISPER_RUNTIME_DIR" --speakers
 .build/headless/whisper-server transcribe meeting.m4a --model parakeet-tdt-0.6b-v3 --format diarized_json
 .build/headless/whisper-server serve --model parakeet-tdt-0.6b-v3
 ```

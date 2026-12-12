@@ -24,7 +24,8 @@ struct Command {
 
     Options:
       --model ID          tinyasr (default), tiny-q5_1, medium-q5_0, large-v3-turbo-q5_0,
-                          parakeet-tdt-0.6b-v2, parakeet-tdt-0.6b-v3 or gigaam-v4-rnnt
+                          parakeet-tdt-0.6b-v2, parakeet-tdt-0.6b-v3, gigaam-v4-rnnt,
+                          nemotron-en or nemotron-multilingual
       --models DIRECTORY  Local model cache
       --offline           Never download missing weights
       --format FORMAT     text (default), json, verbose_json, srt, vtt or diarized_json
@@ -34,6 +35,7 @@ struct Command {
     Set WHISPER_API_KEY to require a bearer token for non-loopback clients.
     Transcribe prints the text of one audio file to stdout without starting a server.
     For gigaam-v4-rnnt, start its separate worker and set GIGAAM_ROOT.
+    For Nemotron or speaker labels, run scripts/setup_runtime.py and set WHISPER_RUNTIME_DIR.
     Models default to the TinyASRModels directory next to the executable.
     """
 

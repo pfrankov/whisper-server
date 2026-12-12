@@ -13,6 +13,7 @@ import time
 import uuid
 
 from openai_sse_contract import assert_transcript, read_stream
+from test_live_models import smoke as check_live_model
 from test_openai_realtime import check as check_realtime
 from test_tinyasr_live import check_live
 
@@ -22,6 +23,7 @@ FIXTURE = Path(__file__).resolve().parents[1] / "jfk.wav"
 MODEL = "tinyasr-en-ru-uk"
 WHISPER = "tiny-q5_1"
 PARAKEET = "parakeet-tdt-0.6b-v3"
+NEMOTRON = {"nemotron-speech-streaming-en-0.6b", "nemotron-3.5-asr-streaming-multilingual-0.6b"}
 ENDPOINT = "/v1/audio/transcriptions"
 
 
@@ -99,7 +101,7 @@ def check_cpu_models(port):
         assert_transcript(events, check_text, minimum_deltas=1)
         print(f"{model} batch and file SSE passed.", flush=True)
     assert not request(port, ENDPOINT + "/status?model=" + WHISPER)["resident"]
-    if os.environ.get("WHISPER_SPEAKER_DIR"):
+    if os.environ.get("WHISPER_RUNTIME_DIR") and (Path(os.environ["WHISPER_RUNTIME_DIR"]) / "speaker_turns.py").exists():
         options = dict(model=PARAKEET, audio=FIXTURE.read_bytes(), response_format="diarized_json")
         labeled = request(port, ENDPOINT, **options)
         check_text(labeled["text"])
@@ -136,8 +138,12 @@ def check_server(process, port, transcript):
         raise TimeoutError("Server did not start listening")
 
     entries = {item["id"]: item for item in catalog["data"]}
-    assert set(entries) == {MODEL, WHISPER, "medium-q5_0", "large-v3-turbo-q5_0", "parakeet-tdt-0.6b-v2", PARAKEET}, entries.keys()
-    assert [name for name, item in entries.items() if item["supports_live_streaming"]] == [MODEL]
+    optional = set()
+    if root := os.environ.get("WHISPER_RUNTIME_DIR"):
+        optional = {name for name in NEMOTRON if (Path(root) / name / "tokens.txt").exists()}
+    required = {MODEL, WHISPER, "medium-q5_0", "large-v3-turbo-q5_0", "parakeet-tdt-0.6b-v2", PARAKEET}
+    assert set(entries) == required | optional, entries.keys()
+    assert {name for name, item in entries.items() if item["supports_live_streaming"]} == {MODEL} | optional
     model = entries[MODEL]
     assert model["id"] == MODEL and "tinyasr" in model["aliases"], model
     assert catalog["defaults"] == dict.fromkeys(("batch", "file_stream", "live"), MODEL), catalog
@@ -148,6 +154,18 @@ def check_server(process, port, transcript):
     base = f"http://{HOST}:{port}"
     check_live(base, FIXTURE)
     check_realtime(base, FIXTURE)
+    for name in sorted(optional):
+        status = request(port, ENDPOINT + "/status?mode=live&model=" + name)
+        assert status["availability"] == "local" and not status["resident"], status
+        options = dict(model=name, audio=FIXTURE.read_bytes(), language="en")
+        check_text(request(port, ENDPOINT, **options)["text"])
+        events = request(port, ENDPOINT, **options, stream="true", mime="text/event-stream")
+        assert_transcript(events, check_text, minimum_deltas=1)
+        if "multilingual" not in name:
+            request(port, ENDPOINT, model=name, audio=FIXTURE.read_bytes(), language="ru", status=400)
+        check_live_model(base, FIXTURE, name, "en", ["country"])
+        check_realtime(base, FIXTURE, model=name, expected_model=name)
+        print(f"{name} batch, SSE, native live and Realtime passed.", flush=True)
 
 
 def main():

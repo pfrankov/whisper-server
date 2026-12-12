@@ -49,6 +49,16 @@ extension CommandTests {
         XCTAssertThrowsError(try Command(arguments: ["transcribe", "a.mp3", "--prompt", "x"], executable: executable))
     }
 
+    func testNemotronCapabilitiesAndLanguageHints() throws {
+        XCTAssertEqual(FileModel(id: "nemotron"), .nemotronEN)
+        XCTAssertEqual(FileModel(id: "nemotron-multilingual"), .nemotronMulti)
+        XCTAssertTrue(FileModel.nemotronMulti.capabilities.liveAudio)
+        XCTAssertThrowsError(try FileModel.nemotronEN.validate(language: "ru"))
+        XCTAssertNoThrow(try FileModel.nemotronMulti.validate(language: "ru-RU"))
+        XCTAssertThrowsError(try FileModel.nemotronMulti.validate(language: "--check"))
+        XCTAssertThrowsError(try FileModel.nemotronMulti.validate(language: "en", prompt: "hello"))
+    }
+
     func testParakeetLanguages() throws {
         for language in ["en", "en-us", "auto"] {
             XCTAssertNoThrow(try FileModel.parakeetV2.validate(language: language))

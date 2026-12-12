@@ -45,7 +45,7 @@ enum WhisperServerCLI {
                         segments.append(.init(startTime: piece.start, endTime: piece.end, text: piece.text))
                     }
                 } else {
-                    try await engine.prepare(command.model)
+                    try await engine.prepare(command.model, language: language)
                     if command.format == .diarizedJson {
                         let result = try await SpeakerRecognition.recognize(samples, model: command.model, engine: engine)
                         print(try result.render(command.format))

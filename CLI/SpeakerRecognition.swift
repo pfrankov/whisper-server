@@ -1,7 +1,7 @@
 import Foundation
 import Vapor
 
-/// Identify speaker turns locally, then transcribe each turn with Parakeet TDT.
+/// Identify speaker turns locally, then transcribe each turn with the selected engine.
 struct SpeakerRecognition {
     private struct Turn: Decodable {
         let speaker: Int
@@ -10,13 +10,8 @@ struct SpeakerRecognition {
     }
 
     static let directory: URL? = {
-        guard let path = ProcessInfo.processInfo.environment["WHISPER_SPEAKER_DIR"], path.hasPrefix("/") else {
-            return nil
-        }
-        let root = URL(fileURLWithPath: path, isDirectory: true)
-        let required = ["venv/bin/python", "speaker_turns.py", "segmentation.onnx", "embedding.onnx"]
-        return required.allSatisfy { FileManager.default.isReadableFile(atPath: root.appendingPathComponent($0).path) }
-            ? root : nil
+        guard let root = RecognitionRuntime.root else { return nil }
+        return RecognitionRuntime.has(["speaker_turns.py", "segmentation.onnx", "embedding.onnx"], in: root) ? root : nil
     }()
 
     let wire: OpenAIAudioWire.Diarized

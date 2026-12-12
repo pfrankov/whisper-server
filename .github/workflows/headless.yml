@@ -41,8 +41,8 @@ jobs:
               DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends python3 python3-venv build-essential cmake ffmpeg
               swift --version
               rustc --version
-              export WHISPER_SPEAKER_DIR=/tmp/whisper-speakers
-              python3 scripts/setup_speakers.py "$WHISPER_SPEAKER_DIR"
+              export WHISPER_RUNTIME_DIR=/tmp/whisper-runtime
+              python3 scripts/setup_runtime.py "$WHISPER_RUNTIME_DIR" --speakers --model nemotron-3.5-asr-streaming-multilingual-0.6b
               scripts/build_headless.sh --test
             '
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
@@ -57,8 +57,8 @@ jobs:
           if ! command -v ffmpeg >/dev/null; then
             HOMEBREW_NO_AUTO_UPDATE=1 brew install ffmpeg
           fi
-          export WHISPER_SPEAKER_DIR="$RUNNER_TEMP/whisper-speakers"
-          python3 scripts/setup_speakers.py "$WHISPER_SPEAKER_DIR"
+          export WHISPER_RUNTIME_DIR="$RUNNER_TEMP/whisper-runtime"
+          python3 scripts/setup_runtime.py "$WHISPER_RUNTIME_DIR" --speakers --model nemotron-speech-streaming-en-0.6b
           scripts/build_headless.sh --test
       - name: Verify the locked Swift dependencies
         run: git diff --exit-code -- Package.resolved

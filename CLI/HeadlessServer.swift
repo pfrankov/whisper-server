@@ -7,6 +7,9 @@ enum HeadlessServer {
         if selected == .gigaAM && !GigaAMTranscriptionService.available {
             throw Command.Invalid("Start the GigaAM worker and set GIGAAM_ROOT.")
         }
+        if selected.isNemotron && !selected.available {
+            throw Command.Invalid("Install the requested Nemotron model with scripts/setup_runtime.py and set WHISPER_RUNTIME_DIR.")
+        }
         let key = ProcessInfo.processInfo.environment["WHISPER_API_KEY"]
         if let key, key.isEmpty || key.utf8.count > 128 || !key.utf8.allSatisfy({ (33...126).contains($0) }) {
             throw Command.Invalid("WHISPER_API_KEY must contain 1 to 128 printable ASCII characters without spaces.")
@@ -44,7 +47,7 @@ enum HeadlessServer {
     private static func register(on app: Application, decoder: TinyASRDecoder, engine: CPURecognition, selected: FileModel) {
         let id = TinyASRService.id
         app.get("v1", "models") { _ -> APIModelListResponse in
-            let models = FileModel.allCases.filter { $0 != .gigaAM || GigaAMTranscriptionService.available }
+            let models = FileModel.allCases.filter(\.available)
             return APIModelListResponse(
                 object: "list", data: models.map { $0.resource(selected: selected) },
                 defaults: .init(batch: selected.rawValue, fileStream: selected.rawValue, live: id), stream_event_formats: ["openai"]
@@ -69,11 +72,21 @@ enum HeadlessServer {
                 return .init(model: model.rawValue, mode: mode, availability: ready ? .local : .missing, resident: ready)
             }
             let resident = await engine.resident
-            let local = model.asset?.present(in: engine.directory) ?? true
+            let local = model.asset?.present(in: engine.directory) ?? model.available
             return .init(model: model.rawValue, mode: mode, availability: local ? .local : .missing,
                          resident: model == .tinyASR || resident == model)
         }
         let catalog = LiveModelCatalog(defaultModelID: id) { model, language in
+            if let name = model, let choice = FileModel(id: name), choice.isNemotron {
+                let code = ASRLanguage.normalize(language)
+                do { try choice.validate(language: code) }
+                catch { throw Abort(.badRequest, reason: error.localizedDescription) }
+                return LiveModel(
+                    id: choice.rawValue, heavy: true, downloadsMissingAssets: false,
+                    checkAvailability: { choice.available },
+                    createSession: { try await RecognitionSession.make(model: choice, language: code) }
+                )
+            }
             if let model, FileModel(id: model) == .gigaAM {
                 guard GigaAMTranscriptionService.supportsLanguage(ASRLanguage.normalize(language)) else {
                     throw Abort(.badRequest, reason: "GigaAM supports Russian and English.")

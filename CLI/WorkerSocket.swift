@@ -5,30 +5,55 @@ import Glibc
 import Darwin
 #endif
 
-/// File and live requests use the same authenticated loopback stream.
-final class GigaAMConnection: Sendable {
+typealias GigaAMConnection = WorkerSocket
+
+/// Async I/O for the authenticated loopback worker and private child sockets.
+final class WorkerSocket: Sendable {
     private let fd: Int32
-    private typealias Failure = GigaAMTranscriptionService.Failure
+    private enum Failure: Error { case workerUnavailable, invalidAudio, invalidWorkerOutput }
+
+    #if os(Linux)
+    private static let socketType = Int32(SOCK_STREAM.rawValue)
+    #else
+    private static let socketType = SOCK_STREAM
+    #endif
+
+    private static func configure(_ fd: Int32, seconds: Int) throws {
+        var timeout = timeval(tv_sec: seconds, tv_usec: 0)
+        for key in [SO_RCVTIMEO, SO_SNDTIMEO] {
+            guard setsockopt(fd, SOL_SOCKET, key, &timeout, socklen_t(MemoryLayout<timeval>.size)) == 0
+            else { throw Failure.workerUnavailable }
+        }
+        #if !os(Linux)
+        var yes: Int32 = 1
+        guard setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &yes, 4) == 0 else { throw Failure.workerUnavailable }
+        #endif
+    }
+
+    private init(fd: Int32) { self.fd = fd }
+
+    static func launch(_ child: Process) async throws -> WorkerSocket {
+        try await perform {
+            var pair: [Int32] = [-1, -1]
+            guard socketpair(AF_UNIX, socketType, 0, &pair) == 0 else { throw Failure.workerUnavailable }
+            let parent = WorkerSocket(fd: pair[0])
+            let stream = FileHandle(fileDescriptor: pair[1], closeOnDealloc: true)
+            defer { try? stream.close() }
+            guard fcntl(pair[0], F_SETFD, FD_CLOEXEC) == 0 else { throw Failure.workerUnavailable }
+            try configure(pair[0], seconds: 60)
+            child.standardInput = stream
+            child.standardOutput = stream
+            try child.run()
+            return parent
+        }
+    }
 
     init(port: UInt16) async throws {
         fd = try await Self.perform {
-            #if os(Linux)
-            let socketType = Int32(SOCK_STREAM.rawValue)
-            #else
-            let socketType = SOCK_STREAM
-            #endif
-            let fd = socket(AF_INET, socketType, 0)
+            let fd = socket(AF_INET, Self.socketType, 0)
             guard fd >= 0 else { throw Failure.workerUnavailable }
             do {
-                var timeout = timeval(tv_sec: 15, tv_usec: 0)
-                for key in [SO_RCVTIMEO, SO_SNDTIMEO] {
-                    guard setsockopt(fd, SOL_SOCKET, key, &timeout, socklen_t(MemoryLayout<timeval>.size)) == 0
-                    else { throw Failure.workerUnavailable }
-                }
-                #if !os(Linux)
-                var yes: Int32 = 1
-                guard setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &yes, 4) == 0 else { throw Failure.workerUnavailable }
-                #endif
+                try Self.configure(fd, seconds: 15)
                 var address = sockaddr_in()
                 address.sin_family = sa_family_t(AF_INET)
                 address.sin_port = port.bigEndian

@@ -47,7 +47,7 @@ enum FileTranscription {
                 return input.format.response(body: body)
             }
             if model != .tinyASR {
-                do { try await engine.prepare(model) }
+                do { try await engine.prepare(model, language: input.language) }
                 catch is CancellationError { throw CancellationError() }
                 catch { throw Abort(.serviceUnavailable, reason: "Could not load the requested model") }
             }

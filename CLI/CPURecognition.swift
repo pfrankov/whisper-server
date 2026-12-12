@@ -29,10 +29,11 @@ actor CPURecognition {
     }
 
     private var context: Context?
+    private var nemotron: (model: FileModel, language: String?, session: RecognitionSession)?
     nonisolated let directory: URL
     nonisolated let offline: Bool
     private let threads = Int32(max(1, min(4, ProcessInfo.processInfo.activeProcessorCount)))
-    var resident: FileModel? { context?.model }
+    var resident: FileModel? { context?.model ?? nemotron?.model }
 
     init(directory: URL, offline: Bool) {
         self.directory = directory
@@ -41,11 +42,19 @@ actor CPURecognition {
         parakeet_log_set({ _, _, _ in }, nil)
     }
 
-    func prepare(_ model: FileModel) async throws {
+    func prepare(_ model: FileModel, language: String?) async throws {
+        if model.isNemotron {
+            guard nemotron?.model != model || nemotron?.language != language else { return }
+            context = nil
+            nemotron = nil
+            nemotron = (model, language, try await RecognitionSession.make(model: model, language: language))
+            return
+        }
         guard model != resident, let asset = model.asset else { return }
         let file = try await asset.prepare(in: directory, offline: offline)
         try Task.checkCancellation()
         context = nil
+        nemotron = nil
         context = try Context(model: model, file: file)
     }
 
@@ -67,8 +76,25 @@ actor CPURecognition {
         return result
     }
 
-    func recognize(_ samples: [Float], model: FileModel, language: String?, prompt: String?) throws
+    func recognize(_ samples: [Float], model: FileModel, language: String?, prompt: String?) async throws
         -> [WhisperSubtitleFormatter.TranscriptionSegment] {
+        if let worker = nemotron, worker.model == model, !samples.isEmpty {
+            var segments = [WhisperSubtitleFormatter.TranscriptionSegment]()
+            do {
+                for range in Self.windows(samples) {
+                    let text = try await worker.session.recognize(samples[range])
+                    let rate = AudioFileLimits.targetRate
+                    if !text.isEmpty {
+                        segments.append(.init(startTime: Double(range.lowerBound) / rate,
+                                              endTime: Double(range.upperBound) / rate, text: text))
+                    }
+                }
+            } catch {
+                nemotron = nil
+                throw error
+            }
+            return segments
+        }
         guard let context, context.model == model, !samples.isEmpty else {
             throw Command.Invalid("Recognition model or audio is missing.")
         }
