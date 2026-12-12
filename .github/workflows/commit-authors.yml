@@ -1,0 +1,30 @@
+name: Commit authors
+
+on:
+  push:
+  pull_request:
+    types: [opened, synchronize, reopened, edited, ready_for_review]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  commit-authors:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check history using the policy on main
+        shell: bash
+        run: |
+          git show refs/remotes/origin/main:scripts/check_commit_authors.py > "$RUNNER_TEMP/check_commit_authors.py"
+          python3 -I "$RUNNER_TEMP/check_commit_authors.py" --trusted-main refs/remotes/origin/main ci "$GITHUB_SHA"
+      - name: Test attribution policy
+        run: python3 -m unittest discover -s scripts -p test_commit_authors.py
