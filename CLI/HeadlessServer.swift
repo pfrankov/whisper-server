@@ -3,7 +3,7 @@ import NIOCore
 import Vapor
 
 enum HeadlessServer {
-    static func run(host: String, port: Int, decoder: TinyASRDecoder) async throws {
+    static func run(host: String, port: Int, decoder: TinyASRDecoder, engine: CPURecognition, selected: FileModel) async throws {
         let key = ProcessInfo.processInfo.environment["WHISPER_API_KEY"]
         if let key, key.isEmpty || key.utf8.count > 128 || !key.utf8.allSatisfy({ (33...126).contains($0) }) {
             throw Command.Invalid("WHISPER_API_KEY must contain 1 to 128 printable ASCII characters without spaces.")
@@ -14,7 +14,7 @@ enum HeadlessServer {
         app.http.server.configuration.port = port
         app.middleware.use(OpenAIAudioErrorMiddleware())
         app.middleware.use(APIKeyAuthMiddleware(isRequired: { key != nil }, currentKey: { key }))
-        register(on: app, decoder: decoder)
+        register(on: app, decoder: decoder, engine: engine, selected: selected)
         do {
             try await app.execute()
         } catch {
@@ -38,19 +38,30 @@ enum HeadlessServer {
         return parsed
     }
 
-    private static func register(on app: Application, decoder: TinyASRDecoder) {
+    private static func register(on app: Application, decoder: TinyASRDecoder, engine: CPURecognition, selected: FileModel) {
         let id = TinyASRService.id
         app.get("v1", "models") { _ -> APIModelListResponse in
             APIModelListResponse(
-                object: "list", data: [.tiny(isDefault: true)],
-                defaults: .init(batch: id, fileStream: id, live: id), stream_event_formats: ["openai"]
+                object: "list", data: FileModel.allCases.map { $0.resource(selected: selected) },
+                defaults: .init(batch: selected.rawValue, fileStream: selected.rawValue, live: id), stream_event_formats: ["openai"]
             )
         }
-        app.get("v1", "audio", "transcriptions", "status") { request -> ASRModelReadiness.Status in
+        app.get("v1", "audio", "transcriptions", "status") { request async throws -> ASRModelReadiness.Status in
             let options = try request.query.decode(ASRModelReadiness.Options.self)
             guard options.diarize != true else { throw Abort(.badRequest, reason: "Diarization is not supported") }
-            _ = try resolve(model: options.model, language: options.language)
-            return .init(model: id, mode: options.mode ?? .batch, availability: .local, resident: true)
+            let mode = options.mode ?? .batch
+            let name = options.model?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let defaultID = mode == .live ? id : selected.rawValue
+            guard let model = FileModel(id: name.isEmpty ? defaultID : name),
+                  mode != .live || model.capabilities.liveAudio else {
+                throw Abort(.badRequest, reason: "Model not available for this mode")
+            }
+            do { try model.validate(language: ASRLanguage.normalize(options.language)) }
+            catch { throw Abort(.badRequest, reason: error.localizedDescription) }
+            let resident = await engine.resident
+            let local = model.asset?.present(in: engine.directory) ?? true
+            return .init(model: model.rawValue, mode: mode, availability: local ? .local : .missing,
+                         resident: model == .tinyASR || resident == model)
         }
         let catalog = LiveModelCatalog(defaultModelID: id) { model, language in
             let parsed = try resolve(model: model, language: language)
@@ -63,6 +74,6 @@ enum HeadlessServer {
         let sessions = LiveSessionLimit()
         ASRLiveRoute.register(on: app, catalog: catalog, sessions: sessions)
         OpenAIRealtimeTranscription.register(on: app, catalog: catalog, sessions: sessions)
-        FileTranscription.register(on: app, decoder: decoder)
+        FileTranscription.register(on: app, decoder: decoder, engine: engine, selected: selected)
     }
 }

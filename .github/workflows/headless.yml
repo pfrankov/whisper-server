@@ -38,7 +38,7 @@ jobs:
             bash -ec '
               export PATH="/opt/rust/bin:$PATH"
               apt-get update -qq
-              DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends python3
+              DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends python3 cmake ffmpeg
               swift --version
               rustc --version
               scripts/build_headless.sh --test
@@ -47,6 +47,10 @@ jobs:
         if: runner.os == 'macOS'
         env:
           DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
-        run: scripts/build_headless.sh --test
+        run: |
+          if ! command -v ffmpeg >/dev/null; then
+            HOMEBREW_NO_AUTO_UPDATE=1 brew install ffmpeg
+          fi
+          scripts/build_headless.sh --test
       - name: Verify the locked Swift dependencies
         run: git diff --exit-code -- Package.resolved

@@ -11,7 +11,7 @@ extension FileTranscriptionRequest {
     }
 
     /// The caller supplies decoded audio or a platform-specific file reader. Both use the same response contract.
-    func tinyASRResponse(
+    func fileResponse(
         _ request: Request,
         lease: FileTranscriptionSlot.Lease,
         transcribe: @escaping (_ emit: (TinyASRDecoder.Piece) async throws -> Void) async throws -> TimeInterval
@@ -38,21 +38,27 @@ extension FileTranscriptionRequest {
             throw Abort(.badRequest, reason: "TinyASR requires a valid audio file")
         }
 
+        return format.response(body: try format.render(segments, duration: duration))
+    }
+}
+
+extension WhisperSubtitleFormatter.ResponseFormat {
+    func render(_ segments: [WhisperSubtitleFormatter.TranscriptionSegment], duration: TimeInterval) throws -> String {
         let transcript = segments.map(\.text).joined(separator: " ")
         let output: String?
-        switch format {
+        switch self {
         case .text: output = transcript
         case .srt: output = WhisperSubtitleFormatter.formatAsSRT(segments: segments)
         case .vtt: output = WhisperSubtitleFormatter.formatAsVTT(segments: segments)
         case .diarizedJson:
-            throw Abort(.badRequest, reason: "TinyASR does not support diarization")
+            throw Abort(.badRequest, reason: "This model does not support diarization")
         case .json: output = OpenAIAudioWire.jsonString(["text": transcript])
         case .verboseJson:
             output = OpenAIAudioWire.verboseJSON(
                 payload: ["text": transcript], segments: segments, duration: duration
             )
         }
-        guard let output else { throw Abort(.internalServerError, reason: "Could not encode TinyASR output") }
-        return format.response(body: output)
+        guard let output else { throw Abort(.internalServerError, reason: "Could not encode transcription") }
+        return output
     }
 }

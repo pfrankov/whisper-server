@@ -3,7 +3,7 @@ import Foundation
 struct Command {
     enum Action {
         case serve(host: String, port: Int)
-        case transcribe(file: URL, language: TinyASRDecoder.Language)
+        case transcribe(file: URL, language: String)
     }
 
     struct Invalid: LocalizedError {
@@ -11,14 +11,27 @@ struct Command {
         init(_ message: String) { errorDescription = message }
     }
 
+    typealias Format = WhisperSubtitleFormatter.ResponseFormat
+    var model = FileModel.tinyASR
+    var prompt: String?
+    var format = Format.text
+    var offline = false
+
     static let help = """
     Usage:
-      whisper-server serve [--host ADDRESS] [--port PORT] [--models DIRECTORY]
-      whisper-server transcribe FILE.wav [--language auto|en|ru|uk] [--models DIRECTORY]
+      whisper-server serve [--host ADDRESS] [--port PORT] [OPTIONS]
+      whisper-server transcribe FILE [--language CODE] [--prompt TEXT] [--format FORMAT] [OPTIONS]
+
+    Options:
+      --model ID          tinyasr (default), tiny-q5_1, medium-q5_0, large-v3-turbo-q5_0, parakeet-tdt-0.6b-v3
+      --models DIRECTORY  Local model cache
+      --offline           Never download missing weights
+      --format FORMAT     text (default), json, verbose_json, srt or vtt
+      --prompt TEXT       Initial context for Whisper
 
     Serve runs in the foreground on 127.0.0.1:12017 by default. Stop with Ctrl-C or SIGTERM.
     Set WHISPER_API_KEY to require a bearer token for non-loopback clients.
-    Transcribe prints the text of one 16-bit PCM WAV file to stdout without starting a server.
+    Transcribe prints the text of one audio file to stdout without starting a server.
     Models default to the TinyASRModels directory next to the executable.
     """
 
@@ -34,7 +47,7 @@ struct Command {
         var host = "127.0.0.1"
         var port = 12017
         var models = executable.deletingLastPathComponent().appendingPathComponent("TinyASRModels")
-        var language = TinyASRDecoder.Language.auto
+        var language = "auto"
         var file: URL?
         var seen = Set<String>()
         while let option = args.next() {
@@ -43,6 +56,10 @@ struct Command {
                 continue
             }
             guard seen.insert(option).inserted else { throw Invalid("Repeated option: \(option)") }
+            if option == "--offline" {
+                offline = true
+                continue
+            }
             guard let value = args.next(), !value.isEmpty, !value.hasPrefix("--") else {
                 throw Invalid("Expected a value for \(option). See --help.")
             }
@@ -57,21 +74,29 @@ struct Command {
                 }
                 port = number
             case "--language" where !isServer:
-                guard let parsed = TinyASRDecoder.Language.parse(value) else {
-                    throw Invalid("Expected language auto, en, ru or uk.")
+                language = value.lowercased()
+            case "--prompt" where !isServer:
+                prompt = value
+            case "--format" where !isServer:
+                guard let parsed = Format(rawValue: value), parsed != .diarizedJson else {
+                    throw Invalid("Unsupported output format.")
                 }
-                language = parsed
+                format = parsed
+            case "--model":
+                guard let selected = FileModel(id: value) else { throw Invalid("Unknown model. See --help.") }
+                model = selected
             default:
                 throw Invalid("Unexpected argument: \(option). See --help.")
             }
         }
         self.models = models
         if let file {
+            try model.validate(language: language, prompt: prompt)
             action = .transcribe(file: file, language: language)
         } else if isServer {
             action = .serve(host: host, port: port)
         } else {
-            throw Invalid("Expected a WAV file. See --help.")
+            throw Invalid("Expected an audio file. See --help.")
         }
     }
 }

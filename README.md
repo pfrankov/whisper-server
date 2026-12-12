@@ -11,7 +11,7 @@ See the [latest release](https://github.com/pfrankov/whisper-server/releases/lat
 
 ## Command-line server on Linux and macOS
 
-Build from source with Swift 6.4, Python 3, Git and Rust 1.91.1 via rustup.
+Build from source with Swift 6.4, Python 3, Git, CMake, FFmpeg 7+ and Rust 1.91.1 via rustup.
 The first build fetches pinned Swift dependencies and verifies the TinyASR model and VAD files.
 Subsequent runs work offline.
 
@@ -19,6 +19,7 @@ Subsequent runs work offline.
 rustup toolchain install 1.91.1 --profile minimal
 ./scripts/build_headless.sh
 .build/headless/whisper-server transcribe jfk.wav --language en
+.build/headless/whisper-server transcribe jfk.wav --model tiny-q5_1 --language en --format srt
 .build/headless/whisper-server serve
 ```
 
@@ -29,8 +30,11 @@ curl -fsS http://127.0.0.1:12017/v1/audio/transcriptions -F file=@jfk.wav -F lan
 ```
 
 Use Ctrl-C or SIGTERM to stop. If the menu bar app is running, choose another port with
-`serve --port 12018`. The console build currently supports TinyASR on CPU (English, Russian,
-Ukrainian), PCM16 WAV files, SSE and both live WebSocket protocols.
+`serve --port 12018`. Choose a default file model with `serve --model large-v3-turbo-q5_0`.
+The console runs TinyASR, three Whisper variants and Parakeet TDT v3 on CPU. It accepts
+WAV, MP3, M4A, AAC, FLAC, OGG and WebM files. TinyASR also handles both live protocols.
+The first request for a missing Whisper or Parakeet model downloads and verifies its weights.
+Use `--offline` to restrict the process to local models.
 See [headless setup and deployment](docs/portability.md) for network access, model paths and testing.
 
 ## macOS app features

@@ -6,7 +6,7 @@ Windows is not a tested target.
 
 ## Run from source
 
-Use Swift 6.4 with a native C toolchain, Git, Python 3.9+ and rustup with Rust 1.91.1.
+Use Swift 6.4 with a native C toolchain, Git, CMake, FFmpeg 7+, Python 3.9+ and rustup with Rust 1.91.1.
 On macOS use Apple Silicon and macOS 27 or later. Select the full Xcode installation
 for XCTest. The Linux CI job uses Ubuntu 26.04 on x86-64.
 
@@ -22,8 +22,19 @@ The build produces `.build/headless/whisper-server` and an adjacent `TinyASRMode
 Keep them together on the same platform with the Swift runtime installed, or pass
 `--models /absolute/path/to/TinyASRModels` to either command. The directory must contain
 `en-ru-uk.tzf` and `silero_vad.onnx`. Set `TINYASR_ASSETS_DIR` at build time to stage an
-existing copy. Runtime verifies both files before serving, never downloads models, and
-exits with a nonzero status on invalid assets or a bind failure.
+existing copy. The server verifies TinyASR at startup for the live routes. Whisper and
+Parakeet use a separate file model cache in the same directory. At most one of these
+larger models is resident at a time. On first use the process downloads missing weights
+from a pinned Hugging Face revision, verifies size and SHA-256, then activates the model.
+Local files are also checked before loading. Use `--offline` to disable downloads.
+A missing offline file model produces HTTP 503. It never silently switches engines.
+
+```sh
+.build/headless/whisper-server transcribe interview.m4a --model medium-q5_0 --language ru --format srt > interview.srt
+.build/headless/whisper-server serve --model tiny-q5_1 --port 12018
+curl -fsS http://127.0.0.1:12018/v1/audio/transcriptions -F file=@jfk.wav -F model=parakeet-tdt-0.6b-v3
+```
+
 See [distribution notes](distribution-licensing.md) before redistributing the binary.
 
 The default bind address is loopback. For LAN access set `WHISPER_API_KEY` in the
@@ -35,15 +46,28 @@ A service manager can run the same foreground command and stop it with SIGTERM.
 
 ## Current API
 
-* `GET /v1/models` and `GET /v1/audio/transcriptions/status` describe the loaded CPU model.
-  The canonical ID is `tinyasr-en-ru-uk`, with alias `tinyasr`.
-* `POST /v1/audio/transcriptions` accepts PCM16 RIFF/WAV, mono or stereo, 8–48 kHz.
-  The multipart body is limited to 128 MiB and decoded audio to two hours. Use
-  `language=en`, `ru`, `uk` or `auto`. File formats are JSON, text, SRT, VTT and verbose JSON.
-  For incremental SSE set `stream=true` with JSON or text.
-* Native live audio and [OpenAI Realtime](openai-realtime-transcription.md) use the
-  same routes, PCM contracts and shared session limit as the desktop app.
-* The CLI does not load whisper.cpp, FluidAudio or GigaAM. It does not offer diarization.
+| File model ID | Engine | Extra download | Options |
+|---|---|---|---|
+| `tinyasr-en-ru-uk` or `tinyasr` | TinyASR | Included at build | en, ru, uk, auto. Incremental file SSE and live audio |
+| `tiny-q5_1` | Whisper Tiny | 32 MB | Whisper languages and prompt |
+| `medium-q5_0` | Whisper Medium | 539 MB | Whisper languages and prompt |
+| `large-v3-turbo-q5_0` | Whisper Large v3 Turbo | 574 MB | Whisper languages and prompt |
+| `parakeet-tdt-0.6b-v3` | Parakeet TDT v3 Q4 | 356 MB | Automatic language detection. Timings cover each recognition window |
+
+`GET /v1/models` lists the available engines. Select a file default with `--model` or override
+it per request. `GET /v1/audio/transcriptions/status?model=tiny-q5_1` inspects local availability
+and residency without downloading weights. The live default remains TinyASR.
+
+`POST /v1/audio/transcriptions` accepts PCM16 RIFF/WAV (mono or stereo, 8–48 kHz) and
+compressed MP3, M4A, AAC, FLAC, OGG and WebM via FFmpeg. The multipart limit is 128 MiB
+and the decoded audio limit is two hours. Both CLI and HTTP support text, JSON,
+verbose JSON, SRT and VTT. Use `stream=true` with JSON or text for SSE. Whisper and
+Parakeet deliver their file events after inference. Whisper accepts an initial prompt
+(`--prompt` on the command line).
+
+Native live audio and [OpenAI Realtime](openai-realtime-transcription.md) use the
+same routes, PCM contracts and shared session limit as the desktop app. The console
+does not yet offer speaker diarization, Parakeet v2, Nemotron, Cohere or GigaAM.
 
 ## Checks and boundaries
 
@@ -55,7 +79,7 @@ The separate `swift test --package-path ASRCore` suite needs no model files.
 SwiftPM and Xcode compile the same sources from `ASRCore/Sources`, `WhisperServer/Transport`
 and `WhisperServer/Engines`. The two entry points supply their own model registry, audio
 input and credential source. Keep SwiftPM network dependencies aligned with the Xcode lockfile.
-The CLI stages a native Rust static library. The desktop app uses its existing XCFramework.
+The CLI links the Rust TinyASR library and CPU libraries from the pinned whisper.cpp source. The desktop app uses its existing XCFramework.
 
 ## Local macOS QA without duplicating models
 

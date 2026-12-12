@@ -20,6 +20,8 @@ from test_tinyasr_live import check_live
 HOST = "127.0.0.1"
 FIXTURE = Path(__file__).resolve().parents[1] / "jfk.wav"
 MODEL = "tinyasr-en-ru-uk"
+WHISPER = "tiny-q5_1"
+PARAKEET = "parakeet-tdt-0.6b-v3"
 ENDPOINT = "/v1/audio/transcriptions"
 
 
@@ -40,7 +42,7 @@ def request(port, path, *, status=200, mime="application/json", audio=None, **fi
         )
         body += (f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="jfk.wav"\r\n'
                  'Content-Type: audio/wav\r\n\r\n').encode() + audio + f"\r\n--{boundary}--\r\n".encode()
-    with closing(HTTPConnection(HOST, port, timeout=60 if body else 5)) as connection:
+    with closing(HTTPConnection(HOST, port, timeout=300 if body else 5)) as connection:
         connection.request("POST" if body else "GET", path, body=body, headers=headers)
         with connection.getresponse() as response:
             data = response.read(1024 * 1024).decode()
@@ -79,6 +81,35 @@ def check_files(port, transcript):
     print("All five file formats, incremental SSE and invalid requests passed.", flush=True)
 
 
+def check_cpu_models(port):
+    for model in (WHISPER, PARAKEET):
+        status_path = ENDPOINT + "/status?model=" + model
+        assert request(port, status_path)["resident"] is False
+        request(port, status_path + "&mode=live", status=400)
+        options = {"model": model, "language": "en"}
+        if model == WHISPER:
+            options["prompt"] = "President Kennedy"
+        audio = FIXTURE.read_bytes()
+        verbose = request(port, ENDPOINT, audio=audio, response_format="verbose_json", **options)
+        check_text(verbose["text"])
+        assert verbose["segments"] and all(s["end"] >= s["start"] >= 0 for s in verbose["segments"])
+        status = request(port, status_path)
+        assert status["resident"] and status["availability"] == "local", status
+        events = request(port, ENDPOINT, audio=audio, stream="true", mime="text/event-stream", **options)
+        assert_transcript(events, check_text, minimum_deltas=1)
+        print(f"{model} batch and file SSE passed.", flush=True)
+    assert not request(port, ENDPOINT + "/status?model=" + WHISPER)["resident"]
+    for fmt in ("mp3", "m4a", "flac", "ogg", "webm"):
+        with tempfile.TemporaryDirectory() as work:
+            media = Path(work) / ("sample." + fmt)
+            codec = ["-c:a", "libopus"] if fmt in ("ogg", "webm") else []
+            subprocess.run(["ffmpeg", "-v", "error", "-i", FIXTURE, *codec, media], check=True, timeout=30)
+            # Ignore the client-supplied filename. Decode the actual container.
+            output = request(port, ENDPOINT, audio=media.read_bytes(), language="en")
+            check_text(output["text"])
+    print("Compressed audio passed for MP3, M4A, FLAC, OGG and WebM.", flush=True)
+
+
 def check_server(process, port, transcript):
     deadline = time.monotonic() + 45
     while time.monotonic() < deadline:
@@ -92,12 +123,16 @@ def check_server(process, port, transcript):
     else:
         raise TimeoutError("Server did not start listening")
 
-    model, = catalog["data"]
+    entries = {item["id"]: item for item in catalog["data"]}
+    assert set(entries) == {MODEL, WHISPER, "medium-q5_0", "large-v3-turbo-q5_0", PARAKEET}, entries.keys()
+    assert [name for name, item in entries.items() if item["supports_live_streaming"]] == [MODEL]
+    model = entries[MODEL]
     assert model["id"] == MODEL and "tinyasr" in model["aliases"], model
     assert catalog["defaults"] == dict.fromkeys(("batch", "file_stream", "live"), MODEL), catalog
     status = request(port, ENDPOINT + "/status?model=tinyasr")
     assert status["model"] == MODEL and status["mode"] == "batch" and status["availability"] == "local", status
     check_files(port, transcript)
+    check_cpu_models(port)
     base = f"http://{HOST}:{port}"
     check_live(base, FIXTURE)
     check_realtime(base, FIXTURE)
@@ -124,6 +159,8 @@ def main():
         transcript = run("transcribe", FIXTURE, "--language", "en", *model_options)
         check_text(transcript)
         print(f"CLI transcript: {transcript}", flush=True)
+        direct = run("transcribe", FIXTURE, "--language", "en", "--model", WHISPER, "--format", "json", *model_options)
+        check_text(json.loads(direct)["text"])
         with socket.socket() as reservation:
             reservation.bind((HOST, 0))
             port = reservation.getsockname()[1]

@@ -17,7 +17,7 @@ final class CommandTests: XCTestCase {
         let local = try Command(
             arguments: ["transcribe", "--models", "/models", "/test.wav", "--language", "ru"], executable: executable
         )
-        guard case .transcribe(let file, .ru) = local.action else { return XCTFail("Wrong file command") }
+        guard case .transcribe(let file, "ru") = local.action else { return XCTFail("Wrong file command") }
         XCTAssertEqual(local.models.path, "/models")
         XCTAssertEqual(file.path, "/test.wav")
     }
@@ -31,5 +31,36 @@ final class CommandTests: XCTestCase {
         ] {
             XCTAssertThrowsError(try Command(arguments: args, executable: executable), "\(args)")
         }
+    }
+}
+
+extension CommandTests {
+    func testWhisperSelectionAndOptions() throws {
+        let options = try Command(
+            arguments: ["transcribe", "voice.m4a", "--model", "tiny-q5_1", "--language", "es",
+                        "--prompt", "Hola", "--format", "srt", "--offline"],
+            executable: executable
+        )
+        XCTAssertEqual(options.model, .whisperTiny)
+        XCTAssertEqual(options.format, .srt)
+        XCTAssertEqual(options.prompt, "Hola")
+        XCTAssertTrue(options.offline)
+        XCTAssertThrowsError(try Command(arguments: ["serve", "--model", "unknown"], executable: executable))
+        XCTAssertThrowsError(try Command(arguments: ["transcribe", "a.mp3", "--prompt", "x"], executable: executable))
+    }
+
+    func testSpeechWindowsKeepContextAndBoundContinuousAudio() {
+        let rate = 16_000
+        var pcm = [Float](repeating: 0.1, count: 25 * rate)
+        pcm += [Float](repeating: 0, count: rate)
+        pcm += [Float](repeating: 0.1, count: 7 * rate)
+        let windows = CPURecognition.windows(pcm)
+        XCTAssertEqual(windows.count, 2)
+        XCTAssertTrue((25 * rate...26 * rate).contains(windows[0].upperBound))
+        XCTAssertEqual(windows[0].upperBound, windows[1].lowerBound)
+        XCTAssertEqual(windows[1].upperBound, pcm.count)
+        XCTAssertEqual(CPURecognition.windows(Array(pcm.prefix(28 * rate))), [0..<(28 * rate)])
+        XCTAssertEqual(CPURecognition.windows([Float](repeating: 0, count: 31 * rate)),
+                       [0..<(30 * rate), (30 * rate)..<(31 * rate)])
     }
 }

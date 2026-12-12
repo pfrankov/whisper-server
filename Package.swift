@@ -11,11 +11,12 @@ let package = Package(
         .package(url: "https://github.com/apple/swift-crypto.git", exact: "3.15.1")
     ],
     targets: [
+        .systemLibrary(name: "CWhisper", path: "CWhisper"),
         .systemLibrary(name: "TinyASR", path: "ThirdParty/TinyASR/include"),
         .executableTarget(
             name: "WhisperServerCLI",
             dependencies: [
-                "TinyASR",
+                "TinyASR", "CWhisper",
                 .product(name: "Vapor", package: "vapor"),
                 .product(name: "NIOCore", package: "swift-nio"),
                 .product(name: "NIOHTTP1", package: "swift-nio"),
@@ -24,7 +25,7 @@ let package = Package(
             ],
             path: ".",
             exclude: [
-                "AGENTS.md", "ASRCore/Package.swift", "ASRCore/Tests", "CLITests", "docs",
+                "CWhisper", "AGENTS.md", "ASRCore/Package.swift", "ASRCore/Tests", "CLITests", "docs",
                 "GenerateAppIcon.sh", "GenerateAppIcon.swift", "icon.png", "jfk.wav", "LICENSE",
                 "README.md", "scripts", "TESTING.md", "Tests", "ThirdParty", "WhisperServer.xcodeproj",
                 "WhisperServerTests", "test_api.sh", "test_api_lan.sh", "WhisperServer/Platform",
@@ -36,7 +37,13 @@ let package = Package(
                 "WhisperServer/VaporServer.swift", "WhisperServer/WhisperNotifications.swift"
             ],
             sources: ["CLI", "ASRCore/Sources/WhisperASRCore", "WhisperServer/Transport", "WhisperServer/Engines"],
-            linkerSettings: [.linkedLibrary("tinyasr")]
+            linkerSettings: [
+                .linkedLibrary("tinyasr"), .linkedLibrary("whisper"), .linkedLibrary("parakeet"),
+                .linkedLibrary("ggml"), .linkedLibrary("ggml-cpu"), .linkedLibrary("ggml-base"),
+                .linkedLibrary("stdc++", .when(platforms: [.linux])),
+                .linkedLibrary("c++", .when(platforms: [.macOS])),
+                .linkedFramework("Accelerate", .when(platforms: [.macOS]))
+            ]
         ),
         .testTarget(name: "CLITests", dependencies: ["WhisperServerCLI"], path: "CLITests")
     ],

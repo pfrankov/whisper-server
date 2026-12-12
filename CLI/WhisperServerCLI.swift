@@ -11,22 +11,37 @@ enum WhisperServerCLI {
         do {
             guard let executable = Bundle.main.executableURL else { throw CocoaError(.fileNoSuchFile) }
             let command = try Command(arguments: arguments, executable: executable.resolvingSymlinksInPath())
-            let decoder = try await TinyASRService.load(
-                from: command.models, threads: UInt32(max(1, min(4, ProcessInfo.processInfo.activeProcessorCount)))
-            )
+            let engine = CPURecognition(directory: command.models, offline: command.offline)
+            func tinyASR() async throws -> TinyASRDecoder {
+                try await TinyASRService.load(
+                    from: command.models, threads: UInt32(max(1, min(4, ProcessInfo.processInfo.activeProcessorCount)))
+                )
+            }
             switch command.action {
             case .serve(let host, let port):
-                try await HeadlessServer.run(host: host, port: port, decoder: decoder)
+                try await HeadlessServer.run(host: host, port: port, decoder: tinyASR(), engine: engine, selected: command.model)
             case .transcribe(let file, let language):
                 let info = try file.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
                 guard info.isRegularFile == true, let size = info.fileSize, size <= BoundedMultipartUpload.maxBytes else {
-                    throw Command.Invalid("Expected a regular WAV file up to 128 MiB.")
+                    throw Command.Invalid("Expected a regular audio file up to 128 MiB.")
                 }
                 let data = try Data(contentsOf: file, options: .mappedIfSafe)
-                let samples = try WaveAudio.decode(data: data)
-                var pieces = [String]()
-                try await decoder.decode(samples, language: language) { pieces.append($0.text) }
-                print(pieces.joined(separator: " "))
+                let samples = try await AudioInput.decode(data)
+                var segments = [WhisperSubtitleFormatter.TranscriptionSegment]()
+                if command.model == .tinyASR {
+                    guard let parsed = TinyASRDecoder.Language.parse(language) else {
+                        throw Command.Invalid("Invalid TinyASR language.")
+                    }
+                    try await tinyASR().decode(samples, language: parsed) { piece in
+                        segments.append(.init(startTime: piece.start, endTime: piece.end, text: piece.text))
+                    }
+                } else {
+                    try await engine.prepare(command.model)
+                    segments = try await engine.recognize(
+                        samples, model: command.model, language: language, prompt: command.prompt
+                    )
+                }
+                print(try command.format.render(segments, duration: Double(samples.count) / AudioFileLimits.targetRate))
             }
         } catch {
             FileHandle.standardError.write(Data("whisper-server: \(error.localizedDescription)\n".utf8))

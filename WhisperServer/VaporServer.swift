@@ -422,7 +422,7 @@ final class VaporServer {
             if TinyASRService.matches(model) {
                 let parsed = try input.tinyASRLanguage()
                 try await req.fileio.writeFile(input.file.data, at: upload.path)
-                return try await input.tinyASRResponse(req, lease: lease) { emit in
+                return try await input.fileResponse(req, lease: lease) { emit in
                     let progress = ProgressTracker(modelName: TinyASRService.name)
                     let duration = try await TinyASRService.transcribe(at: upload, language: parsed, emit: emit)
                     progress.markComplete()
