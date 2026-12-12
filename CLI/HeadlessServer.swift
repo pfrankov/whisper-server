@@ -1,4 +1,5 @@
 import Foundation
+import NIOCore
 import Vapor
 
 enum HeadlessServer {
@@ -18,6 +19,9 @@ enum HeadlessServer {
             try await app.execute()
         } catch {
             try await app.asyncShutdown()
+            if let failure = error as? IOError, failure.errnoCode == EADDRINUSE {
+                throw Command.Invalid("Address already in use at \(host):\(port). Choose another port with --port.")
+            }
             throw error
         }
         try await app.asyncShutdown()

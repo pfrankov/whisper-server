@@ -1,15 +1,17 @@
 # Repository Guidelines
 
 ## Project Structure & Module Organization
-- `WhisperServer/`: the macOS app and transport adapters. Apple platform code and model engines live in `Platform/macOS/`.
-- `ASRCore/`: platform-independent ASR behavior and tests; macOS builds the same source files.
+- `CLI/` and `CLITests/`: foreground server, direct WAV transcription and tests for Linux and macOS.
+- `WhisperServer/`: shared transport and TinyASR engine in `Transport/` and `Engines/`. Desktop integration and Apple-specific engines live in `Platform/macOS/`.
+- `ASRCore/`: platform-independent ASR behavior and tests. Both executables compile the same sources.
 - `WhisperServer.xcodeproj/`: Xcode project and build settings.
 - `test_api.sh`: Curl-based API smoke/streaming tests.
 - `jfk.wav`: Sample audio used by tests.
 - `Resources/`, `BuildPhases/`: Supporting assets and scripts.
 
 ## Build, Test, and Development Commands
-- Build (CLI): `xcodebuild build -project WhisperServer.xcodeproj -scheme WhisperServer`.
+- Build the console executable with `./scripts/build_headless.sh`, then use `.build/headless/whisper-server --help`.
+- Build the macOS app with `xcodebuild build -project WhisperServer.xcodeproj -scheme WhisperServer`.
 - Run (GUI): Open in Xcode and press Run (⌘R). The app starts a server on `http://localhost:12017`.
 - API test suite: `./test_api.sh` (app must be running). Example: `curl -X POST http://localhost:12017/v1/audio/transcriptions -F file=@jfk.wav -F response_format=json`.
 - App icon generation: `./GenerateAppIcon.sh` (uses `icon.png`).
@@ -26,7 +28,8 @@
 
 ## Testing Guidelines
 - Primary: run the app, then `./test_api.sh` to validate JSON/text/SRT/VTT and file SSE.
-- Run portable tests with `swift test --package-path ASRCore` (no model weights or running app); keep real model/API tests in macOS CI.
+- Run portable tests with `swift test --package-path ASRCore` (no model weights or running app).
+- Run `./scripts/build_headless.sh --test` for CLI unit tests and real TinyASR file and live requests on Linux and macOS. Desktop model tests still need macOS CI.
 - Manual checks: use `curl` with `-F file=@jfk.wav` and `response_format` (`json|text|srt|vtt|verbose_json`).
 - If adding Xcode tests, follow `test[Component][Behavior]()` naming and keep tests independent of network state.
 
@@ -41,7 +44,7 @@
 - Large Whisper models live outside the repo; configure via the app UI; never commit model files.
 
 ## Platform Assumptions
-- The app ships on Apple Silicon with macOS 27 or later. Keep the ASR core independent of Apple frameworks and model SDKs; add platform-specific behavior at the adapters. See [the portability map](docs/portability.md).
+- The desktop app ships on Apple Silicon with macOS 27 or later. The console builds on Linux and macOS. Keep the ASR core independent of Apple frameworks and model SDKs. See [the portability map](docs/portability.md).
 
 ## Server & API Conventions
 - Vapor route handlers should use async/await.

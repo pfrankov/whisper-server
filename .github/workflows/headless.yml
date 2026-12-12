@@ -35,7 +35,14 @@ jobs:
           docker run --rm --volume "$GITHUB_WORKSPACE:/src" --workdir /src \
             --volume "$rust:/opt/rust:ro" \
             swift:6.4.3-resolute@sha256:10df901a5bd38aaffcf9e321bf7370b7cba12dc1d7c4e878bc79f3b074b79ca7 \
-            bash -ec 'export PATH="/opt/rust/bin:$PATH"; swift --version; rustc --version; scripts/build_headless.sh --test'
+            bash -ec '
+              export PATH="/opt/rust/bin:$PATH"
+              apt-get update -qq
+              DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends python3
+              swift --version
+              rustc --version
+              scripts/build_headless.sh --test
+            '
       - name: Build, transcribe and serve on macOS without the app
         if: runner.os == 'macOS'
         env:

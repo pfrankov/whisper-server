@@ -14,7 +14,7 @@ enum FileTranscription {
             } catch WaveAudio.Failure.tooLong {
                 throw Abort(.payloadTooLarge, reason: WaveAudio.Failure.tooLong.localizedDescription)
             } catch let error as WaveAudio.Failure {
-                throw Abort(.badRequest, reason: error.localizedDescription)
+                throw Abort(.badRequest, reason: "TinyASR requires a valid audio file. " + error.localizedDescription)
             }
             return try await input.tinyASRResponse(request, lease: lease) { emit in
                 try await decoder.decode(samples, language: language, emit: emit)

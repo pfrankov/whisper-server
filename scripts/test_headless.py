@@ -60,7 +60,8 @@ def check_files(port, transcript):
         assert error["type"] == "invalid_request_error" and error["message"], error
         if status == 404:
             assert error["code"] == "model_not_found", error
-    assert request(port, ENDPOINT, status=400, audio=b"not a WAV")["error"]["type"] == "invalid_request_error"
+    invalid = request(port, ENDPOINT, status=400, audio=b"not a WAV")["error"]
+    assert invalid["type"] == "invalid_request_error" and "valid audio" in invalid["message"], invalid
 
     assert post("json")["text"].strip() == transcript
     assert post("text", "text/plain", model="tinyasr").strip() == transcript
@@ -111,19 +112,29 @@ def main():
     args = parser.parse_args()
     binary = args.binary.resolve(strict=True)
     models = args.models.resolve(strict=True)
-    env = {k: v for k, v in os.environ.items() if k not in ("DISPLAY", "WAYLAND_DISPLAY")}
+    env = {k: v for k, v in os.environ.items() if k not in ("DISPLAY", "WAYLAND_DISPLAY", "WHISPER_API_KEY")}
     with tempfile.TemporaryDirectory() as work:
         def run(*options):
             return subprocess.check_output([binary, *options], cwd=work, env=env, text=True, timeout=90).strip()
 
         help_text = run("--help")
         assert "serve" in help_text and "transcribe" in help_text, help_text
-        transcript = run("transcribe", FIXTURE, "--models", models, "--language", "en")
+        # Exercise adjacent model discovery when testing the staged distribution.
+        model_options = [] if models == binary.parent / "TinyASRModels" else ["--models", models]
+        transcript = run("transcribe", FIXTURE, "--language", "en", *model_options)
         check_text(transcript)
         print(f"CLI transcript: {transcript}", flush=True)
         with socket.socket() as reservation:
             reservation.bind((HOST, 0))
             port = reservation.getsockname()[1]
+            reservation.listen()
+            for options, message in (
+                (["--models", work], "Missing TinyASR resource"),
+                (["--models", models, "--port", str(port)], "Address already in use"),
+            ):
+                failed = subprocess.run([binary, "serve", *options], cwd=work, env=env, text=True,
+                                        capture_output=True, timeout=30)
+                assert failed.returncode == 1 and message in failed.stderr, failed
         command = [binary, "serve", "--host", HOST, "--port", str(port), "--models", models]
         process = subprocess.Popen(command, cwd=work, env=env, stdin=subprocess.DEVNULL)
         try:
