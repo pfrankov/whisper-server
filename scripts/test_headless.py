@@ -37,7 +37,7 @@ def check_text(text):
     assert "ask not" in normalized and "your country" in normalized, text
 
 
-def request(port, path, *, status=200, mime="application/json", audio=None, **fields):
+def request(port, path, *, host=HOST, status=200, mime="application/json", audio=None, **fields):
     body = None
     headers = {}
     if audio is not None:
@@ -49,7 +49,7 @@ def request(port, path, *, status=200, mime="application/json", audio=None, **fi
         )
         body += (f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="jfk.wav"\r\n'
                  'Content-Type: audio/wav\r\n\r\n').encode() + audio + f"\r\n--{boundary}--\r\n".encode()
-    with closing(HTTPConnection(HOST, port, timeout=300 if body else 5)) as connection:
+    with closing(HTTPConnection(host, port, timeout=300 if body else 5)) as connection:
         connection.request("POST" if body else "GET", path, body=body, headers=headers)
         with connection.getresponse() as response:
             data = response.read(1024 * 1024).decode()

@@ -1,4 +1,5 @@
 """Start the packaged macOS app with outbound IP access denied on a disposable runner."""
+from functools import partial
 import hashlib
 import os
 import plistlib
@@ -39,7 +40,9 @@ def check():
     binary = Path("Contents/MacOS/WhisperServer")
     before = hashlib.sha256((original / binary).read_bytes()).digest()
     executable = offline_copy(root, original) / binary
+    # The app binds localhost, which may resolve to ::1. The CLI defaults to IPv4.
     port = 12017
+    local = partial(request, port, host="localhost")
     listener = subprocess.run(["lsof", "-nP", f"-iTCP:{port}", "-sTCP:LISTEN", "-t"], capture_output=True)
     assert listener.returncode == 1 and not listener.stdout, "Port occupied before offline launch"
     with (root / "evidence/offline-launch.log").open("w") as log:
@@ -48,22 +51,29 @@ def check():
             for _ in range(120):
                 assert proc.poll() is None, f"Application exited during offline launch ({proc.returncode})"
                 try:
-                    catalog = request(port, "/v1/models")
+                    catalog = local("/v1/models")
                     break
                 except ConnectionRefusedError:
                     time.sleep(0.5)
             else:
                 raise TimeoutError("Offline server did not start")
             assert any(item["id"] == MODEL for item in catalog["data"])
-            status = request(port, ENDPOINT + "/status?model=tiny-q5_1")
+            status = local(ENDPOINT + "/status?model=tiny-q5_1")
             assert status["availability"] == "missing", status
-            result = request(port, ENDPOINT, model=MODEL, language="en", audio=FIXTURE.read_bytes())
+            result = local(ENDPOINT, model=MODEL, language="en", audio=FIXTURE.read_bytes())
             check_text(result["text"])
             print("Restricted app copy served TinyASR offline without a Whisper cache.", flush=True)
         finally:
             if proc.poll() is None:
                 proc.terminate()
-                proc.wait(timeout=20)
+                try:
+                    proc.wait(timeout=20)
+                except subprocess.TimeoutExpired:
+                    # The menu bar application can remain open after Vapor stops.
+                    proc.kill()
+                    proc.wait(timeout=10)
+    stopped = subprocess.run(["lsof", "-nP", f"-iTCP:{port}", "-sTCP:LISTEN", "-t"], capture_output=True)
+    assert stopped.returncode == 1 and not stopped.stdout, "Offline app still listening"
     assert hashlib.sha256((original / binary).read_bytes()).digest() == before
     subprocess.run(["codesign", "--verify", "--deep", "--strict", original], check=True)
 
