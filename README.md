@@ -1,13 +1,12 @@
 # WhisperServer for macOS
 
-<img src="https://github.com/user-attachments/assets/bf882d55-f1f6-4765-9124-e2cb351eabe0" alt="Demo" width="500"/>
-
-_No speedup. MacBook Pro 13, M2, 16 GB._
-
 WhisperServer is a lightweight macOS menu bar app that runs in the background.  
 It exposes a local HTTP server compatible with the OpenAI Whisper API for audio transcription.
 
-<img width="506" alt="menu bar demo" src="https://github.com/user-attachments/assets/7470e00a-3bc6-4cd3-ab95-d45606393954" />
+![WhisperServer 3.0.0: stream transcription events and export timed SRT subtitles](docs/media/file-transcription.gif)
+
+The menu bar shows the server status and lets you choose a default transcription model.
+See the [latest release](https://github.com/pfrankov/whisper-server/releases/latest) for a video walkthrough of what changed.
 
 ## Key features
 - Local HTTP server compatible with the OpenAI Whisper API
