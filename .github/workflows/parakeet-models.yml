@@ -104,7 +104,7 @@ jobs:
           cmp "$QA_ROOT/evidence/Package.resolved" WhisperServer.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved
       - name: Sign, package and verify Release archive
         run: python3 scripts/package_release.py
-      - name: Verify the extracted app starts offline without cached Whisper models
+      - name: Test an extracted app copy without outgoing network access or cached Whisper models
         run: python3 scripts/test_offline_app.py
       - name: Ordinary extracted signed Release Parakeet API scenarios
         run: python3 scripts/test_parakeet_native.py api Distribution
