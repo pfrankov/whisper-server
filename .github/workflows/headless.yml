@@ -38,11 +38,17 @@ jobs:
             bash -ec '
               export PATH="/opt/rust/bin:$PATH"
               apt-get update -qq
-              DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends python3 build-essential cmake ffmpeg
+              DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends python3 python3-venv build-essential cmake ffmpeg
               swift --version
               rustc --version
+              export WHISPER_SPEAKER_DIR=/tmp/whisper-speakers
+              python3 scripts/setup_speakers.py "$WHISPER_SPEAKER_DIR"
               scripts/build_headless.sh --test
             '
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        if: runner.os == 'macOS'
+        with:
+          python-version: '3.12'
       - name: Build, transcribe and serve on macOS without the app
         if: runner.os == 'macOS'
         env:
@@ -51,6 +57,8 @@ jobs:
           if ! command -v ffmpeg >/dev/null; then
             HOMEBREW_NO_AUTO_UPDATE=1 brew install ffmpeg
           fi
+          export WHISPER_SPEAKER_DIR="$RUNNER_TEMP/whisper-speakers"
+          python3 scripts/setup_speakers.py "$WHISPER_SPEAKER_DIR"
           scripts/build_headless.sh --test
       - name: Verify the locked Swift dependencies
         run: git diff --exit-code -- Package.resolved

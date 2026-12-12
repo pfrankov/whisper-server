@@ -12,7 +12,7 @@ import tempfile
 import time
 import uuid
 
-from openai_sse_contract import assert_transcript
+from openai_sse_contract import assert_transcript, read_stream
 from test_openai_realtime import check as check_realtime
 from test_tinyasr_live import check_live
 
@@ -99,6 +99,18 @@ def check_cpu_models(port):
         assert_transcript(events, check_text, minimum_deltas=1)
         print(f"{model} batch and file SSE passed.", flush=True)
     assert not request(port, ENDPOINT + "/status?model=" + WHISPER)["resident"]
+    if os.environ.get("WHISPER_SPEAKER_DIR"):
+        options = dict(model=PARAKEET, audio=FIXTURE.read_bytes(), response_format="diarized_json")
+        labeled = request(port, ENDPOINT, **options)
+        check_text(labeled["text"])
+        assert labeled["segments"] and labeled["segments"][0]["speaker"] == "A", labeled
+        events = read_stream(request(port, ENDPOINT, **options, stream="true", mime="text/event-stream"))
+        assert events[:-1] == labeled["segments"] and events[-1]["text"] == labeled["text"], events
+        # Match the desktop wire contract: a successful labeled stream needs no status extension.
+        assert "speaker_segments_status" not in events[-1]
+        legacy = request(port, ENDPOINT, model=PARAKEET, audio=FIXTURE.read_bytes(), diarize="true")
+        assert legacy["speaker_segments_status"] == "available" and legacy["speaker_segments"][0]["speaker"] == "A"
+        print("Parakeet speaker segments and diarized SSE passed.", flush=True)
     for fmt in ("mp3", "m4a", "flac", "ogg", "webm"):
         with tempfile.TemporaryDirectory() as work:
             media = Path(work) / ("sample." + fmt)
@@ -147,7 +159,7 @@ def main():
     args = parser.parse_args()
     binary = args.binary.resolve(strict=True)
     models = args.models.resolve(strict=True)
-    env = {k: v for k, v in os.environ.items() if k not in ("DISPLAY", "WAYLAND_DISPLAY", "WHISPER_API_KEY")}
+    env = {k: v for k, v in os.environ.items() if k not in ("DISPLAY", "WAYLAND_DISPLAY", "WHISPER_API_KEY", "GIGAAM_ROOT")}
     with tempfile.TemporaryDirectory() as work:
         def run(*options):
             return subprocess.check_output([binary, *options], cwd=work, env=env, text=True, timeout=90).strip()

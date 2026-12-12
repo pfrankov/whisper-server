@@ -66,8 +66,27 @@ Parakeet deliver their file events after inference. Whisper accepts an initial p
 (`--prompt` on the command line).
 
 Native live audio and [OpenAI Realtime](openai-realtime-transcription.md) use the
-same routes, PCM contracts and shared session limit as the desktop app. The console
-does not yet offer speaker diarization, Parakeet v2, Nemotron, Cohere or GigaAM.
+same routes, PCM contracts and shared session limit as the desktop app. The optional
+[GigaAM worker](gigaam.md) adds bilingual file and live transcription. Parakeet v2,
+Nemotron and Cohere remain desktop-only.
+
+## Speaker labels
+
+Parakeet v3 can identify speakers locally with the optional sherpa-onnx runtime.
+Use Python 3.12 with venv and install it in a trusted directory. Initial setup downloads
+the Reverb v1 segmentation model and the 3D-Speaker embedding model with SHA-256 checks.
+
+```sh
+export WHISPER_SPEAKER_DIR="$PWD/.build/headless/speakers"
+python3.12 scripts/setup_speakers.py "$WHISPER_SPEAKER_DIR"
+.build/headless/whisper-server transcribe meeting.m4a --model parakeet-tdt-0.6b-v3 --format diarized_json
+.build/headless/whisper-server serve --model parakeet-tdt-0.6b-v3
+```
+
+Set the same environment variable on the server to enable `response_format=diarized_json`,
+including file SSE. For JSON or verbose JSON with speaker labels use `diarize=true`.
+Each speaker turn is transcribed individually and overlapping intervals are clipped
+to avoid duplicate audio. Labels apply within one recording. Simultaneous speech is not separated.
 
 ## Checks and boundaries
 

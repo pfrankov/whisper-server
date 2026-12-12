@@ -13,6 +13,9 @@ enum FileTranscription {
             do { try model.validate(language: input.language, prompt: input.prompt) }
             catch { throw Abort(.badRequest, reason: error.localizedDescription) }
 
+            if model == .gigaAM, input.file.data.readableBytes > GigaAMTranscriptionService.maximumUploadBytes {
+                throw Abort(.payloadTooLarge, reason: "GigaAM supports uploads up to 32 MiB.")
+            }
             let samples: [Float]
             do {
                 samples = try await AudioInput.decode(Data(buffer: input.file.data))
@@ -21,10 +24,43 @@ enum FileTranscription {
             } catch is WaveAudio.Failure {
                 throw Abort(.badRequest, reason: "Expected a valid audio file in a supported format.")
             }
+            if model == .gigaAM {
+                guard samples.count <= 600 * 16_000 else {
+                    throw Abort(.badRequest, reason: "GigaAM supports up to 10 minutes.")
+                }
+                guard GigaAMTranscriptionService.available else {
+                    throw Abort(.serviceUnavailable, reason: "Start the GigaAM worker first")
+                }
+                if input.streaming {
+                    return OpenAIAudioWire.stream(request, cleanup: lease.release) { emit in
+                        let text = try await GigaAMTranscriptionService.recognize(samples) { try await emit(.delta($0)) }
+                        return .init(text: text)
+                    }
+                }
+                let text: String
+                do { text = try await GigaAMTranscriptionService.recognize(samples) { _ in } }
+                catch is CancellationError { throw CancellationError() }
+                catch { throw Abort(.serviceUnavailable, reason: "GigaAM worker unavailable") }
+                guard let body = input.format == .json ? OpenAIAudioWire.jsonString(["text": text]) : text else {
+                    throw Abort(.internalServerError)
+                }
+                return input.format.response(body: body)
+            }
             if model != .tinyASR {
                 do { try await engine.prepare(model) }
                 catch is CancellationError { throw CancellationError() }
                 catch { throw Abort(.serviceUnavailable, reason: "Could not load the requested model") }
+            }
+            if input.diarize {
+                if input.streaming {
+                    return OpenAIAudioWire.stream(request, cleanup: lease.release) { emit in
+                        let result = try await SpeakerRecognition.recognize(samples, engine: engine).wire
+                        for segment in result.segments { try await emit(.segment(segment)) }
+                        return .init(text: result.text, speakerStatus: result.speaker_segments_status)
+                    }
+                }
+                let result = try await SpeakerRecognition.recognize(samples, engine: engine)
+                return input.format.response(body: try result.render(input.format))
             }
             let language = input.language
             let prompt = input.prompt

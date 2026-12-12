@@ -25,8 +25,17 @@ enum WhisperServerCLI {
                 guard info.isRegularFile == true, let size = info.fileSize, size <= BoundedMultipartUpload.maxBytes else {
                     throw Command.Invalid("Expected a regular audio file up to 128 MiB.")
                 }
+                if command.model == .gigaAM, size > GigaAMTranscriptionService.maximumUploadBytes {
+                    throw Command.Invalid("GigaAM supports files up to 32 MiB.")
+                }
                 let data = try Data(contentsOf: file, options: .mappedIfSafe)
                 let samples = try await AudioInput.decode(data)
+                if command.model == .gigaAM {
+                    let text = try await GigaAMTranscriptionService.recognize(samples) { _ in }
+                    if command.format == .text { print(text) }
+                    else { print(String(decoding: try JSONEncoder().encode(["text": text]), as: UTF8.self)) }
+                    return
+                }
                 var segments = [WhisperSubtitleFormatter.TranscriptionSegment]()
                 if command.model == .tinyASR {
                     guard let parsed = TinyASRDecoder.Language.parse(language) else {
@@ -37,6 +46,11 @@ enum WhisperServerCLI {
                     }
                 } else {
                     try await engine.prepare(command.model)
+                    if command.format == .diarizedJson {
+                        let result = try await SpeakerRecognition.recognize(samples, engine: engine)
+                        print(try result.render(command.format))
+                        return
+                    }
                     segments = try await engine.recognize(
                         samples, model: command.model, language: language, prompt: command.prompt
                     )

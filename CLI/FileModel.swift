@@ -11,6 +11,7 @@ enum FileModel: String, CaseIterable, Sendable {
     case whisperTiny = "tiny-q5_1"
     case whisperMedium = "medium-q5_0"
     case whisperTurbo = "large-v3-turbo-q5_0"
+    case gigaAM = "gigaam-v4-rnnt"
     case parakeet = "parakeet-tdt-0.6b-v3"
 
     init?(id: String) {
@@ -23,15 +24,28 @@ enum FileModel: String, CaseIterable, Sendable {
     var capabilities: ASRAPICapabilities {
         switch self {
         case .tinyASR: return .tiny
+        case .gigaAM: return .gigaam(live: true)
         case .parakeet:
-            return .init(files: ASRAPICapabilities.Format.allCases.filter { $0 != .diarizedJson },
-                         streams: [.text, .json], output: .final, liveAudio: false, languagePolicy: .automatic)
+            let speakers = SpeakerRecognition.directory != nil
+            let files = ASRAPICapabilities.Format.allCases.filter { speakers || $0 != .diarizedJson }
+            return .init(files: files, streams: speakers ? [.text, .json, .diarizedJson] : [.text, .json],
+                         output: .final, diarization: speakers ? [.json, .verboseJson, .diarizedJson] : [],
+                         streamDiarization: speakers ? [.json, .diarizedJson] : [],
+                         liveAudio: false, languagePolicy: .automatic)
         default: return .whisper
         }
     }
 
     func resource(selected: FileModel) -> APIModelResource {
         if self == .tinyASR { return .tiny(isDefault: self == selected) }
+        if self == .gigaAM {
+            return APIModelResource(
+                id: rawValue, object: "model", ownedBy: "ai-sage", created: 0,
+                provider: "gigaam", name: GigaAMTranscriptionService.displayName, type: "audio.transcription",
+                aliases: nil, supportsStreaming: true, supportsLiveStreaming: true,
+                capabilities: capabilities, isDefault: self == selected
+            )
+        }
         return APIModelResource(
             id: rawValue, object: "model", ownedBy: self == .parakeet ? "nvidia" : "whisperserver", created: 0,
             provider: self == .parakeet ? "parakeet" : "whisper",
@@ -51,6 +65,10 @@ enum FileModel: String, CaseIterable, Sendable {
             guard TinyASRDecoder.Language.parse(language) != nil else {
                 throw Command.Invalid("TinyASR supports English, Russian and Ukrainian.")
             }
+        case .gigaAM:
+            guard GigaAMTranscriptionService.supportsLanguage(language) else {
+                throw Command.Invalid("GigaAM supports Russian and English.")
+            }
         case .parakeet: break // Parakeet v3 detects the language itself.
         default:
             guard !language.utf8.contains(0), whisper_lang_id(language) >= 0 else {
@@ -61,7 +79,7 @@ enum FileModel: String, CaseIterable, Sendable {
 
     var asset: Asset? {
         switch self {
-        case .tinyASR: return nil
+        case .tinyASR, .gigaAM: return nil
         case .whisperTiny:
             return Asset(filename: "ggml-\(rawValue).bin", bytes: 32_152_673,
                          sha: "818710568da3ca15689e31a743197b520007872ff9576237bda97bd1b469c3d7")

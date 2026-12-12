@@ -27,6 +27,9 @@ if ! mkdir "$root/.setup-lock"; then
 fi
 trap 'rmdir "$root/.setup-lock"' EXIT
 "$python" -m venv "$root/venv"
+if [[ "$(uname -s)" == Linux ]]; then
+  "$root/venv/bin/python" -m pip install --index-url https://download.pytorch.org/whl/cpu "torch==2.10.0" "torchaudio==2.10.0"
+fi
 "$root/venv/bin/python" -m pip install 'torch==2.10.0' 'torchaudio==2.10.0' \
   "gigaam @ git+https://github.com/salute-developers/GigaAM.git@$revision"
 

@@ -32,7 +32,9 @@ curl -fsS http://127.0.0.1:12017/v1/audio/transcriptions -F file=@jfk.wav -F lan
 Use Ctrl-C or SIGTERM to stop. If the menu bar app is running, choose another port with
 `serve --port 12018`. Choose a default file model with `serve --model large-v3-turbo-q5_0`.
 The console runs TinyASR, three Whisper variants and Parakeet TDT v3 on CPU. It accepts
-WAV, MP3, M4A, AAC, FLAC, OGG and WebM files. TinyASR also handles both live protocols.
+WAV, MP3, M4A, AAC, FLAC, OGG and WebM files. TinyASR handles both live protocols.
+Optional local components add [speaker labels for Parakeet](docs/portability.md#speaker-labels)
+and [GigaAM v4 file and live input](docs/gigaam.md#console-setup).
 The first request for a missing Whisper or Parakeet model downloads and verifies its weights.
 Use `--offline` to restrict the process to local models.
 See [headless setup and deployment](docs/portability.md) for network access, model paths and testing.

@@ -26,12 +26,13 @@ struct Command {
       --model ID          tinyasr (default), tiny-q5_1, medium-q5_0, large-v3-turbo-q5_0, parakeet-tdt-0.6b-v3
       --models DIRECTORY  Local model cache
       --offline           Never download missing weights
-      --format FORMAT     text (default), json, verbose_json, srt or vtt
+      --format FORMAT     text (default), json, verbose_json, srt, vtt or diarized_json
       --prompt TEXT       Initial context for Whisper
 
     Serve runs in the foreground on 127.0.0.1:12017 by default. Stop with Ctrl-C or SIGTERM.
     Set WHISPER_API_KEY to require a bearer token for non-loopback clients.
     Transcribe prints the text of one audio file to stdout without starting a server.
+    For gigaam-v4-rnnt, start its separate worker and set GIGAAM_ROOT.
     Models default to the TinyASRModels directory next to the executable.
     """
 
@@ -78,7 +79,7 @@ struct Command {
             case "--prompt" where !isServer:
                 prompt = value
             case "--format" where !isServer:
-                guard let parsed = Format(rawValue: value), parsed != .diarizedJson else {
+                guard let parsed = Format(rawValue: value) else {
                     throw Invalid("Unsupported output format.")
                 }
                 format = parsed
@@ -91,6 +92,9 @@ struct Command {
         }
         self.models = models
         if let file {
+            guard model.capabilities.fileFormats.contains(format.rawValue) else {
+                throw Invalid("Unsupported output format for this model.")
+            }
             try model.validate(language: language, prompt: prompt)
             action = .transcribe(file: file, language: language)
         } else if isServer {

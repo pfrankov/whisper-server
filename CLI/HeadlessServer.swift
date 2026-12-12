@@ -4,6 +4,9 @@ import Vapor
 
 enum HeadlessServer {
     static func run(host: String, port: Int, decoder: TinyASRDecoder, engine: CPURecognition, selected: FileModel) async throws {
+        if selected == .gigaAM && !GigaAMTranscriptionService.available {
+            throw Command.Invalid("Start the GigaAM worker and set GIGAAM_ROOT.")
+        }
         let key = ProcessInfo.processInfo.environment["WHISPER_API_KEY"]
         if let key, key.isEmpty || key.utf8.count > 128 || !key.utf8.allSatisfy({ (33...126).contains($0) }) {
             throw Command.Invalid("WHISPER_API_KEY must contain 1 to 128 printable ASCII characters without spaces.")
@@ -41,14 +44,14 @@ enum HeadlessServer {
     private static func register(on app: Application, decoder: TinyASRDecoder, engine: CPURecognition, selected: FileModel) {
         let id = TinyASRService.id
         app.get("v1", "models") { _ -> APIModelListResponse in
-            APIModelListResponse(
-                object: "list", data: FileModel.allCases.map { $0.resource(selected: selected) },
+            let models = FileModel.allCases.filter { $0 != .gigaAM || GigaAMTranscriptionService.available }
+            return APIModelListResponse(
+                object: "list", data: models.map { $0.resource(selected: selected) },
                 defaults: .init(batch: selected.rawValue, fileStream: selected.rawValue, live: id), stream_event_formats: ["openai"]
             )
         }
         app.get("v1", "audio", "transcriptions", "status") { request async throws -> ASRModelReadiness.Status in
             let options = try request.query.decode(ASRModelReadiness.Options.self)
-            guard options.diarize != true else { throw Abort(.badRequest, reason: "Diarization is not supported") }
             let mode = options.mode ?? .batch
             let name = options.model?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             let defaultID = mode == .live ? id : selected.rawValue
@@ -56,14 +59,31 @@ enum HeadlessServer {
                   mode != .live || model.capabilities.liveAudio else {
                 throw Abort(.badRequest, reason: "Model not available for this mode")
             }
+            if options.diarize == true && (mode == .live || model.capabilities.diarizationFormats.isEmpty) {
+                throw Abort(.badRequest, reason: "Diarization is not supported for this model and mode")
+            }
             do { try model.validate(language: ASRLanguage.normalize(options.language)) }
             catch { throw Abort(.badRequest, reason: error.localizedDescription) }
+            if model == .gigaAM {
+                let ready = GigaAMTranscriptionService.available
+                return .init(model: model.rawValue, mode: mode, availability: ready ? .local : .missing, resident: ready)
+            }
             let resident = await engine.resident
             let local = model.asset?.present(in: engine.directory) ?? true
             return .init(model: model.rawValue, mode: mode, availability: local ? .local : .missing,
                          resident: model == .tinyASR || resident == model)
         }
         let catalog = LiveModelCatalog(defaultModelID: id) { model, language in
+            if let model, FileModel(id: model) == .gigaAM {
+                guard GigaAMTranscriptionService.supportsLanguage(ASRLanguage.normalize(language)) else {
+                    throw Abort(.badRequest, reason: "GigaAM supports Russian and English.")
+                }
+                return LiveModel(
+                    id: FileModel.gigaAM.rawValue, heavy: true, downloadsMissingAssets: false,
+                    checkAvailability: { GigaAMTranscriptionService.available },
+                    createSession: { try await GigaAMTranscriptionService.session() }
+                )
+            }
             let parsed = try resolve(model: model, language: language)
             return LiveModel(
                 id: id, heavy: false, downloadsMissingAssets: false,
