@@ -47,3 +47,18 @@ artifact is not a public release.
 The optional [Cohere Transcribe 2 checkpoints](https://docs.cohere.com/v2/docs/transcribe)
 are Apache 2.0 model downloads from FluidInference's Core ML repositories. Their
 weights are not bundled in the app or the Corresponding Source archive.
+
+### TinyASR GPU and language detection
+
+The native file decoder and speaker analysis use the [pinned TinyASR GPU sources](../ThirdParty/TinyASRGPU/UPSTREAM).
+They retain the [upstream notices](../ThirdParty/TinyASRGPU/NOTICE.md) and GPL-3.0-or-later license.
+The native CPU and streaming implementation uses [TinyASR ABI 9](../ThirdParty/TinyASR/UPSTREAM).
+The [language identification checkpoint](https://github.com/dkaraush/tinyasr/blob/fe093cb214523821999dc66caca0a5ba0d87c07e/models/tinylid.bin.gz)
+and word filters are verified at build time. The filters are separate CC BY-SA 4.0 adaptations of
+Robyn Speer's wordfreq 3.1.1. See [credits](../ThirdParty/TinyASRGPU/ranking/README.md) and the
+[reproduction script](../ThirdParty/TinyASRGPU/ranking/build.py). The source ZIP includes the exact
+data, Cargo.lock and all corresponding Rust crate sources. Both binary packages ship the dependency notices.
+
+Optional language and speaker checkpoints are downloaded on demand. The [speaker model notices](../ThirdParty/TinyASRGPU/NOTICE.md)
+identify the pyannote segmentation and TitaNet embedding sources. The OpenAI Whisper Turbo GGML file
+and Core ML encoder are also downloaded separately.

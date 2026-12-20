@@ -2,7 +2,7 @@ import Foundation
 
 /// The OpenAI Audio API's file-transcription wire format. Live transport is separate.
 enum OpenAIAudioWire {
-    struct Segment: Encodable {
+    struct Segment: Encodable, Equatable, Sendable {
         let type = "transcript.text.segment"
         let id: String
         let start: Double
@@ -102,11 +102,21 @@ enum OpenAIAudioWire {
         let text: String
     }
 
-    static func diarized(text: String, duration: Double, segments: [SpeakerSegment]) -> Diarized {
-        var labels: [String: String] = [:]
+    static func diarized(text: String, duration: Double, segments: [SpeakerSegment],
+                         known: [String: String] = [:]) -> Diarized {
+        var labels = known
+        var next = 0
+        let reserved = Set(known.values)
         let labeled = segments.enumerated().map { index, segment in
-            let label = labels[segment.speakerID] ?? speakerLabel(labels.count)
-            labels[segment.speakerID] = label
+            let label: String
+            if let assigned = labels[segment.speakerID] {
+                label = assigned
+            } else {
+                while reserved.contains(speakerLabel(next)) { next += 1 }
+                label = speakerLabel(next)
+                next += 1
+                labels[segment.speakerID] = label
+            }
             return Segment(
                 id: "seg_\(index)", start: segment.start, end: segment.end,
                 text: segment.text, speaker: label

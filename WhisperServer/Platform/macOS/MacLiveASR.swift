@@ -6,8 +6,8 @@ import Vapor
 enum MacLiveASR {
     static let sessions = LiveSessionLimit()
 
-    static let catalog = LiveModelCatalog(defaultModelID: TinyASRService.id) { model, language in
-        let selection = try select(model: model, language: language)
+    static let catalog = LiveModelCatalog(defaultModelID: TinyASRService.id) { model, language, diarize in
+        let selection = try select(model: model, language: language, diarize: diarize)
         return LiveModel(
             id: selection.id, heavy: selection.heavy, downloadsMissingAssets: selection.downloadsMissingAssets,
             checkAvailability: { selection.available },
@@ -16,13 +16,13 @@ enum MacLiveASR {
     }
 
     private enum Selection: Sendable {
-        case tiny(TinyASRDecoder.Language)
+        case tiny(TinyASRDecoder.Language, Bool)
         case nemotron(String, NemotronTranscriptionService.Variant, String?)
         case gigaam
         case cohereNano(String, CohereAsrConfig.Language?)
 
         var heavy: Bool {
-            if case .tiny = self { return false }
+            if case .tiny(let language, let speakers) = self { return speakers || language.pack?.bundled == false }
             return true
         }
 
@@ -37,13 +37,16 @@ enum MacLiveASR {
         var downloadsMissingAssets: Bool {
             switch self {
             case .cohereNano, .nemotron: return true
-            case .tiny, .gigaam: return false
+            case .tiny(let language, let speakers):
+                return (speakers || language.pack?.bundled == false) && !TinyASRService.resources.offline
+            case .gigaam: return false
             }
         }
 
         var available: Bool {
             switch self {
-            case .tiny: return TinyASRService.hasBundledAssets
+            case .tiny(let language, let speakers):
+                return TinyASRService.hasBundledAssets && TinyASRService.resources.available(language, speakers: speakers)
             case .gigaam: return GigaAMTranscriptionService.Installation.find()?.livePort != nil
             case .nemotron(_, let variant, let language):
                 return NemotronLiveSession.isAvailable(variant: variant, language: language)
@@ -53,8 +56,9 @@ enum MacLiveASR {
 
         func createSession() async throws -> any LiveASRSession {
             switch self {
-            case .tiny(let language):
-                return TinyASRLiveSession(try await TinyASRService.liveSession(language: language))
+            case .tiny(let language, let speakers):
+                return try await TinyASRLiveSession(TinyASRService.liveSession(language: language),
+                                                    speakers: speakers ? TinyASRService.resources : nil)
             case .nemotron(_, let variant, let language):
                 return try await NemotronTranscriptionService.withCacheAccess(variant) {
                     if !available {
@@ -77,16 +81,17 @@ enum MacLiveASR {
         }
     }
 
-    private static func select(model rawModel: String?, language rawLanguage: String?) throws -> Selection {
+    private static func select(model rawModel: String?, language rawLanguage: String?, diarize: Bool) throws -> Selection {
         let language = ASRLanguage.normalize(rawLanguage)
         let trimmed = rawModel?.trimmingCharacters(in: .whitespacesAndNewlines)
         let model = (trimmed?.isEmpty == false ? trimmed : nil) ?? TinyASRService.id
         if TinyASRService.matches(model) {
             guard let parsed = TinyASRDecoder.Language.parse(language) else {
-                throw Abort(.badRequest, reason: "TinyASR live supports en, ru, uk, or auto")
+                throw Abort(.badRequest, reason: "Unsupported TinyASR language")
             }
-            return .tiny(parsed)
+            return .tiny(parsed, diarize)
         }
+        guard !diarize else { throw Abort(.badRequest, reason: "Live speaker labels require TinyASR") }
 
         if model.lowercased() == GigaAMTranscriptionService.modelID {
             guard GigaAMTranscriptionService.supportsLanguage(language) else {

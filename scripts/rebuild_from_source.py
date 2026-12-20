@@ -20,7 +20,7 @@ def unpack(archive, work):
             for name, entry in manifest.items()
             if re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*', name)
         }
-        if len(components) != len(manifest) or not {'whisperserver', 'whisper.cpp'} <= manifest.keys():
+        if len(components) != len(manifest) or not {'whisperserver', 'whisper.cpp', 'rust-vendor'} <= manifest.keys():
             raise ValueError('Missing or invalid source component names')
         names = {f'models/{name}' for name in assets if re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*', name)}
         if not names or len(names) != len(assets):
@@ -46,6 +46,17 @@ def unpack(archive, work):
             target.parent.mkdir(exist_ok=True)
             with source.open(name) as member, target.open('xb') as output:
                 shutil.copyfileobj(member, output)
+        vendor = work / 'rust-vendor'
+        lock = app / 'ThirdParty/Cargo.lock'
+        if hashlib.sha256(lock.read_bytes()).hexdigest() != manifest['rust-vendor']['revision']:
+            raise ValueError('Cargo.lock does not match the archived Rust packages')
+        (app / '.build').mkdir(exist_ok=True)
+        shutil.copytree(vendor / 'rank', app / '.build/tinyasr-rank')
+        (app / '.cargo').mkdir(exist_ok=True)
+        (app / '.cargo/config.toml').write_text(
+            '[source.crates-io]\nreplace-with = "vendored"\n[source.vendored]\n'
+            'directory = "../../rust-vendor/crates"\n[net]\noffline = true\n'
+        )
         return app, sdk
 
 
@@ -53,7 +64,7 @@ def build(app, sdk, work):
     lock = app / 'WhisperServer.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved'
     expected = lock.read_bytes()
     subprocess.run(['bash', str(app / 'scripts/build_whisper_sdk.sh'), str(sdk)], check=True)
-    env = dict(os.environ, TINYASR_ASSETS_DIR=str(work / 'models'))
+    env = dict(os.environ, CARGO_NET_OFFLINE="true", TINYASR_ASSETS_DIR=str(work / 'models'))
     subprocess.run(['bash', 'scripts/build_tinyasr.sh'], cwd=app, env=env, check=True)
     subprocess.run([
         'xcodebuild', 'build', '-project', 'WhisperServer.xcodeproj', '-scheme', 'WhisperServer',
@@ -77,7 +88,7 @@ if __name__ == '__main__':
     if args.build:
         build(app, sdk, work)
     if args.build_cli:
-        env = dict(os.environ, TINYASR_ASSETS_DIR=str(work / "models"), WHISPER_CPP_SOURCE=str(sdk))
+        env = dict(os.environ, CARGO_NET_OFFLINE="true", TINYASR_ASSETS_DIR=str(work / "models"), WHISPER_CPP_SOURCE=str(sdk))
         subprocess.run(["bash", "scripts/build_headless.sh"], cwd=app, env=env, check=True)
         executable = app / ".build/headless/whisper-server"
         subprocess.run([executable, "transcribe", app / "jfk.wav", "--offline", "--language", "en"],

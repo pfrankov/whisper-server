@@ -54,7 +54,7 @@ actor NativeRecognition {
             params.n_threads = threads
             params.abort_callback = { _ in Task.isCancelled }
             // Bound the dynamic attention graph on long recordings.
-            for range in RecognitionEngine.windows(samples) {
+            for range in WhisperVoiceActivity.windows(samples) {
                 try Task.checkCancellation()
                 let start = range.lowerBound
                 let end = range.upperBound
@@ -86,10 +86,8 @@ actor NativeRecognition {
             guard let lang, prompt == nil || initial != nil else { throw CocoaError(.fileReadUnknown) }
             params.language = UnsafePointer(lang)
             params.initial_prompt = UnsafePointer(initial)
-            for range in RecognitionEngine.windows(samples) {
+            for range in WhisperVoiceActivity.whisperWindows(samples) {
                 try Task.checkCancellation()
-                // Exact digital silence can elicit invented text. Preserve every nonzero sample.
-                guard samples[range].contains(where: { $0 != 0 }) else { continue }
                 let result = samples[range].withUnsafeBufferPointer {
                     whisper_full(pointer, params, $0.baseAddress, Int32($0.count))
                 }
@@ -99,11 +97,13 @@ actor NativeRecognition {
                     guard let raw = whisper_full_get_segment_text(pointer, index) else { continue }
                     let text = String(cString: raw).trimmingCharacters(in: .whitespacesAndNewlines)
                     if text.isEmpty { continue }
-                    let start = offset + Double(whisper_full_get_segment_t0(pointer, index)) / 100
-                    let end = min(Double(range.upperBound) / Double(rate),
-                                  offset + Double(whisper_full_get_segment_t1(pointer, index)) / 100)
-                    guard start <= end else { continue }
-                    segments.append(.init(startTime: start, endTime: max(start, end), text: text))
+                    if let segment = WhisperSubtitleFormatter.TranscriptionSegment.whisper(
+                        text, t0: whisper_full_get_segment_t0(pointer, index),
+                        t1: whisper_full_get_segment_t1(pointer, index),
+                        start: offset, end: Double(range.upperBound) / Double(rate)
+                    ) {
+                        segments.append(segment)
+                    }
                 }
             }
         }

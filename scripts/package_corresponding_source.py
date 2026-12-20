@@ -6,8 +6,10 @@ from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+import tarfile
 import zipfile
 
+from prepare_rust import LOCK, RANK, TABLES, detector, stage_dependencies, table
 from prepare_tinyasr_assets import ASSETS, REVISION, prepare
 
 
@@ -34,6 +36,8 @@ def install_notices(project, components, notices, rust):
     check_boringssl(components)
     notice_files = (
         'LICENSE', 'docs/distribution-licensing.md', 'ThirdParty/TinyASR/LICENSE', 'ThirdParty/TinyASR/README.md',
+        'ThirdParty/TinyASRGPU/LICENSE', 'ThirdParty/TinyASRGPU/UPSTREAM', 'ThirdParty/TinyASRGPU/NOTICE.md',
+        'ThirdParty/TinyASRGPU/ranking/README.md',
         'ThirdParty/BoringSSL/LICENSE', 'ThirdParty/BoringSSL/UPSTREAM',
         'ThirdParty/SileroVAD/LICENSE', 'ThirdParty/SileroVAD/UPSTREAM',
     )
@@ -41,6 +45,7 @@ def install_notices(project, components, notices, rust):
         dst = notices / 'WhisperServer' / name
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(project / name, dst)
+    vendor = stage_dependencies(notices)
     rust_notice = notices / 'Rust' / 'COPYRIGHT-library.html'
     rust_notice.parent.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(rust / 'share/doc/rust/COPYRIGHT-library.html', rust_notice)
@@ -60,6 +65,7 @@ def install_notices(project, components, notices, rust):
             count += 1
         if count == 0:
             raise RuntimeError(f'No license or copyright notices for {name}')
+    return vendor
 
 
 def package(app, output, swift_checkouts, whisper, whisper_revision):
@@ -72,7 +78,7 @@ def package(app, output, swift_checkouts, whisper, whisper_revision):
     components.extend((p['identity'], lookup[p['state']['revision']], p['state']['revision']) for p in pins)
     notices = app / 'Contents/Resources/Open Source Notices'
     rust = Path(subprocess.check_output(['rustc', '+1.91.1', '--print', 'sysroot'], text=True).strip())
-    install_notices(project, components, notices, rust)
+    vendor = install_notices(project, components, notices, rust)
     output.mkdir(parents=True, exist_ok=True)
     index = {}
     with tempfile.TemporaryDirectory() as temporary:
@@ -91,6 +97,20 @@ def package(app, output, swift_checkouts, whisper, whisper_revision):
                                    'sha256': hashlib.file_digest(binary, 'sha256').hexdigest()}
                 destination.write(archive, artifact)
                 archive.unlink()
+            archive = temp / 'rust-vendor.tar.gz'
+            with tarfile.open(archive, 'w:gz', compresslevel=6) as tar:
+                tar.add(vendor, arcname='crates')
+                detector()
+                tar.add(RANK / 'tinylid.bin', arcname='rank/tinylid.bin')
+                for code in TABLES:
+                    table(code)
+                    tar.add(RANK / f'{code}.bin', arcname=f'rank/{code}.bin')
+            with archive.open('rb') as binary:
+                index['rust-vendor'] = {
+                    'revision': hashlib.sha256(LOCK.read_bytes()).hexdigest(),
+                    'file': archive.name, 'sha256': hashlib.file_digest(binary, 'sha256').hexdigest(),
+                }
+            destination.write(archive, archive.name)
             resources = app / 'Contents/Resources/TinyASRModels'
             prepare(resources, None, verify_only=True)
             index['bundled_assets'] = {}
@@ -103,7 +123,7 @@ def package(app, output, swift_checkouts, whisper, whisper_revision):
             destination.writestr('build-revisions.json', json.dumps(index, indent=2) + '\n')
             destination.write(project / 'docs/rebuild-from-source.md', 'SOURCE.md')
         with zipfile.ZipFile(path) as verified:
-            if verified.testzip() is not None or len(verified.namelist()) != len(components) + len(ASSETS) + 2:
+            if verified.testzip() is not None or len(verified.namelist()) != len(components) + len(ASSETS) + 3:
                 raise RuntimeError('Corresponding source archive verification failed')
     return path
 

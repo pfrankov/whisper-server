@@ -32,15 +32,19 @@ struct Command {
       --models DIRECTORY  Local model cache
       --offline           Never download missing weights
       --format FORMAT     text (default), json, verbose_json, srt, vtt or diarized_json
-      --diarize           Add speaker labels to supported JSON formats
-      --prompt TEXT       Initial context for Whisper
+      --diarize           Add speaker labels. TinyASR defaults to diarized_json with this flag.
+      --prompt TEXT       Whisper context or newline-separated TinyASR dictionary entries
 
     Serve runs in the foreground on 127.0.0.1:12017 by default. Stop with Ctrl-C or SIGTERM.
     Set WHISPER_API_KEY to require a bearer token for non-loopback clients.
     Transcribe prints the text of one audio file to stdout without starting a server.
     For gigaam-v4-rnnt, start its separate worker and set GIGAAM_ROOT.
-    For Nemotron, Cohere or speaker labels, run scripts/setup_runtime.py and set WHISPER_RUNTIME_DIR.
-    Supported models use the GPU automatically when available. TinyASR uses the CPU.
+    Use scripts/setup_runtime.py and WHISPER_RUNTIME_DIR for Nemotron, Cohere or Parakeet speaker labels.
+    Supported models use the GPU automatically when available.
+
+    TinyASR can use Metal on macOS or Vulkan on Linux for long files and speaker analysis.
+    Short clips and live speech recognition run on CPU. Speaker labels work without Python.
+    English, Russian and Ukrainian are included. Other languages and speaker weights download on demand.
     Models default to the TinyASRModels directory next to the executable.
     """
 
@@ -104,9 +108,16 @@ struct Command {
         }
         self.models = models
         if let file {
+            if model == .tinyASR, diarize, !seen.contains("--format") { format = .diarizedJson }
             if format == .diarizedJson { diarize = true }
-            if diarize && !model.capabilities.diarizationFormats.contains(format.rawValue) {
-                throw Invalid("Speaker labels require an installed speaker runtime, a supported model and a JSON format.")
+            if diarize {
+                let allowed = model.capabilities.diarizationFormats
+                guard !allowed.isEmpty else {
+                    throw Invalid("Speaker labels are unavailable for this model. See --help.")
+                }
+                guard allowed.contains(format.rawValue) else {
+                    throw Invalid("For speaker labels, use --format " + allowed.joined(separator: " or --format ") + ".")
+                }
             }
             guard model.capabilities.fileFormats.contains(format.rawValue) else {
                 throw Invalid("Unsupported output format for this model.")

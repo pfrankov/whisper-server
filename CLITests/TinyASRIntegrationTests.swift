@@ -1,0 +1,92 @@
+import Foundation
+import XCTest
+@testable import WhisperServerCLI
+
+final class TinyASRIntegrationTests: XCTestCase {
+    func testTinyASRUsesCatalogLanguagesAndPerRecordingVocabulary() throws {
+        let command = try Command(arguments: [
+            "transcribe", "sample.wav", "--model", "tinyasr", "--language", "de-DE",
+            "--prompt", "SwiftUI\nMetal", "--offline"
+        ], executable: URL(fileURLWithPath: "/bin/whisper-server"))
+        XCTAssertEqual(command.prompt, "SwiftUI\nMetal")
+        XCTAssertTrue(command.offline)
+        XCTAssertEqual(TinyASRDecoder.Language.parse("de-DE")?.rawValue, "de")
+        XCTAssertEqual(TinyASRDecoder.Language.parse("zh-Hant")?.rawValue, "zh-Hant")
+        XCTAssertEqual(TinyASRDecoder.Language.parse("ja")?.rawValue, "ja")
+        XCTAssertNil(TinyASRDecoder.Language.parse("zz"))
+        XCTAssertNil(TinyASRDecoder.Language.parse("../../test"))
+    }
+
+    func testDiarizedJSONSelectsSpeakerRecognitionForTinyASR() throws {
+        let cli = try Command(arguments: [
+            "transcribe", "meeting.wav", "--model", "tinyasr", "--language", "ru", "--format", "diarized_json"
+        ], executable: URL(fileURLWithPath: "/bin/whisper-server"))
+        XCTAssertTrue(cli.diarize)
+        let shortcut = try Command(arguments: ["transcribe", "meeting.wav", "--diarize"],
+                                   executable: URL(fileURLWithPath: "/bin/whisper-server"))
+        XCTAssertEqual(shortcut.format, .diarizedJson)
+        XCTAssertTrue(shortcut.diarize)
+        XCTAssertTrue(FileModel.tinyASR.capabilities.streamDiarizationFormats.contains("diarized_json"))
+        XCTAssertThrowsError(try FileModel.tinyASR.capabilities.validate(
+            format: .srt, stream: false, diarize: true, prompt: nil
+        ))
+    }
+}
+
+extension TinyASRIntegrationTests {
+    func testSpeakerAlignmentKeepsPunctuationAndUnspacedScripts() throws {
+        typealias Piece = TinyASRDecoder.Piece
+        let pieces = [
+            Piece(text: "甲。乙", start: 0, end: 2,
+                  words: [.init(from: 0, to: 3, start: 0, end: 1), .init(from: 6, to: 9, start: 1, end: 2)]),
+            Piece(text: "丙", start: 2, end: 3, joinsPrevious: true)
+        ]
+        let result = TinyASRSpeakers.align(pieces, turns: [
+            .init(speaker: 3, reference: 0, start: 0, end: 1),
+            .init(speaker: 2, reference: nil, start: 1, end: 3)
+        ], duration: 3, names: ["A"])
+        XCTAssertEqual(result.text, "甲。乙丙")
+        XCTAssertEqual(result.segments.map(\.text).joined(), result.text)
+        XCTAssertEqual(result.segments.map(\.speaker), ["A", "B", "B"])
+        XCTAssertEqual(result.segments.map(\.start), [0, 1, 2])
+        XCTAssertEqual(pieces[0].deltas.joined(), "甲。乙")
+    }
+
+    func testVoiceReferenceInputsArePairedLocalAndBounded() throws {
+        let encoded = "data:audio/wav;base64,AQID"
+        let valid = try VoiceReference.parse(names: ["A"], urls: [encoded], diarize: true)
+        XCTAssertEqual(valid.first?.data, Data([1, 2, 3]))
+        XCTAssertThrowsError(try VoiceReference.parse(names: ["A"], urls: ["https://example.org/a.wav"], diarize: true))
+        XCTAssertThrowsError(try VoiceReference.parse(names: ["A"], urls: [], diarize: true))
+        XCTAssertThrowsError(try VoiceReference.parse(names: ["A"], urls: [encoded], diarize: false))
+        XCTAssertThrowsError(try VoiceReference.parse(names: ["A", "A"], urls: [encoded, encoded], diarize: true))
+        XCTAssertThrowsError(try VoiceReference.parse(names: ["A", "B", "C", "D", "E"],
+                                                      urls: Array(repeating: encoded, count: 5), diarize: true))
+    }
+
+    func testVerifiedAvailabilityRejectsSameLengthCorruption() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let resource = TinyASRResources(directory: folder, offline: true)
+        let file = try XCTUnwrap(TinyASRResources.archives["fr-de.tzf"])
+        let location = folder.appendingPathComponent(file.filename)
+        XCTAssertTrue(FileManager.default.createFile(atPath: location.path, contents: nil))
+        let handle = try FileHandle(forWritingTo: location)
+        try handle.truncate(atOffset: UInt64(file.bytes))
+        try handle.close()
+        let local = await resource.verified(try XCTUnwrap(TinyASRDecoder.Language.parse("de")))
+        XCTAssertFalse(local)
+    }
+}
+
+extension TinyASRIntegrationTests {
+    func testVocabularyLimitsApplyBeforeLoadingTheModel() throws {
+        let valid = Array(repeating: "term", count: 512).joined(separator: "\n")
+        XCTAssertNoThrow(try FileModel.tinyASR.validate(language: nil, prompt: valid))
+        XCTAssertThrowsError(try FileModel.tinyASR.validate(language: nil, prompt: valid + "\nextra"))
+        XCTAssertNoThrow(try FileModel.tinyASR.validate(language: "ru", prompt: String(repeating: "я", count: 128)))
+        XCTAssertThrowsError(try FileModel.tinyASR.validate(language: "ru", prompt: String(repeating: "я", count: 129)))
+        XCTAssertNoThrow(try FileModel.whisperTiny.validate(language: nil, prompt: String(repeating: "a", count: 129)))
+    }
+}

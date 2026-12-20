@@ -24,10 +24,10 @@ final class CommandTests: XCTestCase {
 
     func testInvalidArgumentsFailBeforeStartingAServer() {
         for args in [
-            ["other"], ["serve", "--diarize"], ["transcribe", "test.wav", "--diarize"],
+            ["other"], ["serve", "--diarize"], ["transcribe", "test.wav", "--diarize", "--format", "text"],
             ["serve", "--port", "0"], ["serve", "--port", "65536"], ["serve", "--host"],
             ["serve", "--models", "--port"], ["serve", "--port", "9901", "--port", "9902"],
-            ["serve", "--language", "ru"], ["transcribe"], ["transcribe", "test.wav", "--language", "es"],
+            ["serve", "--language", "ru"], ["transcribe"], ["transcribe", "test.wav", "--language", "zz"],
             ["transcribe", "test.wav", "--host", "localhost"]
         ] {
             XCTAssertThrowsError(try Command(arguments: args, executable: executable), "\(args)")
@@ -47,7 +47,7 @@ extension CommandTests {
         XCTAssertEqual(options.prompt, "Hola")
         XCTAssertTrue(options.offline)
         XCTAssertThrowsError(try Command(arguments: ["serve", "--model", "unknown"], executable: executable))
-        XCTAssertThrowsError(try Command(arguments: ["transcribe", "a.mp3", "--prompt", "x"], executable: executable))
+        XCTAssertThrowsError(try Command(arguments: ["transcribe", "a.mp3", "--model", "nemotron", "--prompt", "x"], executable: executable))
     }
 
     func testNemotronCapabilitiesAndLanguageHints() throws {
@@ -94,13 +94,48 @@ extension CommandTests {
         var pcm = [Float](repeating: 0.1, count: 25 * rate)
         pcm += [Float](repeating: 0, count: rate)
         pcm += [Float](repeating: 0.1, count: 7 * rate)
-        let windows = RecognitionEngine.windows(pcm)
+        let windows = WhisperVoiceActivity.windows(pcm)
         XCTAssertEqual(windows.count, 2)
         XCTAssertTrue((25 * rate...26 * rate).contains(windows[0].upperBound))
         XCTAssertEqual(windows[0].upperBound, windows[1].lowerBound)
         XCTAssertEqual(windows[1].upperBound, pcm.count)
-        XCTAssertEqual(RecognitionEngine.windows(Array(pcm.prefix(28 * rate))), [0..<(28 * rate)])
-        XCTAssertEqual(RecognitionEngine.windows([Float](repeating: 0, count: 31 * rate)),
+        XCTAssertEqual(WhisperVoiceActivity.windows(Array(pcm.prefix(28 * rate))), [0..<(28 * rate)])
+        XCTAssertEqual(WhisperVoiceActivity.windows([Float](repeating: 0, count: 31 * rate)),
                        [0..<(30 * rate), (30 * rate)..<(31 * rate)])
+    }
+
+    func testWhisperDoesNotSendAnUndecodableTail() {
+        let rate = 16_000
+        let pcm = [Float](repeating: 0.01, count: 30 * rate + 800)
+        let windows = WhisperVoiceActivity.whisperWindows(pcm)
+        XCTAssertEqual(windows.count, 2)
+        XCTAssertTrue(windows.allSatisfy { $0.count >= rate && $0.count <= 30 * rate })
+        XCTAssertEqual(windows.first?.lowerBound, 0)
+        XCTAssertEqual(windows.first?.upperBound, windows.last?.lowerBound)
+        XCTAssertEqual(windows.last?.upperBound, pcm.count)
+    }
+
+    func testWhisperAvoidsCuttingIntoSpeechAfterLongSilence() {
+        let rate = 16_000
+        let speech = [Float](repeating: 0.001, count: 6 * rate)
+        let pause = [Float](repeating: 0, count: 29 * rate)
+        let pcm = pause + speech + pause + speech + pause
+        XCTAssertEqual(WhisperVoiceActivity.whisperWindows(pcm),
+                       [29 * rate ..< 35 * rate, 64 * rate ..< 70 * rate])
+        XCTAssertTrue(WhisperVoiceActivity.whisperWindows(pause).isEmpty)
+        let withShortTail = pause + [Float](repeating: 0.01, count: 800)
+        let suffix = WhisperVoiceActivity.whisperWindows(withShortTail)
+        XCTAssertEqual(suffix.last?.upperBound, withShortTail.count)
+        XCTAssertGreaterThanOrEqual(suffix.last?.count ?? 0, rate)
+    }
+
+    func testWhisperPrefersARelativePauseInQuietSpeech() {
+        let rate = 16_000
+        var pcm = [Float](repeating: 0.005, count: 37 * rate)
+        let pause = (28 * rate - 1_600)..<(28 * rate + 1_600)
+        pcm.replaceSubrange(pause, with: repeatElement(0.00003, count: pause.count))
+        let windows = WhisperVoiceActivity.whisperWindows(pcm)
+        XCTAssertEqual(windows, [0 ..< 28 * rate, 28 * rate ..< pcm.count])
+        XCTAssertEqual(WhisperVoiceActivity.windows(pcm).first?.upperBound, 30 * rate)
     }
 }

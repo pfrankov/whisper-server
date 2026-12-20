@@ -1,0 +1,447 @@
+//! The on-device ranker from TinyASR GPU's web/rerank.js. Its history is
+//! request-local and observes only high-margin acoustic readings.
+use crate::decoder::Decoded;
+use std::collections::{HashMap, HashSet, VecDeque};
+use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
+use unicode_segmentation::UnicodeSegmentation;
+
+#[derive(Clone)]
+pub struct Word {
+    pub from: usize,
+    pub to: usize,
+    pub start: f64,
+    pub end: f64,
+    pub margin: f32,
+    key: String,
+}
+
+pub struct Reading {
+    pub text: String,
+    pub words: Vec<Word>,
+}
+
+fn fold(s: &str) -> String {
+    s.nfkc()
+        .flat_map(char::to_lowercase)
+        .map(|c| if c == 'ς' { 'σ' } else { c })
+        .collect()
+}
+
+impl Reading {
+    fn new(decoded: &Decoded, start: f64, end: f64) -> Self {
+        let at = |frame: usize| end.min(start + frame.saturating_sub(8) as f64 * 0.04);
+        let text = &decoded.text;
+        let mut words = Vec::<Word>::new();
+        let mut offset = 0;
+        let mut code_unit = 0;
+        for (from, s) in text.unicode_word_indices() {
+            let to = from + s.len();
+            code_unit += text[offset..from].encode_utf16().count();
+            let limit = code_unit + s.encode_utf16().count();
+            let onset =
+                at(decoded.frames[code_unit] as usize).max(words.last().map_or(start, |w| w.end));
+            let tail = end.min((onset + 0.04).max(at(decoded.frames[limit - 1] as usize + 1)));
+            if let Some(last) = words.last_mut()
+                && onset - last.end <= 0.32
+            {
+                last.end = onset;
+            }
+            let margin = *decoded.margins[code_unit..limit].iter().min().unwrap_or(&0) as f32 / 8.;
+            words.push(Word {
+                from,
+                to,
+                start: onset,
+                end: tail,
+                margin,
+                key: fold(s),
+            });
+            offset = to;
+            code_unit = limit;
+        }
+        for i in 0..words.len() {
+            let stop = words.get(i + 1).map_or(end, |w| w.start);
+            words[i].end = stop.min(words[i].end.max(words[i].start + 0.18));
+        }
+        Self {
+            text: text.clone(),
+            words,
+        }
+    }
+
+    pub fn refine(self, next: Self) -> Self {
+        if self.words.len() < next.words.len() + 2 {
+            return next;
+        }
+        let mut j = 0;
+        let mut missing = None;
+        for word in &self.words {
+            while j < next.words.len() && next.words[j].end < word.start - 0.16 {
+                j += 1;
+            }
+            if j < next.words.len() && next.words[j].start <= word.end + 0.16 {
+                missing = None;
+                continue;
+            }
+            if let Some(prev) = missing
+                && (prev >= 3. || word.margin >= 3.)
+            {
+                return self;
+            }
+            missing = Some(word.margin);
+        }
+        next
+    }
+}
+
+fn table(lang: &str) -> &'static [u8] {
+    let b: &[u8] = match lang {
+        "en" => include_bytes!("../../../.build/tinyasr-rank/en.bin"),
+        "ru" => include_bytes!("../../../.build/tinyasr-rank/ru.bin"),
+        "uk" => include_bytes!("../../../.build/tinyasr-rank/uk.bin"),
+        "fr" => include_bytes!("../../../.build/tinyasr-rank/fr.bin"),
+        "de" => include_bytes!("../../../.build/tinyasr-rank/de.bin"),
+        _ => return &[],
+    };
+    &b[512..]
+}
+
+fn attested(bits: &[u8], word: &str) -> bool {
+    if bits.is_empty() {
+        return false;
+    }
+    let mut h = 2166136261u32;
+    for c in word.chars() {
+        h = (h ^ c as u32).wrapping_mul(16777619);
+    }
+    h = (h ^ (h >> 16)).wrapping_mul(0x7feb352d);
+    h = (h ^ (h >> 15)).wrapping_mul(0x846ca68b);
+    h ^= h >> 16;
+    let step = (h >> 16) | 1;
+    (0..10).all(|i| {
+        let bit = h.wrapping_add(i * step) as usize % (bits.len() * 8);
+        bits[bit / 8] & (1 << (bit % 8)) != 0
+    })
+}
+
+fn letters(word: &str) -> bool {
+    (3..=64).contains(&word.chars().count())
+        && word
+            .chars()
+            .all(|c| c.is_alphabetic() || is_combining_mark(c))
+}
+
+fn distance(a: &str, b: &str) -> usize {
+    let b: Vec<_> = b.chars().collect();
+    let mut row: Vec<_> = (0..=b.len()).collect();
+    for (i, c) in a.chars().enumerate() {
+        let mut diagonal = row[0];
+        row[0] = i + 1;
+        for (j, &d) in b.iter().enumerate() {
+            let cost = (row[j].min(row[j + 1]) + 1).min(diagonal + usize::from(c != d));
+            diagonal = std::mem::replace(&mut row[j + 1], cost);
+        }
+    }
+    row[b.len()]
+}
+
+fn comparable(a: &str, b: &str) -> bool {
+    let bare = |w: &str| {
+        w.nfd()
+            .filter(|&ch| !is_combining_mark(ch))
+            .collect::<String>()
+    };
+    if !letters(a) || !letters(b) || bare(a) == bare(b) {
+        return false;
+    }
+    let mut scripts = 0u8;
+    for c in a.chars().chain(b.chars()) {
+        scripts |= match c as u32 {
+            0x41..=0x24f => 1,
+            0x370..=0x3ff => 2,
+            0x400..=0x52f => 4,
+            _ => 0,
+        };
+    }
+    scripts.count_ones() <= 1
+}
+
+#[derive(Default)]
+struct Memory {
+    values: HashMap<String, usize>,
+    order: VecDeque<String>,
+}
+impl Memory {
+    fn put(&mut self, key: String, value: usize, limit: usize) {
+        if self.values.insert(key.clone(), value).is_some() {
+            self.order.retain(|v| *v != key);
+        }
+        self.order.push_back(key);
+        if self.order.len() > limit
+            && let Some(old) = self.order.pop_front()
+        {
+            self.values.remove(&old);
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct Ranker {
+    bits: &'static [u8],
+    terms: Memory,
+    pairs: Memory,
+    protected: HashSet<String>,
+    prefixes: HashSet<String>,
+    index: usize,
+}
+
+impl Ranker {
+    pub fn new(language: &str, terms: &str) -> Self {
+        let protected: HashSet<_> = terms.unicode_words().map(fold).collect();
+        let prefixes = protected
+            .iter()
+            .filter(|s| s.chars().count() >= 5)
+            .map(|s| s.chars().take(4).collect())
+            .collect();
+        Self {
+            bits: table(language),
+            protected,
+            prefixes,
+            ..Self::default()
+        }
+    }
+    fn reserved(&self, s: &str) -> bool {
+        self.protected.contains(s)
+            || (s.chars().count() >= 5
+                && !self.prefixes.is_empty()
+                && self
+                    .prefixes
+                    .contains(&s.chars().take(4).collect::<String>()))
+    }
+    fn support(&self, words: &[Word], i: usize, key: &str) -> bool {
+        let seen = |s: &str| {
+            self.pairs
+                .values
+                .get(s)
+                .is_some_and(|t| self.index - *t <= 8)
+        };
+        (i > 0 && seen(&format!("{} {key}", words[i - 1].key)))
+            || words
+                .get(i + 1)
+                .is_some_and(|w| seen(&format!("{key} {}", w.key)))
+    }
+    fn observe(&mut self, words: &[Word], changed: Option<usize>) {
+        let mut previous: Option<&Word> = None;
+        for (i, w) in words.iter().enumerate() {
+            let key = &w.key;
+            if changed == Some(i)
+                || w.margin < 3.
+                || key.chars().count() > 64
+                || !key
+                    .chars()
+                    .all(|c| c.is_alphabetic() || is_combining_mark(c))
+            {
+                previous = None;
+                continue;
+            }
+            if w.margin >= 5. && key.chars().count() >= 5 {
+                let hits = self.terms.values.get(key).copied().unwrap_or(0);
+                self.terms.put(key.clone(), (hits + 1).min(2), 1024);
+            }
+            if let Some(prev) = previous
+                && w.start - prev.end <= 0.6
+            {
+                self.pairs
+                    .put(format!("{} {key}", prev.key), self.index, 512);
+            }
+            previous = Some(w);
+        }
+    }
+    fn score(&self, main: &Reading, alt: &Reading, i: usize, gap: f32, local: bool) -> Option<f32> {
+        let a = &main.words[i].key;
+        let b = &alt.words[i].key;
+        if !(0.0..5.0).contains(&gap) || self.reserved(a) || self.reserved(b) || !comparable(a, b) {
+            return None;
+        }
+        let near = self.support(&main.words, i, b) as i8 - self.support(&main.words, i, a) as i8;
+        let lexical = attested(self.bits, b) as i8 - attested(self.bits, a) as i8;
+        let terms = &self.terms.values;
+        if terms.contains_key(a) && near <= 0 {
+            return None;
+        }
+        let word = &alt.words[i];
+        let named = i > 0
+            && alt.text[word.from..].starts_with(char::is_uppercase)
+            && !alt.text[alt.words[i - 1].to..word.from]
+                .contains(['.', '!', '?', '…', '。', '！', '？']);
+        let known =
+            terms.get(b).is_some_and(|&n| n == 2 || named || near > 0) && !terms.contains_key(a);
+        if !known && near <= 0 && lexical <= 0 {
+            return None;
+        }
+        let max = if local {
+            2.min(a.chars().count() / 3)
+        } else {
+            2
+        };
+        if (local || lexical <= 0) && distance(a, b) > max {
+            return None;
+        }
+        let margin = if local { 0. } else { word.margin.min(6.) } - main.words[i].margin.min(6.);
+        // Four coefficients fitted on the upstream training splits.
+        Some(
+            0.0576 - 0.4358 * gap
+                + 1.5907 * lexical as f32
+                + 0.0759 * margin
+                + 0.85 * f32::from(known)
+                + 1.1 * near as f32,
+        )
+    }
+
+    pub fn select(&mut self, mut decoded: Decoded, start: f64, end: f64) -> Reading {
+        self.index += 1;
+        let main = Reading::new(&decoded, start, end);
+        let mut best = 0.2;
+        let mut winner = None;
+        let mut changed = None;
+        let mut compare = |alt: Reading, gap: f32, local: bool| {
+            if alt.words.len() != main.words.len() {
+                return;
+            }
+            let mut diffs = alt
+                .words
+                .iter()
+                .zip(&main.words)
+                .enumerate()
+                .filter(|(_, (a, b))| a.key != b.key);
+            let Some((i, _)) = diffs.next() else {
+                return;
+            };
+            if diffs.next().is_some() {
+                return;
+            }
+            if local {
+                let original = &main.words[i];
+                let new = &alt.words[i];
+                let a = &main.text[original.from..original.to];
+                let b = &alt.text[new.from..new.to];
+                let (n, m) = (a.chars().count(), b.chars().count());
+                let valid = |s: &str| s.chars().skip(1).all(char::is_lowercase);
+                if n.min(m) < 4
+                    || n.max(m) > 64
+                    || n.abs_diff(m) > 1
+                    || (a.chars().last() != b.chars().last() && (m < n || gap > 1.))
+                    || !valid(a)
+                    || !valid(b)
+                    || a.starts_with(char::is_uppercase) != b.starts_with(char::is_uppercase)
+                {
+                    return;
+                }
+            }
+            if let Some(score) = self.score(&main, &alt, i, gap, local)
+                && score > best
+            {
+                best = score;
+                changed = Some(i);
+                winner = Some(alt);
+            }
+        };
+        for (gap, rival) in std::mem::take(&mut decoded.rivals) {
+            compare(Reading::new(&rival, start, end), gap, false);
+        }
+        let mut edits = decoded.substitutions.as_slice();
+        if !edits.is_empty() {
+            let chars: Vec<u16> = decoded.text.encode_utf16().collect();
+            while let [from, to, count, rest @ ..] = edits {
+                let (a, b, n) = (*from as usize, *to as usize, *count as usize);
+                if n > rest.len() {
+                    break;
+                }
+                edits = &rest[n..];
+                if a >= b || b > chars.len() {
+                    continue;
+                }
+                let replaced = |source: &[u16]| [&source[..a], &rest[..n], &source[b..]].concat();
+                let Ok(text) = String::from_utf16(&replaced(&chars)) else {
+                    continue;
+                };
+                let frames = [
+                    &decoded.frames[..a],
+                    &vec![decoded.frames[a]; n],
+                    &decoded.frames[b..],
+                ]
+                .concat();
+                let margins = [&decoded.margins[..a], &vec![0; n], &decoded.margins[b..]].concat();
+                let candidate = Decoded {
+                    text,
+                    frames,
+                    margins,
+                    ..Decoded::default()
+                };
+                compare(
+                    Reading::new(&candidate, start, end),
+                    decoded.margins[a] as f32 / 8.,
+                    true,
+                );
+            }
+        }
+        self.observe(&main.words, changed);
+        winner.unwrap_or(main)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn result(s: &str, shift: u16) -> Decoded {
+        let frames: Vec<_> = (0..s.encode_utf16().count())
+            .map(|i| 8 + shift + i as u16)
+            .collect();
+        Decoded {
+            text: s.into(),
+            margins: vec![48; frames.len()],
+            frames,
+            ..Decoded::default()
+        }
+    }
+    #[test]
+    fn correction_needs_evidence_and_respects_a_prompt() {
+        let probe = || {
+            let mut a = result("Она посетила Гаите.", 0);
+            a.rivals.push((0.3, result("Она посетила Гаити.", 0)));
+            a
+        };
+        assert!(attested(table("ru"), "гаити"));
+        assert!(!attested(table("ru"), "гаите"));
+        assert_eq!(
+            Ranker::new("ru", "").select(probe(), 0., 2.).text,
+            "Она посетила Гаити."
+        );
+        assert_eq!(
+            Ranker::new("ru", "Гаите").select(probe(), 0., 2.).text,
+            "Она посетила Гаите."
+        );
+    }
+    #[test]
+    fn previous_words_are_private_to_one_file() {
+        let mut rank = Ranker::new("xx", "");
+        let probe = || {
+            let mut a = result("project bellas", 0);
+            a.rivals.push((0.1, result("project bellis", 0)));
+            a
+        };
+        rank.select(result("project bellis", 0), 0., 2.);
+        assert_eq!(rank.select(probe(), 2., 4.).text, "project bellis");
+        assert_eq!(
+            Ranker::default().select(probe(), 2., 4.).text,
+            "project bellas"
+        );
+    }
+    #[test]
+    fn refinement_keeps_two_uncovered_words_but_allows_a_rephrasing() {
+        let first = || Reading::new(&result("one two three four", 0), 0., 2.);
+        let shorter = Reading::new(&result("four", 14), 0., 2.);
+        assert_eq!(first().refine(shorter).text, "one two three four");
+        let next = Reading::new(&result("one two tree four", 0), 0., 2.);
+        assert_eq!(first().refine(next).text, "one two tree four");
+    }
+}

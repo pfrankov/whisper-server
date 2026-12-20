@@ -1,8 +1,8 @@
 import Foundation
 
 enum AudioInput {
-    static func decode(_ data: Data, model: FileModel) async throws -> [Float] {
-        let seconds = model.maximumSeconds
+    static func decode(_ data: Data, model: FileModel, maximumSeconds: Int? = nil) async throws -> [Float] {
+        let seconds = min(model.maximumSeconds, maximumSeconds ?? model.maximumSeconds)
         guard !data.isEmpty, data.count <= BoundedMultipartUpload.maxBytes else { throw WaveAudio.Failure.malformed }
         if data.starts(with: "RIFF".utf8) {
             return try WaveAudio.decode(data: data, maximumFrames: seconds * Int(AudioFileLimits.targetRate))

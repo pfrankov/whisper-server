@@ -15,7 +15,7 @@ import xml.etree.ElementTree as ET
 
 from openai_sse_contract import assert_transcript, parse_frame, read_stream
 from test_live_models import smoke as smoke_live_model
-from test_tinyasr_live import check_live
+from test_tinyasr_live import check_live, check_live_speakers
 from test_openai_realtime import check as check_openai_realtime
 
 unified_model = 'nemotron-labs-unified-asr-0.6b'
@@ -97,8 +97,11 @@ def check_model_readiness(base, catalog_response):
 
     live = status('mode=live&model=tinyasr&language=en-US')
     assert live['model'] == expected['live'] and live['availability'] == 'local' and isinstance(live['resident'], bool)
-    for query in ('mode=live&model=parakeet-tdt-0.6b-v2', 'mode=live&diarize=true',
-                  'mode=live&model=tinyasr&language=ja', 'mode=batch&model=not-a-model'):
+    assert status('mode=live&model=tinyasr&language=ja')['availability'] in ('missing', 'local')
+    assert status('model=tinyasr&language=ru&diarize=true')['availability'] in ('missing', 'local')
+    assert status('mode=live&diarize=true')['availability'] in ('missing', 'local')
+    for query in ('mode=live&model=parakeet-tdt-0.6b-v2', 'mode=live&model=gigaam-v4-rnnt&diarize=true',
+                  'mode=live&model=tinyasr&language=zz', 'mode=batch&model=not-a-model'):
         assert status(query, '400')['error']['type'] == 'invalid_request_error'
 
     # The unpublished warm-up route must not be required or exposed.
@@ -112,7 +115,7 @@ def check_model_readiness(base, catalog_response):
 def check_model_capabilities(base, fixture, catalog):
     lookup = {item['id']: item for item in catalog}
     for model, output, live, speakers in (
-        ('tinyasr-en-ru-uk', 'incremental', True, []),
+        ('tinyasr-en-ru-uk', 'incremental', True, ['json', 'verbose_json']),
         ('parakeet-tdt-0.6b-v2', 'final', False, ['json', 'verbose_json']),
         ('parakeet-tdt-0.6b-v3', 'final', False, ['json', 'verbose_json']),
         ('nemotron-speech-streaming-en-0.6b', 'final', True, ['json', 'verbose_json']),
@@ -125,18 +128,19 @@ def check_model_capabilities(base, fixture, catalog):
         data = entry['capabilities']
         assert data['stream_output'] == output, (model, data)
         assert data['live_audio'] is entry['supports_live_streaming'] is live, (model, data)
+        assert data['live_diarization'] is (model == 'tinyasr-en-ru-uk'), (model, data)
         if model.startswith('cohere-'):
             assert entry['supports_streaming'] is True and not entry['default'], entry
         assert data['diarization_formats'] == (speakers + ['diarized_json'] if speakers else []), (model, data)
         assert data['stream_diarization_formats'] == (['json', 'diarized_json'] if speakers else []), (model, data)
         assert data['stream_formats'] == (['text', 'json', 'diarized_json'] if speakers else ['text', 'json']), (model, data)
-        assert data['allows_prompt'] is False, (model, data)
+        assert data['allows_prompt'] is (model == 'tinyasr-en-ru-uk'), (model, data)
         assert data.get('stream_output_with_diarization') == ('final' if speakers else None), (model, data)
 
     url = base + '/v1/audio/transcriptions'
     args = ['curl', '-sS', '--max-time', '30', '-F', f'file=@{fixture}', '-w', '\n%{http_code}']
     for model, flags, reason in (
-        ('tinyasr-en-ru-uk', ('diarize=true',), 'diarize=true'),
+        ('tinyasr-en-ru-uk', ('diarize=true', 'response_format=text'), 'diarize=true'),
         ('parakeet-tdt-0.6b-v3', ('diarize=true', 'response_format=text'), 'diarize=true'),
         ('cohere-transcribe-2.0-nano', ('response_format=srt',), 'Unsupported response_format'),
         ('parakeet-tdt-0.6b-v2', ('prompt=test',), 'prompt is not supported'),
@@ -166,7 +170,7 @@ def check_model_capabilities(base, fixture, catalog):
         assert status['model'] == full and status['mode'] == mode, status
         assert status['availability'] in ('local', 'missing'), status
 
-    for flag in ('diarize=true', 'response_format=text', 'prompt=test', 'model=' + full):
+    for flag in ('diarize=invalid', 'response_format=text', 'prompt=test', 'model=' + full):
         result = run(['curl', '-sS', '--max-time', '10', '-o', '/dev/null', '-w', '%{http_code}',
                       '-H', 'Connection: Upgrade', '-H', 'Upgrade: websocket',
                       '-H', 'Sec-WebSocket-Version: 13', '-H', 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==',
@@ -466,16 +470,22 @@ def check_openai_stream(base, fixture, evidence):
         with wave.open(str(silence), 'wb') as quiet:
             quiet.setparams((1, 2, 16000, 0, 'NONE', 'not compressed'))
             quiet.writeframes(bytes(2 * 16000 * 3))
-        for model in ('tinyasr', 'parakeet-tdt-0.6b-v3'):
+        for model in ('tinyasr', 'parakeet-tdt-0.6b-v3', 'tiny-q5_1'):
             frames = read_stream(request(model, silence))
             assert frames[-1]['type'] == 'transcript.text.done', (model, frames)
+            if model == 'tiny-q5_1':
+                assert len(frames) == 1 and frames[0]['text'] == '', frames
     finally:
         silence.unlink(missing_ok=True)
 
     invalid = evidence / 'invalid-openai.wav'
     try:
         invalid.write_text('This is not a WAV file.')
-        for model in ('tinyasr', 'parakeet-tdt-0.6b-v3'):
+        refused = run(['curl', '-sS', '--max-time', '25', '-F', f'file=@{invalid}', '-F', 'model=tiny-q5_1',
+                       '-w', '\n%{http_code}', endpoint], text=True, capture_output=True, timeout=30)
+        body, status = refused.stdout.rsplit('\n', 1)
+        assert status == '400' and json.loads(body)['error']['type'] == 'invalid_request_error'
+        for model in ('tinyasr', 'parakeet-tdt-0.6b-v3', 'tiny-q5_1'):
             failure = read_stream(request(model, invalid), success=False)
             assert failure[-1]['error']['code'] == 'recognition_failed', (model, failure)
     finally:
@@ -580,7 +590,9 @@ def check_tinyasr(base, catalog, fixture, evidence):
                              '-F', 'response_format=json')
     assert read_stream(with_no_accept)[-1]['text'] == report['text']
 
-    for rejected in (['-F', 'language=ja'], ['-F', 'diarize=true'],
+    labeled = json.loads(request('-f', '-F', 'model=tinyasr', '-F', 'language=en', '-F', 'diarize=true'))
+    assert labeled['text'] == report['text'] and {s['speaker'] for s in labeled['speaker_segments']} == {'A'}
+    for rejected in (['-F', 'language=zz'], ['-F', 'diarize=true', '-F', 'response_format=text'],
                      ['-F', 'stream=true', '-F', 'response_format=srt']):
         assert request('-F', 'model=tinyasr', '-o', '/dev/null', '-w', '%{http_code}', *rejected) == '400'
     print('TinyASR catalog, timestamped batch, incremental SSE without negotiation and rejection passed', flush=True)
@@ -701,6 +713,7 @@ with (evidence / 'app.log').open('w') as log:
             startup_stream = timed_stream(12017, reference.read_bytes(), 'tinyasr')
         check_tinyasr(base, catalog, reference, evidence)
         check_live(base, reference)
+        check_live_speakers(base, reference)
         # Existing validators cover all five formats, standard SSE and opt-in diarization.
         env = dict(os.environ, TEST_AUDIO=str(audio), FLUID_MODELS_OVERRIDE=','.join(models))
         with (evidence / 'api-suite.log').open('w') as output:

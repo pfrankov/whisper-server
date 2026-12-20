@@ -221,11 +221,17 @@ final class VaporServer {
         modelPaths: (binPath: URL, encoderDir: URL), modelName: String?, cleanup: @escaping () -> Void
     ) -> Response {
         OpenAIAudioWire.stream(request, cleanup: cleanup) { emit in
-            let segments = await Task.detached(priority: .userInitiated) {
-                WhisperTranscriptionService.transcribeAudioToSegments(
-                    at: upload, language: language, prompt: prompt, modelPaths: modelPaths, modelName: modelName
+            let recognition = Task.detached(priority: .userInitiated) { () -> [WhisperSubtitleFormatter.TranscriptionSegment]? in
+                guard let chunks = WhisperAudioConverter.speechChunks(from: upload) else { return nil }
+                return WhisperTranscriptionService.transcribeAudioToSegments(
+                    chunks, language: language, prompt: prompt, modelPaths: modelPaths, modelName: modelName
                 )
-            }.value
+            }
+            let segments = await withTaskCancellationHandler {
+                await recognition.value
+            } onCancel: {
+                recognition.cancel()
+            }
             guard let segments else { throw Abort(.internalServerError, reason: "Transcription failed") }
             var text = ""
             for segment in segments {
@@ -380,6 +386,9 @@ final class VaporServer {
             guard let model = input.model ?? ASRModelReadiness.defaults(for: modelManager).batch else {
                 throw Abort(.badRequest, reason: "No default model is configured; supply model")
             }
+            if input.tinyOptions && !TinyASRService.matches(model) {
+                throw Abort(.badRequest, reason: "Known speakers, keywords, languages and word timestamps require TinyASR")
+            }
             if model.caseInsensitiveCompare(GigaAMTranscriptionService.modelID) == .orderedSame {
                 try ASRAPICapabilities.gigaam(live: false).validate(
                     format: format, stream: streaming, diarize: diarize, prompt: input.prompt
@@ -418,11 +427,31 @@ final class VaporServer {
             if TinyASRService.matches(model) {
                 let parsed = try input.tinyASRLanguage()
                 try await req.fileio.writeFile(input.file.data, at: upload.path)
-                return try await input.fileResponse(req, lease: lease) { emit in
-                    let progress = ProgressTracker(modelName: TinyASRService.name)
-                    let duration = try await TinyASRService.transcribe(at: upload, language: parsed, emit: emit)
-                    progress.markComplete()
-                    return duration
+                let progress = ProgressTracker(modelName: TinyASRService.name)
+                if streaming && !diarize {
+                    return try await input.fileResponse(req, lease: lease) { emit in
+                        defer { progress.markComplete() }
+                        async let decoder = TinyASRService.bundledDecoder()
+                        let samples = try await TinyASRService.convertAudio(at: upload)
+                        try await decoder.decode(samples, language: parsed, prompt: input.prompt, streaming: true, emit: emit)
+                        return Double(samples.count) / AudioFileLimits.targetRate
+                    }
+                }
+                async let decoder = TinyASRService.bundledDecoder()
+                async let pcm = TinyASRService.convertAudio(at: upload)
+                do {
+                    return try await input.tinyResponse(req, lease: lease, samples: pcm, decoder: decoder,
+                                                       finished: { progress.markComplete() }) { reference in
+                        let path = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+                            .appendingPathExtension(reference.ext)
+                        defer { try? FileManager.default.removeItem(at: path) }
+                        try reference.data.write(to: path, options: .atomic)
+                        guard let audio = WhisperAudioConverter.convertToWhisperFormat(from: path, maximumSeconds: 10)
+                        else { throw TinyASRDecoder.Failure.invalidAudio }
+                        return audio
+                    }
+                } catch TinyASRDecoder.Failure.invalidAudio {
+                    throw Abort(.badRequest, reason: "TinyASR requires a valid audio file")
                 }
             }
 
@@ -460,18 +489,21 @@ final class VaporServer {
                 )
             }
 
+            guard let chunks = WhisperAudioConverter.speechChunks(from: upload) else {
+                throw Abort(.badRequest, reason: "Whisper requires a valid audio file")
+            }
             switch format {
             case .json, .text:
                 guard let result = WhisperTranscriptionService.transcribeAudio(
-                    at: upload, language: language, prompt: input.prompt, modelPaths: paths, modelName: whisper.name
+                    chunks, language: language, prompt: input.prompt, modelPaths: paths, modelName: whisper.name
                 ) else { throw Abort(.internalServerError, reason: "Transcription failed") }
                 guard let body = format == .json ? OpenAIAudioWire.jsonString(["text": result]) : result else {
                     throw Abort(.internalServerError, reason: "Could not encode transcription")
                 }
                 return format.response(body: body)
             case .srt, .vtt, .verboseJson:
-                guard let segments = WhisperTranscriptionService.transcribeAudioWithTimestamps(
-                    at: upload, language: language, prompt: input.prompt, modelPaths: paths, modelName: whisper.name
+                guard let segments = WhisperTranscriptionService.transcribeAudioToSegments(
+                    chunks, language: language, prompt: input.prompt, modelPaths: paths, modelName: whisper.name
                 ) else { throw Abort(.internalServerError, reason: "Transcription failed") }
                 switch format {
                 case .srt: return format.response(body: WhisperSubtitleFormatter.formatAsSRT(segments: segments))

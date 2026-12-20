@@ -67,6 +67,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
 
+        Task(priority: .utility) {
+            do {
+                try await modelManager.refreshInstalledTurbo()
+            } catch {
+                // Keep the cache intact. A subsequent explicit request will retry.
+                print("Whisper Turbo update deferred: \(error.localizedDescription)")
+            }
+        }
+
         // Initialize services
         menuBarService?.setupMenuBar()
         modelObserver?.updateUIForModelPreparation()

@@ -23,10 +23,14 @@ mod libm_shim {
         fn pow(x: f64, y: f64) -> f64;
         fn round(x: f64) -> f64;
         fn roundf(x: f32) -> f32;
+        fn log10f(x: f32) -> f32;
+        fn exp(x: f64) -> f64;
+        fn ceil(x: f64) -> f64;
     }
 
     /// The libm-backed `f32` methods tinyasr uses.
     pub(crate) trait F32Ext: Sized {
+        fn log10(self) -> Self;
         fn sqrt(self) -> Self;
         fn floor(self) -> Self;
         fn round(self) -> Self;
@@ -36,6 +40,10 @@ mod libm_shim {
     }
 
     impl F32Ext for f32 {
+        #[inline]
+        fn log10(self) -> Self {
+            unsafe { log10f(self) }
+        }
         #[inline]
         fn sqrt(self) -> Self {
             unsafe { sqrtf(self) }
@@ -69,6 +77,8 @@ mod libm_shim {
         fn ln(self) -> Self;
         fn powf(self, y: Self) -> Self;
         fn round(self) -> Self;
+        fn exp(self) -> Self;
+        fn ceil(self) -> Self;
     }
 
     impl F64Ext for f64 {
@@ -86,6 +96,12 @@ mod libm_shim {
         }
         fn round(self) -> Self {
             unsafe { round(self) }
+        }
+        fn exp(self) -> Self {
+            unsafe { exp(self) }
+        }
+        fn ceil(self) -> Self {
+            unsafe { ceil(self) }
         }
     }
 }

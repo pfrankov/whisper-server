@@ -1,0 +1,7 @@
+https://github.com/pfrankov/tinyasr-gpu
+9c158aea2d05578759689df38759480dd133b232
+GPL-3.0-or-later
+Native inference modules and shaders, without browser or media containers.
+Local changes (2026-12-20): native batch search, shared acoustic projections, CPU Accelerate
+kernels, timed words, local spelling ranking, speaker grouping and reference enrollment.
+Checkpoint and ranking table data origins are in NOTICE.md and ranking/README.md.

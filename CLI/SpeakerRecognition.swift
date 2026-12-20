@@ -62,21 +62,6 @@ struct SpeakerRecognition {
     }
 
     func render(_ format: WhisperSubtitleFormatter.ResponseFormat) throws -> String {
-        if format == .diarizedJson { return String(decoding: try JSONEncoder().encode(wire), as: UTF8.self) }
-        let speakerSegments: [[String: Any]] = wire.segments.map {
-            ["speaker": $0.speaker, "start": $0.start, "end": $0.end, "text": $0.text]
-        }
-        let payload: [String: Any] = ["text": wire.text, "speaker_segments": speakerSegments,
-                                      "speaker_segments_status": wire.speaker_segments_status ?? "available"]
-        if format == .verboseJson {
-            let segments: [WhisperSubtitleFormatter.TranscriptionSegment] = wire.segments.map {
-                .init(startTime: $0.start, endTime: $0.end, text: $0.text)
-            }
-            guard let body = OpenAIAudioWire.verboseJSON(payload: payload, segments: segments, duration: wire.duration)
-            else { throw Abort(.internalServerError) }
-            return body
-        }
-        guard let body = OpenAIAudioWire.jsonString(payload) else { throw Abort(.internalServerError) }
-        return body
+        try wire.render(format)
     }
 }

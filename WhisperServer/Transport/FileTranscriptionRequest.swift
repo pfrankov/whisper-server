@@ -10,6 +10,10 @@ struct FileTranscriptionRequest {
     let streaming: Bool
     let model: String?
     let diarize: Bool
+    let references: [VoiceReference]
+    let wordTimestamps: Bool
+    let tinyOptions: Bool
+    let languageHints: [String]
 
     static func register(
         on app: Application, fileSlot: FileTranscriptionSlot = FileTranscriptionSlot(),
@@ -47,9 +51,32 @@ struct FileTranscriptionRequest {
             }
             let format = try parseResponseFormat(input.response_format)
             let streaming = input.stream == true
-            let diarize = format == .diarizedJson || input.diarize == true
-            let language = ASRLanguage.normalize(input.language)
-            let explicitModel = input.model?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let languageHints = input.languages ?? []
+            guard languageHints.isEmpty || (languageHints.count <= TinyASRResources.languages.count && input.language == nil) else {
+                throw Abort(.badRequest, reason: "Choose either language or a list of supported languages[]")
+            }
+            let codes = try languageHints.map { hint -> String in
+                guard let code = TinyASRDecoder.Language.parse(hint), code != .auto else {
+                    throw Abort(.badRequest, reason: "Unknown TinyASR language hint")
+                }
+                return code.rawValue
+            }
+            let language = ASRLanguage.normalize(input.language ?? (codes.count == 1 ? codes.first : nil))
+            let requested = input.model?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let speakerAlias = requested == TinyASRService.diarizationAlias
+            let explicitModel = speakerAlias || requested == TinyASRService.transcriptionAlias ? TinyASRService.id : requested
+            let diarize = format == .diarizedJson || input.diarize == true || (speakerAlias && format == .json)
+            let references = try VoiceReference.parse(names: input.known_speaker_names,
+                                                      urls: input.known_speaker_references, diarize: diarize)
+            let keywords = input.keywords ?? []
+            guard keywords.count <= 512, keywords.allSatisfy({
+                !$0.trimmingCharacters(in: .whitespaces).isEmpty && $0.rangeOfCharacter(from: CharacterSet(charactersIn: "<>\r\n")) == nil
+            }) else { throw Abort(.badRequest, reason: "Invalid TinyASR keywords[]") }
+            let terms = ([input.prompt].compactMap { $0 } + keywords).joined(separator: "\n")
+            let prompt: String? = terms.isEmpty ? nil : terms
+            if let prompt, prompt.utf8.count > 65_536 || prompt.utf8.contains(0) {
+                throw Abort(.badRequest, reason: "Invalid or oversized prompt")
+            }
             guard explicitModel?.isEmpty != true else {
                 throw Abort(.badRequest, reason: "model must not be blank; omit it to use the selected model")
             }
@@ -59,24 +86,24 @@ struct FileTranscriptionRequest {
             guard input.chunking_strategy == nil || input.chunking_strategy == "auto" else {
                 throw Abort(.badRequest, reason: "Only chunking_strategy=auto is supported")
             }
-            if let granularities = input.timestamp_granularities, !granularities.isEmpty {
-                guard !streaming, format == .verboseJson, granularities == ["segment"] else {
-                    throw Abort(.badRequest, reason: "Only segment timestamps in non-streaming verbose_json are supported")
+            let timestamps = input.timestamp_granularities ?? []
+            let wordTimestamps = timestamps.contains("word")
+            if !timestamps.isEmpty {
+                guard !streaming, format == .verboseJson, Set(timestamps).isSubset(of: ["segment", "word"]),
+                      Set(timestamps).count == timestamps.count, !(wordTimestamps && diarize) else {
+                    throw Abort(.badRequest, reason: "Use segment or word timestamps with non-streaming verbose_json")
                 }
             }
-            let unsupported: [(String, [String]?)] = [
-                ("include", input.include), ("keywords", input.keywords),
-                ("languages", input.languages),
-                ("known_speaker_names", input.known_speaker_names),
-                ("known_speaker_references", input.known_speaker_references)
-            ]
-            if let (name, _) = unsupported.first(where: { $0.1?.isEmpty == false }) {
-                throw Abort(.badRequest, reason: "\(name) is not supported by this server")
+            if input.include?.isEmpty == false {
+                throw Abort(.badRequest, reason: "include is not supported by this server")
             }
 
             let options = Self(
-                file: input.file, language: language, prompt: input.prompt, format: format,
-                streaming: streaming, model: explicitModel, diarize: diarize
+                file: input.file, language: language, prompt: prompt, format: format,
+                streaming: streaming, model: explicitModel, diarize: diarize, references: references,
+                wordTimestamps: wordTimestamps,
+                tinyOptions: wordTimestamps || !references.isEmpty || !keywords.isEmpty || !languageHints.isEmpty,
+                languageHints: codes.count > 1 ? codes : []
             )
             return try await handle(req, options, lease)
         }

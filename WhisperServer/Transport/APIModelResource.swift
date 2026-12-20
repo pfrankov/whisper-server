@@ -45,7 +45,7 @@ struct APIModelResource: Content {
         Self(
             id: TinyASRService.id, object: "model", ownedBy: "tinyasr", created: 0,
             provider: "tinyasr", name: TinyASRService.name,
-            type: "audio.transcription", aliases: [TinyASRService.alias], supportsStreaming: true,
+            type: "audio.transcription", aliases: [TinyASRService.alias, TinyASRService.transcriptionAlias, TinyASRService.diarizationAlias], supportsStreaming: true,
             supportsLiveStreaming: true,
             capabilities: .tiny,
             isDefault: isDefault

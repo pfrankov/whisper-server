@@ -1,6 +1,8 @@
 """Smoke-test the real file endpoint with an unmodified pinned OpenAI Python SDK."""
 import argparse
 import base64
+import io
+import wave
 from pathlib import Path
 import time
 
@@ -28,6 +30,14 @@ def verify(base, audio, diarized):
                 timestamp_granularities=['segment']
             )
         assert verbose.text == batch.text and verbose.segments, verbose
+        with audio.open('rb') as recording:
+            timed = client.audio.transcriptions.create(
+                model='gpt-transcribe', file=recording, response_format='verbose_json',
+                timestamp_granularities=['word', 'segment'],
+                extra_body={'keywords': ['America', 'country'], 'languages': ['en', 'ru']},
+            )
+        assert 'ask not' in timed.text.lower() and timed.segments and timed.words
+        assert all(w.word and 0 <= w.start <= w.end <= timed.duration for w in timed.words)
         try:
             with audio.open('rb') as recording:
                 client.audio.transcriptions.create(
@@ -51,6 +61,28 @@ def verify(base, audio, diarized):
                 raise AssertionError(f'Expected a typed request error: {message}')
 
         if diarized:
+            # Use the public JFK fixture for a short enrollment clip. Send actual SDK array fields.
+            crop = io.BytesIO()
+            with wave.open(str(audio)) as source, wave.open(crop, 'wb') as target:
+                target.setparams(source.getparams())
+                target.writeframes(source.readframes(source.getframerate() * 7))
+            known = dict(known_speaker_names=['Reader'],
+                         known_speaker_references=['data:audio/wav;base64,' + base64.b64encode(crop.getvalue()).decode()])
+            tiny = dict(model='tinyasr', language='en', response_format='diarized_json', chunking_strategy='auto')
+            with audio.open('rb') as recording:
+                tagged = client.audio.transcriptions.create(file=recording, **tiny, extra_body=known)
+            assert tagged.text == batch.text and {s.speaker for s in tagged.segments} == {'Reader'}, tagged
+            with audio.open('rb') as recording:
+                with client.audio.transcriptions.create(
+                    file=recording, **tiny, stream=True, extra_body=known
+                ) as reply:
+                    events = list(reply)
+            assert events[-1].type == 'transcript.text.done' and events[-1].text == batch.text
+            deltas = [e for e in events if e.type == 'transcript.text.delta']
+            segments = [e for e in events if e.type == 'transcript.text.segment']
+            assert [d.segment_id for d in deltas] == [s.id for s in segments]
+            assert ''.join(d.delta for d in deltas) == batch.text
+            assert {s.speaker for s in segments} == {'Reader'}
             with audio.open('rb') as recording:
                 with client.audio.transcriptions.create(
                     model='parakeet-tdt-0.6b-v3', file=recording, language='en',

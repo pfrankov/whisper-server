@@ -121,53 +121,44 @@ struct WhisperTranscriptionService {
     
     /// Performs transcription of audio data received from HTTP request and returns the result
     /// - Parameters:
-    ///   - audioURL: URL of the original audio file
+    ///   - chunks: Validated audio windows with their original time offsets
     ///   - language: Audio language code (optional, by default determined automatically)
     ///   - prompt: Prompt to improve recognition (optional)
     ///   - modelPaths: Optional model paths to use for initialization if context doesn't exist
     /// - Returns: String with transcription result or nil in case of error
-    static func transcribeAudio(at audioURL: URL,
+    static func transcribeAudio(_ chunks: WhisperAudioConverter.SpeechChunks,
                                 language: String? = nil,
                                 prompt: String? = nil,
                                 modelPaths: (binPath: URL, encoderDir: URL)? = nil,
                                 modelName: String? = nil) -> String? {
         guard WhisperContextManager.getOrCreateContext(modelPaths: modelPaths) != nil else { return nil }
-        guard let chunks = WhisperAudioConverter.speechChunks(from: audioURL) else { return nil }
-        return processChunks(chunks, language: language, prompt: prompt, modelPaths: modelPaths, modelName: modelName)
+        let parts: [String]? = processChunks(chunks, modelName: modelName) { chunk in
+            guard let text = transcribeChunk(chunk.samples, language: language, prompt: prompt, modelPaths: modelPaths)
+            else { return nil }
+            return text.isEmpty ? [] : [text]
+        }
+        return parts?.joined(separator: " ")
     }
     
     /// Performs transcription of audio data and returns segments with timestamps for subtitle formats
     /// - Parameters:
-    ///   - audioURL: URL of the original audio file
+    ///   - chunks: Validated audio windows with their original time offsets
     ///   - language: Audio language code (optional, by default determined automatically)
     ///   - prompt: Prompt to improve recognition (optional)
     ///   - modelPaths: Optional model paths to use for initialization if context doesn't exist
     /// - Returns: Array of segments with timestamps or nil in case of error
-    static func transcribeAudioToSegments(at audioURL: URL,
+    static func transcribeAudioToSegments(_ chunks: WhisperAudioConverter.SpeechChunks,
                                          language: String? = nil,
                                          prompt: String? = nil,
                                          modelPaths: (binPath: URL, encoderDir: URL)? = nil,
                                          modelName: String? = nil) -> [TranscriptionSegment]? {
         guard WhisperContextManager.getOrCreateContext(modelPaths: modelPaths) != nil else { return nil }
-        guard let chunks = WhisperAudioConverter.speechChunks(from: audioURL) else { return nil }
-        return processChunksToSegments(chunks, language: language, prompt: prompt, modelPaths: modelPaths, modelName: modelName)
+        return processChunks(chunks, modelName: modelName) { chunk in
+            transcribeChunkToSegments(chunk.samples, chunkStartTime: chunk.startTime, language: language,
+                                      prompt: prompt, modelPaths: modelPaths)
+        }
     }
 
-    /// Alias for transcribeAudioToSegments for backward compatibility
-    static func transcribeAudioWithTimestamps(at audioURL: URL,
-                                             language: String? = nil,
-                                             prompt: String? = nil,
-                                             modelPaths: (binPath: URL, encoderDir: URL)? = nil,
-                                             modelName: String? = nil) -> [TranscriptionSegment]? {
-        return transcribeAudioToSegments(
-            at: audioURL,
-            language: language,
-            prompt: prompt,
-            modelPaths: modelPaths,
-            modelName: modelName
-        )
-    }
-    
     // MARK: - Private Methods
 
     /// Creates and configures whisper parameters and returns them along with allocated C strings.
@@ -178,6 +169,7 @@ struct WhisperTranscriptionService {
         var params = whisper_full_default_params(WHISPER_SAMPLING_GREEDY)
         params.print_realtime = false
         params.print_progress = false
+        params.abort_callback = { _ in Task.isCancelled }
         params.print_timestamps = printTimestamps
         params.print_special = false
         params.translate = false
@@ -194,81 +186,28 @@ struct WhisperTranscriptionService {
         return (params, langPtr, promptPtr)
     }
     
-    /// Processes audio chunks and returns the combined transcription
-    private static func processChunks(_ chunks: [(samples: [Float], startTime: Double, endTime: Double)],
-                                     language: String?,
-                                     prompt: String?,
-                                     modelPaths: (binPath: URL, encoderDir: URL)?,
-                                     modelName: String?) -> String? {
-        guard !chunks.isEmpty else {
-            print("❌ No audio chunks to process")
-            reportTranscriptionProgress(progress: 0.0, isProcessing: false, modelName: modelName)
-            return nil
+    /// Silence is a successful empty transcription. A failed window fails the
+    /// request so a partial recording can never be mistaken for the full text.
+    static func processChunks<T>(_ chunks: WhisperAudioConverter.SpeechChunks, modelName: String?,
+                                 decode: (WhisperAudioConverter.Chunk) -> [T]?) -> [T]? {
+        let total = chunks.count
+        var processed = 0
+        defer {
+            reportTranscriptionProgress(processedChunks: processed, totalChunks: total,
+                                        isProcessing: false, modelName: modelName)
         }
-
-        print("🔄 Processing \(chunks.count) audio chunk(s)")
-        reportTranscriptionProgress(processedChunks: 0, totalChunks: chunks.count, isProcessing: true, modelName: modelName)
-        var transcriptions = [String]()
-
-        for (index, chunk) in chunks.enumerated() {
-            print("🎯 Processing chunk \(index + 1)/\(chunks.count) (\(String(format: "%.1f", chunk.startTime))s - \(String(format: "%.1f", chunk.endTime))s)")
-
-            if let result = transcribeChunk(chunk.samples, language: language, prompt: prompt, modelPaths: modelPaths) {
-                if !result.isEmpty {
-                    transcriptions.append(result)
-                    print("✅ Chunk \(index + 1) transcribed: \(result.prefix(50))...")
-                } else {
-                    print("⚠️ Chunk \(index + 1) produced empty transcription")
-                }
-            } else {
-                print("❌ Failed to transcribe chunk \(index + 1)")
-            }
-
-            reportTranscriptionProgress(processedChunks: index + 1, totalChunks: chunks.count, isProcessing: true, modelName: modelName)
+        var results = [T]()
+        for chunk in chunks {
+            guard !Task.isCancelled else { return nil }
+            reportTranscriptionProgress(processedChunks: processed, totalChunks: total,
+                                        isProcessing: true, modelName: modelName)
+            guard let result = decode(chunk) else { return nil }
+            results.append(contentsOf: result)
+            processed += 1
         }
-
-        let finalResult = transcriptions.joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
-        print("🎉 Final transcription: \(finalResult.isEmpty ? "EMPTY" : String(finalResult.prefix(100)))...")
-
-        reportTranscriptionProgress(processedChunks: chunks.count, totalChunks: chunks.count, isProcessing: false, modelName: modelName)
-
-        return finalResult.isEmpty ? nil : finalResult
+        return results
     }
 
-    /// Processes audio chunks and returns segments with timestamps
-    private static func processChunksToSegments(_ chunks: [(samples: [Float], startTime: Double, endTime: Double)],
-                                               language: String?,
-                                               prompt: String?,
-                                               modelPaths: (binPath: URL, encoderDir: URL)?,
-                                               modelName: String?) -> [TranscriptionSegment]? {
-        guard !chunks.isEmpty else {
-            print("❌ No audio chunks to process")
-            reportTranscriptionProgress(progress: 0.0, isProcessing: false, modelName: modelName)
-            return nil
-        }
-
-        print("🔄 Processing \(chunks.count) audio chunk(s) for segments")
-        reportTranscriptionProgress(processedChunks: 0, totalChunks: chunks.count, isProcessing: true, modelName: modelName)
-        var allSegments = [TranscriptionSegment]()
-
-        for (index, chunk) in chunks.enumerated() {
-            print("🎯 Processing chunk \(index + 1)/\(chunks.count) (\(String(format: "%.1f", chunk.startTime))s - \(String(format: "%.1f", chunk.endTime))s)")
-
-            if let segments = transcribeChunkToSegments(chunk.samples, chunkStartTime: chunk.startTime, language: language, prompt: prompt, modelPaths: modelPaths) {
-                allSegments.append(contentsOf: segments)
-                print("✅ Chunk \(index + 1) produced \(segments.count) segment(s)")
-            } else {
-                print("❌ Failed to transcribe chunk \(index + 1) to segments")
-            }
-
-            reportTranscriptionProgress(processedChunks: index + 1, totalChunks: chunks.count, isProcessing: true, modelName: modelName)
-        }
-
-        print("🎉 Total segments generated: \(allSegments.count)")
-        reportTranscriptionProgress(processedChunks: chunks.count, totalChunks: chunks.count, isProcessing: false, modelName: modelName)
-        return allSegments.isEmpty ? nil : allSegments
-    }
-    
     /// Transcribes a single audio chunk
     static func transcribeChunk(_ samples: [Float],
                                 language: String?,
@@ -381,15 +320,11 @@ struct WhisperTranscriptionService {
         for i in 0..<segmentCount {
             if let segmentText = whisper_full_get_segment_text(ctx, i) {
                 let text = String(cString: segmentText).trimmingCharacters(in: .whitespacesAndNewlines)
-                if !text.isEmpty {
-                    let startTime = Double(whisper_full_get_segment_t0(ctx, i)) / 100.0 + chunkStartTime
-                    let endTime = Double(whisper_full_get_segment_t1(ctx, i)) / 100.0 + chunkStartTime
-                    
-                    segments.append(TranscriptionSegment(
-                        startTime: startTime,
-                        endTime: endTime,
-                        text: text
-                    ))
+                if !text.isEmpty, let segment = TranscriptionSegment.whisper(
+                    text, t0: whisper_full_get_segment_t0(ctx, i), t1: whisper_full_get_segment_t1(ctx, i),
+                    start: chunkStartTime, end: chunkStartTime + Double(samples.count) / AudioFileLimits.targetRate
+                ) {
+                    segments.append(segment)
                 }
             }
         }

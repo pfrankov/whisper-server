@@ -18,7 +18,7 @@ import uuid
 from openai_sse_contract import assert_transcript, read_stream
 from test_live_models import smoke as check_live_model
 from test_openai_realtime import check as check_realtime
-from test_tinyasr_live import check_live
+from test_tinyasr_live import check_live, check_live_speakers
 
 
 HOST = "127.0.0.1"
@@ -85,7 +85,23 @@ def check_files(port, transcript):
     stream = post("json", "text/event-stream", stream="true", model="tinyasr")
     events = assert_transcript(stream, check_text, minimum_deltas=2)
     assert events[-1]["text"].strip() == transcript
-    print("All five file formats, incremental SSE and invalid requests passed.", flush=True)
+    options = dict(model=MODEL, chunking_strategy="auto")
+    labeled = post("diarized_json", **options)
+    assert labeled["task"] == "transcribe" and labeled["text"] == transcript
+    assert {s["speaker"] for s in labeled["segments"]} == {"A"}
+    events = read_stream(post("diarized_json", "text/event-stream", stream="true", **options))
+    segments = [e for e in events if e["type"] == "transcript.text.segment"]
+    deltas = [e for e in events if e["type"] == "transcript.text.delta"]
+    assert segments == labeled["segments"]
+    assert [d["segment_id"] for d in deltas] == [s["id"] for s in segments]
+    assert "".join(d["delta"] for d in deltas) == events[-1]["text"] == transcript
+    check_text(post("json", model="tinyasr", prompt="America")["text"])
+    # The body limit is shared by prompt and repeated keywords[] fields, before SSE starts.
+    full = "\n".join(["term"] * 512)
+    for options in ({"prompt": full, "keywords[]": "extra"}, {"prompt": "a" * 129, "stream": "true"}):
+        invalid = request(port, ENDPOINT, audio=audio, model="tinyasr", language="en", status=400, **options)
+        assert invalid["error"]["type"] == "invalid_request_error", invalid
+    print("All six file formats, TinyASR vocabulary, diarized SSE and invalid requests passed.", flush=True)
 
 
 def check_backend(port, name, *, live=False):
@@ -205,6 +221,9 @@ def check_server(process, port, transcript):
     assert {name for name, item in entries.items() if item["supports_live_streaming"]} == {MODEL} | (optional - {COHERE})
     model = entries[MODEL]
     assert model["id"] == MODEL and "tinyasr" in model["aliases"], model
+    assert {"de", "ru", "uk", "en", "ja", "zh-Hant"} <= set(model["capabilities"]["language_codes"])
+    assert model["capabilities"]["allows_prompt"] and "diarized_json" in model["capabilities"]["file_formats"]
+    assert {k for k, item in entries.items() if item["capabilities"]["live_diarization"]} == {MODEL}
     assert catalog["defaults"] == dict.fromkeys(("batch", "file_stream", "live"), MODEL), catalog
     status = request(port, ENDPOINT + "/status?model=tinyasr")
     assert status["model"] == MODEL and status["mode"] == "batch" and status["availability"] == "local", status
@@ -213,6 +232,8 @@ def check_server(process, port, transcript):
     check_native_models(port)
     base = f"http://{HOST}:{port}"
     check_live(base, FIXTURE)
+    assert request(port, ENDPOINT + "/status?mode=live&diarize=true")["availability"] == "local"
+    check_live_speakers(base, FIXTURE)
     check_realtime(base, FIXTURE)
     for name in sorted(optional):
         check_optional(port, name)
@@ -268,11 +289,21 @@ def main():
         assert run("--version").startswith("WhisperServer ")
         help_text = run("--help")
         assert "serve" in help_text and "transcribe" in help_text, help_text
+        assert "Metal" in help_text and "Vulkan" in help_text and "without Python" in help_text, help_text
+        assert "--diarize" in help_text and "TinyASR uses the CPU." not in help_text
         # Exercise adjacent model discovery when testing the staged distribution.
         model_options = [] if models == binary.parent / "TinyASRModels" else ["--models", models]
         transcript = run("transcribe", FIXTURE, "--language", "en", *model_options)
         check_text(transcript)
         print(f"CLI transcript: {transcript}", flush=True)
+        local_env = {k: v for k, v in env.items() if k != "WHISPER_RUNTIME_DIR"}
+        speaker_args = [binary, "transcribe", FIXTURE, "--language", "en", "--diarize", *model_options]
+        labeled = json.loads(subprocess.check_output(speaker_args, cwd=work, env=local_env, timeout=300))
+        assert labeled["text"] == transcript and {s["speaker"] for s in labeled["segments"]} == {"A"}
+        invalid = subprocess.run([*speaker_args, "--format", "text"], cwd=work, env=local_env, text=True,
+                                 capture_output=True, timeout=15)
+        assert invalid.returncode == 1 and "diarized_json" in invalid.stderr and "runtime" not in invalid.stderr
+        print("TinyASR CLI speaker labels without a Python worker passed.", flush=True)
         offline = [binary, "transcribe", FIXTURE, "--models", work, "--model", WHISPER, "--offline"]
         missing = subprocess.run(offline, cwd=work, env=env, text=True, capture_output=True, timeout=15)
         assert missing.returncode == 1 and "offline mode" in missing.stderr, missing

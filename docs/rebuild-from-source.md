@@ -3,12 +3,12 @@
 For the desktop app use an Apple Silicon Mac with stable Xcode 27.2 or newer, the Xcode command-line tools,
 CMake, Python 3.12 or newer, and Rust 1.91.1 for `aarch64-apple-darwin`.
 The application builds for macOS 27.0 or newer. The archive includes the exact
-project, whisper.cpp and Swift package source snapshots, TinyASR engine source,
+project, whisper.cpp and Swift package source snapshots, TinyASR engine source, all locked Rust crates, word tables, the language detector,
 and the model files used in the corresponding binary. The rebuild consumes the
 archived project, whisper.cpp and model bytes. Xcode resolves the locked Swift
 package revisions from their upstream repositories, so this procedure still
 needs network access for SwiftPM if those revisions are not already cached.
-The rebuilt app does not download TinyASR weights at first use.
+Cargo builds offline from the verified rust-vendor archive. Bundled TinyASR languages work immediately. Other languages and the speaker models are optional downloads.
 
 Download `WhisperServer-source.zip` and the checksum list from the same
 release. Check the source ZIP against its entry in `SHA256SUMS`. Then run
@@ -36,7 +36,7 @@ project source tarball. For the public release itself use its supplied
 
 ## Rebuild the console program
 
-Follow the [platform prerequisites](https://github.com/pfrankov/whisper-server/blob/3.1.0/docs/portability.md)
+Follow the [platform prerequisites](https://github.com/pfrankov/whisper-server/blob/3.1.1/docs/portability.md)
 on macOS or Linux. Use Python 3.12 or newer for archive extraction. Extract
 `rebuild-whisperserver.py` as shown above, then run
 

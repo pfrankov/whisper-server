@@ -158,3 +158,42 @@ impl Fbank {
         }
     }
 }
+
+/// Cache only frames fully covered by the unchanged part of a live draft.
+/// The reflected tail is recomputed when the window grows or a pause is compressed.
+pub(crate) struct DraftFrames {
+    bank: Fbank,
+    pcm: Vec<f32>,
+    frames: Vec<f32>,
+}
+
+impl DraftFrames {
+    pub fn new() -> Self {
+        Self { bank: Fbank::new(), pcm: Vec::new(), frames: Vec::new() }
+    }
+
+    pub fn update(&mut self, pcm: Vec<f32>) -> &[f32] {
+        let common = pcm.iter().zip(&self.pcm).take_while(|(a,b)| a.to_bits() == b.to_bits()).count();
+        let keep = Fbank::num_ready(common);
+        let count = Fbank::num_frames(pcm.len());
+        self.frames.truncate(keep * BINS);
+        self.frames.extend(self.bank.frames(&pcm, keep, count));
+        self.pcm = pcm;
+        &self.frames
+    }
+}
+
+#[cfg(test)]
+mod draft_tests {
+    use super::*;
+    #[test]
+    fn incremental_features_match_a_full_pass_including_reflected_edges_and_cuts() {
+        let pcm: Vec<_> = (0..50_000).map(|i| ((i * 7 % 479) as f32) / 500.).collect();
+        let mut cache = DraftFrames::new();
+        let bank = Fbank::new();
+        for (lo, hi) in [(0, 2841), (0, 10_293), (0, 40_000), (0, 8001), (1260, 31_400)] {
+            let x = &pcm[lo..hi];
+            assert_eq!(cache.update(x.to_vec()), bank.frames(x, 0, Fbank::num_frames(x.len())));
+        }
+    }
+}

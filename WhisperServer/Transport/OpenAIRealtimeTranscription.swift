@@ -339,7 +339,7 @@ enum OpenAIRealtimeTranscription {
         let language = ASRLanguage.normalize(transcription["language"] as? String)
         let selection: LiveModel
         do {
-            selection = try catalog.resolve(model, language)
+            selection = try catalog.resolve(model, language, false)
         } catch {
             throw Rejection(
                 code: "unsupported_model", message: "Choose a supported local live model and language",

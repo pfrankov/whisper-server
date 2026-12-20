@@ -16,6 +16,7 @@ struct ASRAPICapabilities: Content {
     let languageCodes: [String]?
     let allowsPrompt: Bool
     let liveAudio: Bool
+    let liveDiarization: Bool
 
     enum CodingKeys: String, CodingKey {
         case fileFormats = "file_formats"
@@ -28,12 +29,13 @@ struct ASRAPICapabilities: Content {
         case languageCodes = "language_codes"
         case allowsPrompt = "allows_prompt"
         case liveAudio = "live_audio"
+        case liveDiarization = "live_diarization"
     }
 
     init(
         files: [Format], streams: [Format], output: StreamOutput,
         diarization: [Format] = [], streamDiarization: [Format] = [],
-        allowsPrompt: Bool = false, liveAudio: Bool,
+        allowsPrompt: Bool = false, liveAudio: Bool, liveDiarization: Bool = false,
         languagePolicy: LanguagePolicy = .selectable, languageCodes: [String]? = nil
     ) {
         self.fileFormats = files.map(\.rawValue)
@@ -46,6 +48,7 @@ struct ASRAPICapabilities: Content {
         self.languageCodes = languageCodes
         self.allowsPrompt = allowsPrompt
         self.liveAudio = liveAudio
+        self.liveDiarization = liveDiarization
     }
 
     static let textAndJSON: [Format] = [.text, .json]
@@ -55,8 +58,9 @@ struct ASRAPICapabilities: Content {
         allowsPrompt: true, liveAudio: false
     )
     static let tiny = Self(
-        files: withoutDiarization, streams: textAndJSON, output: .incremental, liveAudio: true,
-        languageCodes: ["en", "ru", "uk"]
+        files: Format.allCases, streams: textAndJSON + [.diarizedJson], output: .incremental,
+        diarization: [.json, .verboseJson, .diarizedJson], streamDiarization: [.json, .diarizedJson],
+        allowsPrompt: true, liveAudio: true, liveDiarization: true, languageCodes: TinyASRResources.languages
     )
     static func gigaam(live: Bool) -> Self {
         Self(files: textAndJSON, streams: textAndJSON, output: .incremental, liveAudio: live,

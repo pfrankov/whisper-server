@@ -21,6 +21,18 @@ enum HeadlessServer {
         app.middleware.use(OpenAIAudioErrorMiddleware())
         app.middleware.use(APIKeyAuthMiddleware(isRequired: { key != nil }, currentKey: { key }))
         register(on: app, decoder: decoder, engine: engine, selected: selected)
+        let upgrade = Task(priority: .utility) {
+            let turbo = ModelAsset.whisperTurbo
+            guard !engine.offline,
+                  FileManager.default.fileExists(atPath: engine.directory.appendingPathComponent(turbo.filename).path)
+            else { return }
+            do {
+                _ = try await turbo.prepare(in: engine.directory, offline: false, existingOnly: true)
+            } catch {
+                if !Task.isCancelled { app.logger.warning("Whisper Turbo update deferred: \(error.localizedDescription)") }
+            }
+        }
+        defer { upgrade.cancel() }
         do {
             try await app.execute()
         } catch {
@@ -39,7 +51,7 @@ enum HeadlessServer {
             throw Abort(.badRequest, reason: "The selected model is not available")
         }
         guard let parsed = TinyASRDecoder.Language.parse(language) else {
-            throw Abort(.badRequest, reason: "TinyASR supports English, Russian and Ukrainian")
+            throw Abort(.badRequest, reason: "Unsupported TinyASR language")
         }
         return parsed
     }
@@ -47,7 +59,8 @@ enum HeadlessServer {
     private static func register(on app: Application, decoder: TinyASRDecoder, engine: RecognitionEngine, selected: FileModel) {
         let id = TinyASRService.id
         app.get("v1", "models") { _ async -> APIModelListResponse in
-            let active = await engine.backends()
+            var active = await engine.backends()
+            active[.tinyASR] = ComputeBackend(rawValue: decoder.backend)
             let models = FileModel.allCases.filter(\.available)
             return APIModelListResponse(
                 object: "list", data: models.map { model in
@@ -64,21 +77,36 @@ enum HeadlessServer {
             let mode = options.mode ?? .batch
             let name = options.model?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             let defaultID = mode == .live ? id : selected.rawValue
-            guard let model = FileModel(id: name.isEmpty ? defaultID : name),
+            let alias = name == TinyASRService.diarizationAlias && mode != .live
+            let requestID = alias || (name == TinyASRService.transcriptionAlias && mode != .live)
+                ? TinyASRService.id : (name.isEmpty ? defaultID : name)
+            guard let model = FileModel(id: requestID),
                   mode != .live || model.capabilities.liveAudio else {
                 throw Abort(.badRequest, reason: "Model not available for this mode")
             }
-            if options.diarize == true && (mode == .live || model.capabilities.diarizationFormats.isEmpty) {
+            let supportsSpeakers = mode == .live ? model.capabilities.liveDiarization
+                : !model.capabilities.diarizationFormats.isEmpty
+            if options.diarize == true && !supportsSpeakers {
                 throw Abort(.badRequest, reason: "Diarization is not supported for this model and mode")
             }
             do { try model.validate(language: ASRLanguage.normalize(options.language)) }
             catch { throw Abort(.badRequest, reason: error.localizedDescription) }
-            let backend = await engine.backends(live: mode == .live)[model]
-            let local = model.asset?.present(in: engine.directory) ?? model.available
+            let backend = model == .tinyASR && mode != .live ? ComputeBackend(rawValue: decoder.backend)
+                : await engine.backends(live: mode == .live)[model]
+            let local: Bool
+            if model == .tinyASR, let language = TinyASRDecoder.Language.parse(options.language) {
+                local = await decoder.resources.verified(language, speakers: options.diarize == true || alias)
+            } else {
+                local = await model.asset?.present(in: engine.directory) ?? model.available
+            }
             return .init(model: model.rawValue, mode: mode, availability: local ? .local : .missing,
-                         resident: backend != nil, device: backend?.device, backend: backend?.rawValue)
+                         resident: local && backend != nil, device: backend?.device, backend: backend?.rawValue)
         }
-        let catalog = LiveModelCatalog(defaultModelID: id) { model, language in
+        let catalog = LiveModelCatalog(defaultModelID: id) { model, language, diarize in
+            let model = model?.trimmingCharacters(in: .whitespacesAndNewlines)
+            if diarize, let model, !model.isEmpty, !TinyASRService.matches(model) {
+                throw Abort(.badRequest, reason: "Live speaker labels require TinyASR")
+            }
             if let name = model, let choice = FileModel(id: name), choice.usesWorker, choice.capabilities.liveAudio {
                 let code = ASRLanguage.normalize(language)
                 do { try choice.validate(language: code) }
@@ -101,9 +129,12 @@ enum HeadlessServer {
             }
             let parsed = try resolve(model: model, language: language)
             return LiveModel(
-                id: id, heavy: false, downloadsMissingAssets: false,
-                checkAvailability: { true },
-                createSession: { TinyASRLiveSession(try decoder.liveSession(language: parsed)) }
+                id: id, heavy: diarize || parsed.pack?.bundled == false, downloadsMissingAssets: !engine.offline,
+                checkAvailability: { decoder.resources.available(parsed, speakers: diarize) },
+                createSession: {
+                    try await TinyASRLiveSession(decoder.liveSession(language: parsed),
+                                                 speakers: diarize ? decoder.resources : nil)
+                }
             )
         }
         let sessions = LiveSessionLimit()

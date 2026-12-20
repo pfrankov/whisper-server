@@ -13,6 +13,7 @@ command -v ffmpeg >/dev/null || { echo "Install FFmpeg 7 or newer." >&2; exit 1;
 scripts/build_asr.sh
 python3 scripts/release_version.py "$out/whisper-sdk/include/whisper-server-version.h"
 export RUSTUP_TOOLCHAIN=1.91.1
+python3 scripts/prepare_rust.py
 cargo build --manifest-path ThirdParty/TinyASR/Cargo.toml --target-dir "$out/cargo" \
     --release --features c-api --locked --offline
 flags=(-c "$configuration" --disable-automatic-resolution -j 4
@@ -40,6 +41,8 @@ if [[ -n "${TINYASR_ASSETS_DIR:-}" ]]; then
 fi
 python3 scripts/prepare_tinyasr_assets.py "$out/TinyASRModels" ${assets[@]+"${assets[@]}"}
 if [[ -n "${1:-}" ]]; then
+    cargo test --manifest-path ThirdParty/Cargo.toml --target-dir "$out/cargo" \
+        --lib --features c-api --locked --offline -j 4
     swift test "${flags[@]}"
     python3 scripts/test_runtime_setup.py
     if [[ "$1" == --package ]]; then

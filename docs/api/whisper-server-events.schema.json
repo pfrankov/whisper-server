@@ -218,9 +218,36 @@
         "text"
       ]
     },
+    "Word": {
+      "type": "object",
+      "properties": {
+        "start": {
+          "type": "number",
+          "minimum": 0
+        },
+        "end": {
+          "type": "number",
+          "minimum": 0
+        },
+        "word": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "start",
+        "end",
+        "word"
+      ]
+    },
     "VerboseTranscription": {
       "type": "object",
       "properties": {
+        "words": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Word"
+          }
+        },
         "text": {
           "type": "string"
         },
@@ -520,6 +547,9 @@
         },
         "live_audio": {
           "type": "boolean"
+        },
+        "live_diarization": {
+          "type": "boolean"
         }
       },
       "required": [
@@ -530,7 +560,8 @@
         "stream_diarization_formats",
         "language_policy",
         "allows_prompt",
-        "live_audio"
+        "live_audio",
+        "live_diarization"
       ]
     },
     "ModelStatus": {
@@ -762,6 +793,34 @@
         "p"
       ]
     },
+    "LegacyLiveSpeakers": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "const": "speakers"
+        },
+        "from": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "segments": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/TranscriptionTextSegment"
+          }
+        },
+        "final": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "type",
+        "from",
+        "segments",
+        "final"
+      ]
+    },
     "LegacyLiveDelta": {
       "oneOf": [
         {
@@ -778,6 +837,9 @@
         },
         {
           "$ref": "#/$defs/LegacyLiveEOU"
+        },
+        {
+          "$ref": "#/$defs/LegacyLiveSpeakers"
         }
       ]
     },
@@ -862,7 +924,7 @@
         },
         "prompt": {
           "type": "string",
-          "description": "Context hint; use only when the model advertises allows_prompt."
+          "description": "Whisper context or newline-separated TinyASR spelling hints when allows_prompt is true."
         },
         "response_format": {
           "type": "string",
@@ -896,15 +958,53 @@
             "auto"
           ]
         },
+        "known_speaker_names[]": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "minItems": 1,
+          "maxItems": 4,
+          "uniqueItems": true
+        },
+        "known_speaker_references[]": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "format": "uri"
+          },
+          "minItems": 1,
+          "maxItems": 4
+        },
+        "keywords[]": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "maxItems": 512
+        },
+        "languages[]": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "minItems": 1,
+          "maxItems": 94
+        },
         "timestamp_granularities[]": {
           "type": "array",
           "items": {
             "type": "string",
             "enum": [
-              "segment"
+              "segment",
+              "word"
             ]
           },
-          "maxItems": 1
+          "maxItems": 2,
+          "uniqueItems": true
         }
       },
       "required": [

@@ -19,7 +19,7 @@ enum WhisperServerCLI {
             let engine = RecognitionEngine(directory: command.models, offline: command.offline)
             func tinyASR() async throws -> TinyASRDecoder {
                 try await TinyASRService.load(
-                    from: command.models, threads: UInt32(max(1, min(4, ProcessInfo.processInfo.activeProcessorCount)))
+                    from: command.models, threads: UInt32(max(1, min(4, ProcessInfo.processInfo.activeProcessorCount))), offline: command.offline
                 )
             }
             switch command.action {
@@ -42,13 +42,25 @@ enum WhisperServerCLI {
                     return
                 }
                 var segments = [WhisperSubtitleFormatter.TranscriptionSegment]()
+                var exactText: String?
                 if command.model == .tinyASR {
                     guard let parsed = TinyASRDecoder.Language.parse(language) else {
                         throw Command.Invalid("Invalid TinyASR language.")
                     }
-                    try await tinyASR().decode(samples, language: parsed) { piece in
+                    let decoder = try await tinyASR()
+                    if command.diarize {
+                        let result = try await TinyASRSpeakers.transcribe(
+                            samples, decoder: decoder, language: parsed, prompt: command.prompt, references: []
+                        )
+                        print(try result.render(command.format))
+                        return
+                    }
+                    var text = ""
+                    try await decoder.decode(samples, language: parsed, prompt: command.prompt) { piece in
+                        piece.append(to: &text)
                         segments.append(.init(startTime: piece.start, endTime: piece.end, text: piece.text))
                     }
+                    exactText = text
                 } else {
                     try await engine.prepare(command.model, language: language)
                     if command.diarize {
@@ -60,7 +72,7 @@ enum WhisperServerCLI {
                         samples, model: command.model, language: language, prompt: command.prompt
                     )
                 }
-                print(try command.format.render(segments, duration: Double(samples.count) / AudioFileLimits.targetRate))
+                print(try command.format.render(segments, duration: Double(samples.count) / AudioFileLimits.targetRate, text: exactText))
             }
         } catch {
             FileHandle.standardError.write(Data("whisper-server: \(error.localizedDescription)\n".utf8))

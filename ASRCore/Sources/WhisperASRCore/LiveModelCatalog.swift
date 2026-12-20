@@ -11,5 +11,5 @@ struct LiveModel: Sendable {
 
 struct LiveModelCatalog: Sendable {
     let defaultModelID: String
-    let resolve: @Sendable (_ model: String?, _ language: String?) throws -> LiveModel
+    let resolve: @Sendable (_ model: String?, _ language: String?, _ diarize: Bool) throws -> LiveModel
 }
