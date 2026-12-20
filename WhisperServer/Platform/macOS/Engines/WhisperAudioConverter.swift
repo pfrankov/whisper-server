@@ -56,14 +56,20 @@ enum WhisperAudioConverter {
             guard count > 0 else { continue }
             guard samples.count <= AudioFileLimits.maximumOutputFrames - count,
                   let channel = pcm.floatChannelData?[0] else { return nil }
-            samples.append(contentsOf: UnsafeBufferPointer(start: channel, count: count))
+            let frames = UnsafeBufferPointer(start: channel, count: count)
+            guard frames.allSatisfy(\.isFinite) else { return nil }
+            samples.append(contentsOf: frames)
         }
         return samples.isEmpty ? nil : samples
     }
 
-    static func speechChunks(from url: URL) -> [(samples: [Float], startTime: Double, endTime: Double)]? {
+    typealias Chunk = (samples: [Float], startTime: Double, endTime: Double)
+    typealias SpeechChunks = LazyMapCollection<[Range<Int>], Chunk>
+
+    /// Retain one recording and materialize only the active Whisper window.
+    static func speechChunks(from url: URL) -> SpeechChunks? {
         guard let samples = convertToWhisperFormat(from: url) else { return nil }
-        return WhisperVoiceActivity.ranges(in: samples).map { range in
+        return WhisperVoiceActivity.whisperWindows(samples).lazy.map { range in
             (Array(samples[range]), Double(range.lowerBound) / targetSampleRate, Double(range.upperBound) / targetSampleRate)
         }
     }

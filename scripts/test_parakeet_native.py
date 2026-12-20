@@ -470,16 +470,22 @@ def check_openai_stream(base, fixture, evidence):
         with wave.open(str(silence), 'wb') as quiet:
             quiet.setparams((1, 2, 16000, 0, 'NONE', 'not compressed'))
             quiet.writeframes(bytes(2 * 16000 * 3))
-        for model in ('tinyasr', 'parakeet-tdt-0.6b-v3'):
+        for model in ('tinyasr', 'parakeet-tdt-0.6b-v3', 'tiny-q5_1'):
             frames = read_stream(request(model, silence))
             assert frames[-1]['type'] == 'transcript.text.done', (model, frames)
+            if model == 'tiny-q5_1':
+                assert len(frames) == 1 and frames[0]['text'] == '', frames
     finally:
         silence.unlink(missing_ok=True)
 
     invalid = evidence / 'invalid-openai.wav'
     try:
         invalid.write_text('This is not a WAV file.')
-        for model in ('tinyasr', 'parakeet-tdt-0.6b-v3'):
+        refused = run(['curl', '-sS', '--max-time', '25', '-F', f'file=@{invalid}', '-F', 'model=tiny-q5_1',
+                       '-w', '\n%{http_code}', endpoint], text=True, capture_output=True, timeout=30)
+        body, status = refused.stdout.rsplit('\n', 1)
+        assert status == '400' and json.loads(body)['error']['type'] == 'invalid_request_error'
+        for model in ('tinyasr', 'parakeet-tdt-0.6b-v3', 'tiny-q5_1'):
             failure = read_stream(request(model, invalid), success=False)
             assert failure[-1]['error']['code'] == 'recognition_failed', (model, failure)
     finally:

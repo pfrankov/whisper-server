@@ -58,31 +58,6 @@ actor RecognitionEngine {
         context = prepared
     }
 
-    /// Keep a full sentence together. Prefer a pause near the model window boundary.
-    static func windows(_ samples: [Float], seconds: Int = 30) -> [Range<Int>] {
-        let rate = Int(AudioFileLimits.targetRate)
-        let limit = seconds * rate
-        guard samples.count > limit else { return [samples.indices] }
-        let speech = WhisperVoiceActivity.ranges(in: samples)
-        let pauses = zip(speech, speech.dropFirst()).map { ($0.upperBound + $1.lowerBound) / 2 }
-        var result: [Range<Int>] = []
-        var start = 0
-        var cursor = 0
-        while start < samples.count {
-            let end = min(start + limit, samples.count)
-            var split = end
-            if end < samples.count {
-                while cursor < pauses.count && pauses[cursor] <= end {
-                    if pauses[cursor] >= end - min(10, seconds / 2) * rate { split = pauses[cursor] }
-                    cursor += 1
-                }
-            }
-            result.append(start..<split)
-            start = split
-        }
-        return result
-    }
-
     func recognizeWindows(
         _ samples: [Float], model: FileModel, seconds: Int,
         emit: (WhisperSubtitleFormatter.TranscriptionSegment) async throws -> Void
@@ -91,7 +66,7 @@ actor RecognitionEngine {
             throw Command.Invalid("Recognition model or audio is missing.")
         }
         let rate = AudioFileLimits.targetRate
-        for range in Self.windows(samples, seconds: seconds) {
+        for range in WhisperVoiceActivity.windows(samples, seconds: seconds) {
             try Task.checkCancellation()
             guard samples[range].contains(where: { $0 != 0 }) else { continue }
             let text: String

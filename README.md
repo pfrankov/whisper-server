@@ -53,7 +53,7 @@ See [headless setup and deployment](docs/portability.md) for network access, mod
 - Local HTTP server compatible with the OpenAI Whisper API
 - Menu bar application (no Dock icon)
 - OpenAI-compatible file transcription over Server-Sent Events (SSE)
-- Automatic VAD-based chunking for Whisper models to prevent repeated text in long audio files — a common issue with standard whisper.cpp
+- Whisper keeps quiet speech and uses pauses to choose boundaries for windows of up to 30 seconds. The app and CLI preserve subtitle times across digital silence.
 - Automatically downloads models on first use
 - Fast, high‑quality quantized models
 - Parakeet model can transcribe ~1 hour of audio in about 1 minute

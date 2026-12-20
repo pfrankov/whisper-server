@@ -10,6 +10,14 @@ struct WhisperSubtitleFormatter {
         let startTime: Double    // Start time in seconds
         let endTime: Double      // End time in seconds
         let text: String         // Transcribed text
+
+        /// Whisper emits centiseconds relative to the current audio window.
+        static func whisper(_ text: String, t0: Int64, t1: Int64, start: Double, end: Double) -> Self? {
+            let from = start + Double(max(0, t0)) / 100
+            let to = min(end, start + Double(t1) / 100)
+            guard from <= to, from < end else { return nil }
+            return .init(startTime: from, endTime: to, text: text)
+        }
     }
     
     /// Response formats for transcription

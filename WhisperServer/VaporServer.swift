@@ -221,11 +221,17 @@ final class VaporServer {
         modelPaths: (binPath: URL, encoderDir: URL), modelName: String?, cleanup: @escaping () -> Void
     ) -> Response {
         OpenAIAudioWire.stream(request, cleanup: cleanup) { emit in
-            let segments = await Task.detached(priority: .userInitiated) {
-                WhisperTranscriptionService.transcribeAudioToSegments(
-                    at: upload, language: language, prompt: prompt, modelPaths: modelPaths, modelName: modelName
+            let recognition = Task.detached(priority: .userInitiated) { () -> [WhisperSubtitleFormatter.TranscriptionSegment]? in
+                guard let chunks = WhisperAudioConverter.speechChunks(from: upload) else { return nil }
+                return WhisperTranscriptionService.transcribeAudioToSegments(
+                    chunks, language: language, prompt: prompt, modelPaths: modelPaths, modelName: modelName
                 )
-            }.value
+            }
+            let segments = await withTaskCancellationHandler {
+                await recognition.value
+            } onCancel: {
+                recognition.cancel()
+            }
             guard let segments else { throw Abort(.internalServerError, reason: "Transcription failed") }
             var text = ""
             for segment in segments {
@@ -483,18 +489,21 @@ final class VaporServer {
                 )
             }
 
+            guard let chunks = WhisperAudioConverter.speechChunks(from: upload) else {
+                throw Abort(.badRequest, reason: "Whisper requires a valid audio file")
+            }
             switch format {
             case .json, .text:
                 guard let result = WhisperTranscriptionService.transcribeAudio(
-                    at: upload, language: language, prompt: input.prompt, modelPaths: paths, modelName: whisper.name
+                    chunks, language: language, prompt: input.prompt, modelPaths: paths, modelName: whisper.name
                 ) else { throw Abort(.internalServerError, reason: "Transcription failed") }
                 guard let body = format == .json ? OpenAIAudioWire.jsonString(["text": result]) : result else {
                     throw Abort(.internalServerError, reason: "Could not encode transcription")
                 }
                 return format.response(body: body)
             case .srt, .vtt, .verboseJson:
-                guard let segments = WhisperTranscriptionService.transcribeAudioWithTimestamps(
-                    at: upload, language: language, prompt: input.prompt, modelPaths: paths, modelName: whisper.name
+                guard let segments = WhisperTranscriptionService.transcribeAudioToSegments(
+                    chunks, language: language, prompt: input.prompt, modelPaths: paths, modelName: whisper.name
                 ) else { throw Abort(.internalServerError, reason: "Transcription failed") }
                 switch format {
                 case .srt: return format.response(body: WhisperSubtitleFormatter.formatAsSRT(segments: segments))
