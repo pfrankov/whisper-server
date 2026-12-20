@@ -7,6 +7,9 @@ enum FileTranscription {
             guard let model = FileModel(id: input.model ?? selected.rawValue) else {
                 throw Abort(.notFound, reason: "The requested model is not available")
             }
+            if model != .tinyASR && input.tinyOptions {
+                throw Abort(.badRequest, reason: "Known speakers, keywords, languages and word timestamps require TinyASR")
+            }
             try model.capabilities.validate(
                 format: input.format, stream: input.streaming, diarize: input.diarize, prompt: input.prompt
             )
@@ -27,6 +30,11 @@ enum FileTranscription {
             } catch is WaveAudio.Failure {
                 throw Abort(.badRequest, reason: "Expected a valid audio file in a supported format.")
             }
+            if model == .tinyASR {
+                return try await input.tinyResponse(request, lease: lease, samples: samples, decoder: decoder) { reference in
+                    try await AudioInput.decode(reference.data, model: .tinyASR, maximumSeconds: 10)
+                }
+            }
             if model == .gigaAM {
                 guard GigaAMTranscriptionService.available else {
                     throw Abort(.serviceUnavailable, reason: "Start the GigaAM worker first")
@@ -46,11 +54,9 @@ enum FileTranscription {
                 }
                 return input.format.response(body: body)
             }
-            if model != .tinyASR {
-                do { try await engine.prepare(model, language: input.language) }
-                catch is CancellationError { throw CancellationError() }
-                catch { throw Abort(.serviceUnavailable, reason: "Could not load the requested model") }
-            }
+            do { try await engine.prepare(model, language: input.language) }
+            catch is CancellationError { throw CancellationError() }
+            catch { throw Abort(.serviceUnavailable, reason: "Could not load the requested model") }
             if input.diarize {
                 if input.streaming {
                     return OpenAIAudioWire.stream(request, cleanup: lease.release) { emit in
@@ -65,12 +71,7 @@ enum FileTranscription {
             let language = input.language
             let prompt = input.prompt
             return try await input.fileResponse(request, lease: lease) { emit in
-                if model == .tinyASR {
-                    guard let parsed = TinyASRDecoder.Language.parse(language) else {
-                        throw Abort(.badRequest, reason: "Invalid TinyASR language")
-                    }
-                    try await decoder.decode(samples, language: parsed, emit: emit)
-                } else if model == .unified && input.streaming {
+                if model == .unified && input.streaming {
                     try await engine.recognizeWindows(samples, model: model, seconds: 8) { segment in
                         try await emit(.init(text: segment.text, start: segment.startTime, end: segment.endTime))
                     }

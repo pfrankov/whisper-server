@@ -63,9 +63,9 @@ final class ParakeetModelTests: XCTestCase {
         let started = expectation(description: "Initial preparation started")
         let finished = expectation(description: "Latest selection ready")
         let gate = PreparationGate()
-        let manager = ModelManager { model in
+        let manager = ModelManager(prepareFluidModel: { model in
             await gate.prepare(model.id, started: started)
-        }
+        })
         let observer = NotificationCenter.default.addObserver(forName: .modelIsReady, object: manager, queue: .main) { _ in
             finished.fulfill()
         }

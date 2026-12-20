@@ -22,7 +22,7 @@ enum MacLiveASR {
         case cohereNano(String, CohereAsrConfig.Language?)
 
         var heavy: Bool {
-            if case .tiny = self { return false }
+            if case .tiny(let language) = self { return language.pack?.bundled == false }
             return true
         }
 
@@ -37,13 +37,14 @@ enum MacLiveASR {
         var downloadsMissingAssets: Bool {
             switch self {
             case .cohereNano, .nemotron: return true
-            case .tiny, .gigaam: return false
+            case .tiny(let language): return language.pack?.bundled == false && !TinyASRService.resources.offline
+            case .gigaam: return false
             }
         }
 
         var available: Bool {
             switch self {
-            case .tiny: return TinyASRService.hasBundledAssets
+            case .tiny(let language): return TinyASRService.hasBundledAssets && TinyASRService.resources.available(language)
             case .gigaam: return GigaAMTranscriptionService.Installation.find()?.livePort != nil
             case .nemotron(_, let variant, let language):
                 return NemotronLiveSession.isAvailable(variant: variant, language: language)
@@ -83,7 +84,7 @@ enum MacLiveASR {
         let model = (trimmed?.isEmpty == false ? trimmed : nil) ?? TinyASRService.id
         if TinyASRService.matches(model) {
             guard let parsed = TinyASRDecoder.Language.parse(language) else {
-                throw Abort(.badRequest, reason: "TinyASR live supports en, ru, uk, or auto")
+                throw Abort(.badRequest, reason: "Unsupported TinyASR language")
             }
             return .tiny(parsed)
         }

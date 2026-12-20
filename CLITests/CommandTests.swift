@@ -24,10 +24,10 @@ final class CommandTests: XCTestCase {
 
     func testInvalidArgumentsFailBeforeStartingAServer() {
         for args in [
-            ["other"], ["serve", "--diarize"], ["transcribe", "test.wav", "--diarize"],
+            ["other"], ["serve", "--diarize"], ["transcribe", "test.wav", "--diarize", "--format", "text"],
             ["serve", "--port", "0"], ["serve", "--port", "65536"], ["serve", "--host"],
             ["serve", "--models", "--port"], ["serve", "--port", "9901", "--port", "9902"],
-            ["serve", "--language", "ru"], ["transcribe"], ["transcribe", "test.wav", "--language", "es"],
+            ["serve", "--language", "ru"], ["transcribe"], ["transcribe", "test.wav", "--language", "zz"],
             ["transcribe", "test.wav", "--host", "localhost"]
         ] {
             XCTAssertThrowsError(try Command(arguments: args, executable: executable), "\(args)")
@@ -47,7 +47,7 @@ extension CommandTests {
         XCTAssertEqual(options.prompt, "Hola")
         XCTAssertTrue(options.offline)
         XCTAssertThrowsError(try Command(arguments: ["serve", "--model", "unknown"], executable: executable))
-        XCTAssertThrowsError(try Command(arguments: ["transcribe", "a.mp3", "--prompt", "x"], executable: executable))
+        XCTAssertThrowsError(try Command(arguments: ["transcribe", "a.mp3", "--model", "nemotron", "--prompt", "x"], executable: executable))
     }
 
     func testNemotronCapabilitiesAndLanguageHints() throws {

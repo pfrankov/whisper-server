@@ -380,6 +380,9 @@ final class VaporServer {
             guard let model = input.model ?? ASRModelReadiness.defaults(for: modelManager).batch else {
                 throw Abort(.badRequest, reason: "No default model is configured; supply model")
             }
+            if input.tinyOptions && !TinyASRService.matches(model) {
+                throw Abort(.badRequest, reason: "Known speakers, keywords, languages and word timestamps require TinyASR")
+            }
             if model.caseInsensitiveCompare(GigaAMTranscriptionService.modelID) == .orderedSame {
                 try ASRAPICapabilities.gigaam(live: false).validate(
                     format: format, stream: streaming, diarize: diarize, prompt: input.prompt
@@ -418,11 +421,31 @@ final class VaporServer {
             if TinyASRService.matches(model) {
                 let parsed = try input.tinyASRLanguage()
                 try await req.fileio.writeFile(input.file.data, at: upload.path)
-                return try await input.fileResponse(req, lease: lease) { emit in
-                    let progress = ProgressTracker(modelName: TinyASRService.name)
-                    let duration = try await TinyASRService.transcribe(at: upload, language: parsed, emit: emit)
-                    progress.markComplete()
-                    return duration
+                let progress = ProgressTracker(modelName: TinyASRService.name)
+                if streaming && !diarize {
+                    return try await input.fileResponse(req, lease: lease) { emit in
+                        defer { progress.markComplete() }
+                        async let decoder = TinyASRService.bundledDecoder()
+                        let samples = try await TinyASRService.convertAudio(at: upload)
+                        try await decoder.decode(samples, language: parsed, prompt: input.prompt, streaming: true, emit: emit)
+                        return Double(samples.count) / AudioFileLimits.targetRate
+                    }
+                }
+                async let decoder = TinyASRService.bundledDecoder()
+                async let pcm = TinyASRService.convertAudio(at: upload)
+                do {
+                    return try await input.tinyResponse(req, lease: lease, samples: pcm, decoder: decoder,
+                                                       finished: { progress.markComplete() }) { reference in
+                        let path = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+                            .appendingPathExtension(reference.ext)
+                        defer { try? FileManager.default.removeItem(at: path) }
+                        try reference.data.write(to: path, options: .atomic)
+                        guard let audio = WhisperAudioConverter.convertToWhisperFormat(from: path, maximumSeconds: 10)
+                        else { throw TinyASRDecoder.Failure.invalidAudio }
+                        return audio
+                    }
+                } catch TinyASRDecoder.Failure.invalidAudio {
+                    throw Abort(.badRequest, reason: "TinyASR requires a valid audio file")
                 }
             }
 

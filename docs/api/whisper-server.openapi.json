@@ -497,9 +497,36 @@
           "text"
         ]
       },
+      "Word": {
+        "type": "object",
+        "properties": {
+          "start": {
+            "type": "number",
+            "minimum": 0
+          },
+          "end": {
+            "type": "number",
+            "minimum": 0
+          },
+          "word": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "start",
+          "end",
+          "word"
+        ]
+      },
       "VerboseTranscription": {
         "type": "object",
         "properties": {
+          "words": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Word"
+            }
+          },
           "text": {
             "type": "string"
           },
@@ -1141,7 +1168,7 @@
           },
           "prompt": {
             "type": "string",
-            "description": "Context hint; use only when the model advertises allows_prompt."
+            "description": "Whisper context or newline-separated TinyASR spelling hints when allows_prompt is true."
           },
           "response_format": {
             "type": "string",
@@ -1175,15 +1202,53 @@
               "auto"
             ]
           },
+          "known_speaker_names[]": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            },
+            "minItems": 1,
+            "maxItems": 4,
+            "uniqueItems": true
+          },
+          "known_speaker_references[]": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "format": "uri"
+            },
+            "minItems": 1,
+            "maxItems": 4
+          },
+          "keywords[]": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            },
+            "maxItems": 512
+          },
+          "languages[]": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            },
+            "minItems": 1,
+            "maxItems": 94
+          },
           "timestamp_granularities[]": {
             "type": "array",
             "items": {
               "type": "string",
               "enum": [
-                "segment"
+                "segment",
+                "word"
               ]
             },
-            "maxItems": 1
+            "maxItems": 2,
+            "uniqueItems": true
           }
         },
         "required": [

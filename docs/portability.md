@@ -4,11 +4,11 @@ The SwiftPM executable runs in the foreground on Linux and macOS without a windo
 Keychain, an application bundle or a logged-in desktop user. The macOS GUI remains an Xcode target.
 Windows is not a tested target.
 
-For prebuilt release archives, see [CLI installation](https://github.com/pfrankov/whisper-server/blob/3.1.0/docs/cli-install.md).
+For prebuilt release archives, see [CLI installation](https://github.com/pfrankov/whisper-server/blob/3.1.1/docs/cli-install.md).
 
 ## Run from source
 
-Use Swift 6.4 with a native C toolchain, Git, CMake, FFmpeg 7+, Python 3.9+ and rustup with Rust 1.91.1.
+Use Swift 6.4 with a native C toolchain, Git, CMake, FFmpeg 7+, Python 3.12+ and rustup with Rust 1.91.1.
 On macOS use Apple Silicon and macOS 27 or later. Select the full Xcode installation
 for XCTest and install the Metal toolchain with `xcodebuild -downloadComponent MetalToolchain`. The Linux CI job uses Ubuntu 26.04 on x86-64.
 
@@ -25,7 +25,7 @@ On macOS this also produces `default.metallib` and `ggml-tensor.metallib`.
 Keep them together on the same platform with the Swift runtime installed, or pass
 `--models /absolute/path/to/TinyASRModels` to either command. The directory must contain
 `en-ru-uk.tzf` and `silero_vad.onnx`. Set `TINYASR_ASSETS_DIR` at build time to stage an
-existing copy. The server verifies TinyASR at startup for the live routes. Whisper and
+existing copy. Keep the cache when upgrading to [the original Whisper Turbo weights](model-storage.md#upgrading-whisper-large-v3-turbo). The server verifies TinyASR at startup for the live routes. Whisper and
 Parakeet use a separate file model cache in the same directory. At most one of these
 larger models is resident at a time. On first use the process downloads missing weights
 from a pinned Hugging Face revision, verifies size and SHA-256, then activates the model.
@@ -51,20 +51,18 @@ A service manager can run the same foreground command and stop it with SIGTERM.
 
 `serve` and `transcribe` select the device when loading each model. There is no
 device flag. The selected model, file formats and API remain the same on CPU.
-The default model is still TinyASR. Choose a GPU-capable model to use acceleration.
+The default model is TinyASR. It chooses native CPU processing for short clips and live audio, and can batch longer recordings on a GPU.
 
 | Recognition engine | macOS | Linux |
 |---|---|---|
 | Whisper and Parakeet | Metal | CUDA or Vulkan, including supported AMD and integrated GPUs |
 | Cohere Nano, Cohere Full and Nemotron Unified | PyTorch MPS | PyTorch CUDA or ROCm |
-| TinyASR, Nemotron English, Nemotron Multilingual and GigaAM | CPU | CPU |
+| TinyASR long files and speaker estimation | Metal | Vulkan |
+| TinyASR live and short clips, Nemotron English, Nemotron Multilingual and GigaAM | CPU | CPU |
 
-Speaker detection runs on CPU. An accelerated recognizer can still use the CPU
-for preprocessing and individual operations. Available hardware and memory vary.
-If the runtime has no usable GPU, selection resolves to CPU. A failed inference
-returns an error without retrying the recording on another device.
+TinyASR shares acoustic projections between greedy and beam-4 decoding. It uses the CPU for preprocessing and context ranking. The optional sherpa-onnx speaker worker for other models uses the CPU. A host without a usable hardware adapter can run TinyASR on CPU. Inspect the file backend after recognition in `/v1/audio/transcriptions/status`.
 
-On macOS the build compiles Metal kernels ahead of time. On Linux the build detects a CUDA 12+
+The native Whisper and Parakeet builds compile Metal kernels ahead of time on macOS. On Linux the build detects a CUDA 12+
 toolkit with nvcc and cuBLAS and/or the Vulkan SDK. On Ubuntu install
 `libvulkan-dev glslc spirv-headers` for the Vulkan build. The host needs a compatible
 driver at runtime. A machine without either SDK builds the native engines for CPU.
@@ -93,7 +91,7 @@ a live session to inspect its separate worker. Status requests never start a mod
 
 | File model ID | Engine | Extra download | Options |
 |---|---|---|---|
-| `tinyasr-en-ru-uk` or `tinyasr` | TinyASR | Included at build | en, ru, uk, auto. Incremental file SSE and live audio |
+| `tinyasr-en-ru-uk` or `tinyasr` | TinyASR | en, ru, uk bundled. Other packs on demand | [Language codes, dictionary, speaker labels, incremental SSE and live audio](tinyasr.md) |
 | `tiny-q5_1` | Whisper Tiny | 32 MB | Whisper languages and prompt |
 | `medium-q5_0` | Whisper Medium | 539 MB | Whisper languages and prompt |
 | `large-v3-turbo-q5_0` | Whisper Large v3 Turbo | 574 MB | Whisper languages and prompt |
@@ -157,6 +155,8 @@ after twelve seconds of continuous input or on finish. Timings for Parakeet and
 Nemotron files cover recognition windows. Transcripts can differ from Core ML.
 
 ## Speaker labels
+
+For TinyASR, request `response_format=diarized_json` or use `--diarize` on a file. Its own verified 29.8 MB speaker pack is cached on first use. No external runtime is needed. See [the SDK examples](tinyasr.md#identify-known-speakers).
 
 Parakeet and Nemotron can identify speakers locally with the optional sherpa-onnx runtime.
 Use Python 3.12 with venv and install it in a trusted directory. Initial setup downloads

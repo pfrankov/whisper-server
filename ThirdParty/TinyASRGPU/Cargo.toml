@@ -1,0 +1,28 @@
+[package]
+name = "tinyasr-gpu"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[features]
+default = ["gpu"]
+gpu = ["dep:wgpu", "dep:bytemuck", "dep:futures-channel"]
+
+[dependencies]
+wgpu = { version = "31.0", optional = true, default-features = false, features = ["std", "wgsl", "vulkan", "metal"] }
+bytemuck = { version = "1.25", optional = true }
+futures-channel = { version = "0.3", optional = true }
+half = "2.7"
+sha2 = "0.11"
+wide = "1"
+pollster = "0.4"
+serde_json = "1"
+unicode-normalization = "0.1"
+unicode-segmentation = "1.12"
+
+[build-dependencies]
+serde_json = "1"
+
+[dev-dependencies]
+naga = { version = "31", features = ["wgsl-in", "spv-out", "hlsl-out"] }

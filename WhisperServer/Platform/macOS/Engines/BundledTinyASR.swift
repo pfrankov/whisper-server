@@ -3,6 +3,12 @@ import Foundation
 
 extension TinyASRService {
     private static let store = Store()
+    static var resources: TinyASRResources {
+        let base = URL.applicationSupportDirectory.appendingPathComponent(Bundle.main.bundleIdentifier ?? "WhisperServer")
+        return .init(directory: base.appendingPathComponent("TinyASRModels"), offline: OfflineQA.configuration != nil)
+    }
+    static func bundledDecoder() async throws -> TinyASRDecoder { try await store.decoder() }
+    static var fileBackend: String? { get async { await store.backend } }
 
     /// Bring the bundled model into memory without delaying server startup.
     static func prepare() async throws {
@@ -25,21 +31,10 @@ extension TinyASRService {
     static func liveSession(language: TinyASRDecoder.Language) async throws -> TinyASRDecoder.LiveSession {
         let decoder = try await store.decoder()
         try Task.checkCancellation()
-        return try decoder.liveSession(language: language)
+        return try await decoder.liveSession(language: language)
     }
 
-    static func transcribe(
-        at audioURL: URL, language: TinyASRDecoder.Language, emit: (TinyASRDecoder.Piece) async throws -> Void
-    ) async throws -> TimeInterval {
-        async let model = store.decoder()
-        async let audio = convertAudio(at: audioURL)
-        let (decoder, pcm) = try await (model, audio)
-        try Task.checkCancellation()
-        try await decoder.decode(pcm, language: language, emit: emit)
-        return Double(pcm.count) / WhisperAudioConverter.targetSampleRate
-    }
-
-    private static func convertAudio(at url: URL) async throws -> [Float] {
+    static func convertAudio(at url: URL) async throws -> [Float] {
         try Task.checkCancellation()
         guard let pcm = WhisperAudioConverter.convertToWhisperFormat(from: url) else {
             throw TinyASRDecoder.Failure.invalidAudio
@@ -52,6 +47,7 @@ extension TinyASRService {
         private var loaded: TinyASRDecoder?
         private var loading: Task<TinyASRDecoder, Error>?
         var isResident: Bool { loaded != nil }
+        var backend: String? { loaded?.backend }
 
         func decoder() async throws -> TinyASRDecoder {
             try Task.checkCancellation()
@@ -62,7 +58,8 @@ extension TinyASRService {
             let loading = Task(priority: .userInitiated) {
                 try await TinyASRService.load(
                     from: resources.appendingPathComponent("TinyASRModels", isDirectory: true),
-                    threads: TinyASRService.decodingThreads()
+                    threads: TinyASRService.decodingThreads(),
+                    cache: TinyASRService.resources.directory, offline: TinyASRService.resources.offline
                 )
             }
             self.loading = loading

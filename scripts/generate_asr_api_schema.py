@@ -64,7 +64,9 @@ D = {
     "SpeakerSegment": obj({**TIMED, "speaker": ID}, (*TIMED, "speaker")),
     "Transcription": obj({"text": S, "speaker_segments": array(ref("SpeakerSegment")),
                           "speaker_segments_status": LABEL_STATUS}, ("text",)),
+    "Word": obj({"start": N, "end": N, "word": S}, ("start", "end", "word")),
     "VerboseTranscription": obj({
+        "words": array(ref("Word")),
         "text": S, "task": S, "language": S, "duration": N, "segments": array(ref("Segment")),
         "speaker_segments": array(ref("SpeakerSegment")), "speaker_segments_status": LABEL_STATUS,
     }, ("text", "segments")),
@@ -99,13 +101,17 @@ FORM = obj({
     "file": typ("string", format="binary"),
     "model": description(ID, "Use a local ID returned by GET /v1/models. Omitting it uses the local model selection."),
     "language": description(S, "Language hint when supported, e.g. en. Some local models auto-detect."),
-    "prompt": description(S, "Context hint; use only when the model advertises allows_prompt."),
+    "prompt": description(S, "Whisper context or newline-separated TinyASR spelling hints when allows_prompt is true."),
     "response_format": {**FMT, "default": "json"},
     "stream": typ("boolean", default=False),
     "diarize": description(B, "WhisperServer extension. Prefer response_format=diarized_json for OpenAI clients."),
     "temperature": {"type": "number", "enum": [0]},
     "chunking_strategy": token("auto"),
-    "timestamp_granularities[]": typ("array", items=token("segment"), maxItems=1),
+    "known_speaker_names[]": typ("array", items=ID, minItems=1, maxItems=4, uniqueItems=True),
+    "known_speaker_references[]": typ("array", items=typ("string", format="uri"), minItems=1, maxItems=4),
+    "keywords[]": typ("array", items=ID, maxItems=512),
+    "languages[]": typ("array", items=ID, minItems=1, maxItems=94),
+    "timestamp_granularities[]": typ("array", items=token("segment", "word"), maxItems=2, uniqueItems=True),
 }, ("file",))
 D["CreateTranscription"] = FORM
 

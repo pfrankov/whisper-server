@@ -9,6 +9,9 @@
 //! - [`Transcription`]: a finished recording. Only the full-context pass, over sentence-sized pieces cut at pauses;
 //!   words come out piece by piece as they are decoded (an iterator).
 //!
+//! Spoken language identification is here too: [`lid`] (tinylid; C API in include/tinylid.h), which can hear only the
+//! speech Silero VAD finds in the audio ([`lid::Model::speech`]).
+//!
 //! Every model is a file the caller hands over as bytes ([`Files`]): the recognizer (.tzf, int4, with its end-of-turn
 //! head; uncompressed - the host unzips a .tzf.gz) and Silero VAD straight from its ONNX file. Languages are codes the
 //! model file names (`"en"`, `"uz_cyrillic"`, ...; [`Models::langs`]), with their writing rules: the library knows none
@@ -36,6 +39,7 @@ extern crate alloc;
 mod compat;
 mod fbank;
 mod kernels;
+pub mod lid;
 mod model;
 #[cfg(feature = "c-api")]
 mod ffi;
@@ -48,7 +52,9 @@ mod par;
 mod pool;
 mod session;
 mod text;
+mod tinypar;
 mod vad;
+mod zapformer;
 
 use alloc::boxed::Box;
 use alloc::string::String;
@@ -64,13 +70,11 @@ pub const SAMPLE_RATE: u32 = 16_000;
 /// Beam width of the full-context pass unless the host sets one ([`Options::beam`], [`Transcription::new`]); 1 is greedy.
 pub const DEFAULT_BEAM: usize = 4;
 
-/// Version of the library (its API and the model files it reads: TZF7, which may set per-model VAD thresholds
-/// `"vad_on"` / `"vad_off"`, plus Silero VAD v5 and v6 support; TZF6, whose languages carry their writing rules
-/// (timed units per character for Chinese, its own sentence ends); TZF5, which may give the first token block to the
-/// first language alone (a model without English); TZF4, TZF3 plus a per-language decoder vector so a dialect code
-/// shapes the output; TZF3, which names its languages; the older TZF1/TZF2); C: `tinyasr_version()`.
+/// Version of the library (its API and the model files it reads: 9 adds Zapformer `arch=1` + 2-layer causal gated
+/// Conv1d `dec_conv2_k` decoder support on top of v8's optional `tinypar` TPAR4 paragraph / line-break formatting,
+/// plus TZF7/6/5/4/3/2/1 and Silero VAD v5/v6); C: `tinyasr_version()`.
 pub fn version() -> u32 {
-    7
+    9
 }
 
 /// The languages a recognition may use, as the host allows them (codes, any case: BCP 47 tags are case-insensitive;
@@ -98,6 +102,8 @@ pub struct Word {
 pub enum Event {
     /// Final words, after all earlier ones; they never change.
     Commit(Vec<Word>),
+    /// Replaces all committed words of the session (emitted at `finish` when `tinypar` is loaded, formatted with full context).
+    Replace(Vec<Word>),
     /// The words not final yet, replacing the previous `Partial`: `open` from the full-context re-decode, `tail` from
     /// the streaming pass after it (newest, least sure).
     Partial { open: Vec<Word>, tail: Vec<Word> },
@@ -120,6 +126,7 @@ pub struct Files<'a> {
 pub struct Models {
     asr: model::Model,
     vad: Vad,
+    pub(crate) para: Option<tinypar::TinyPar>,
     #[cfg(feature = "std")]
     exec: Option<alloc::sync::Arc<par::Exec>>,
 }
@@ -129,9 +136,19 @@ impl Models {
         Ok(Models {
             asr: crate::model::Model::from_bytes(f.asr)?,
             vad: Vad::from_onnx(f.vad)?,
+            para: None,
             #[cfg(feature = "std")]
             exec: None,
         })
+    }
+
+    /// Bind an optional `tinypar` paragraph / line-break model (`.tpar`, uncompressed). `None` disables paragraphing.
+    pub fn set_para(&mut self, para: Option<&[u8]>) -> Result<(), &'static str> {
+        self.para = match para {
+            Some(bytes) if !bytes.is_empty() => Some(tinypar::TinyPar::from_bytes(bytes)?),
+            _ => None,
+        };
+        Ok(())
     }
 
     /// Run the bigger steps on up to `threads` threads (1, the default: only the calling one). The extra threads
@@ -184,9 +201,15 @@ impl Models {
         let Some((front, frames)) = self.asr.prepare_full_audio(x) else {
             return (Vec::new(), None);
         };
+        self.search_languages(&front, frames, langs, beam, serial_dec)
+    }
+
+    fn search_languages(
+        &self, front: &[f32], frames: usize, langs: &[usize], beam: usize, serial_dec: bool,
+    ) -> (Vec<crate::model::Token>, Option<usize>) {
         let mut best: Option<(f32, Vec<crate::model::Token>, usize)> = None;
         for &l in langs {
-            let t = self.asr.full_from_frontend(&front, frames, l, beam, serial_dec);
+            let t = self.asr.full_from_frontend(front, frames, l, beam, serial_dec);
             let sc = if t.is_empty() { -1e9 } else { t.iter().map(|k| k.logp).sum::<f32>() / t.len() as f32 };
             if best.as_ref().is_none_or(|b| sc > b.0) {
                 best = Some((sc, t, l));
@@ -216,10 +239,13 @@ pub struct Options {
     /// Beam width of the full-context pass (re-decodes of the open sentence); 1: greedy (fastest). Streaming text is
     /// always greedy.
     pub beam: usize,
+    /// Save CPU in live sessions (for low/mid-range devices): run the end-of-turn head once per pause on a shorter
+    /// window, count its time against the re-decode budget, and space out periodic re-decodes.
+    pub low_cpu: bool,
 }
 
 impl Default for Options {
     fn default() -> Options {
-        Options { start_lang: String::new(), clock: None, decode_rtf: 0.1, beam: DEFAULT_BEAM }
+        Options { start_lang: String::new(), clock: None, decode_rtf: 0.1, beam: DEFAULT_BEAM, low_cpu: false }
     }
 }

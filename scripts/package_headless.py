@@ -54,7 +54,7 @@ def package():
             run("codesign", "--verify", "--strict", binary)
         rust = Path(run("rustc", "--print", "sysroot"))
         install_notices(root, components, staging / "Open Source Notices", rust)
-        for path in ("docs/portability.md", "docs/distribution-licensing.md", "docs/gigaam.md",
+        for path in ("docs/tinyasr.md", "docs/model-storage.md", "docs/portability.md", "docs/distribution-licensing.md", "docs/gigaam.md",
                      "docs/openai-realtime-transcription.md", "scripts/setup_runtime.py",
                      "scripts/speaker_turns.py", "scripts/recognition_worker.py",
                      "scripts/setup_gigaam.sh", "scripts/gigaam_worker.py"):

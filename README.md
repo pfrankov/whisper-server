@@ -11,14 +11,14 @@ See the [latest release](https://github.com/pfrankov/whisper-server/releases/lat
 
 ## Command-line server on Linux and macOS
 
-Download the [macOS arm64](https://github.com/pfrankov/whisper-server/releases/download/3.1.0/whisper-server-macos-arm64.tar.gz)
-or [Ubuntu 26.04 x86-64](https://github.com/pfrankov/whisper-server/releases/download/3.1.0/whisper-server-linux-x86_64.tar.gz)
+Download the [macOS arm64](https://github.com/pfrankov/whisper-server/releases/download/3.1.1/whisper-server-macos-arm64.tar.gz)
+or [Ubuntu 26.04 x86-64](https://github.com/pfrankov/whisper-server/releases/download/3.1.1/whisper-server-linux-x86_64.tar.gz)
 archive. Follow the [installation guide](docs/cli-install.md) for runtime requirements.
 After extracting the archive, try `./whisper-server transcribe jfk.wav --offline --language en`
 or `./whisper-server serve` in its directory.
 
-Build from source with Swift 6.4, Python 3, Git, CMake, FFmpeg 7+ and Rust 1.91.1 via rustup.
-The first build fetches pinned Swift dependencies and verifies the TinyASR model and VAD files.
+Build from source with Swift 6.4, Python 3.12+, Git, CMake, FFmpeg 7+ and Rust 1.91.1 via rustup.
+The first build fetches locked Swift and Rust dependencies, verified TinyASR resources and word tables.
 Subsequent runs work offline.
 
 ```sh
@@ -39,13 +39,13 @@ Use Ctrl-C or SIGTERM to stop. If the menu bar app is running, choose another po
 `serve --port 12018`. Choose a default file model with `serve --model large-v3-turbo-q5_0`.
 The console runs TinyASR, three Whisper variants and Parakeet TDT v2/v3.
 Both commands [select acceleration automatically](docs/portability.md#automatic-gpu-selection)
-for supported engines. The default model remains TinyASR on CPU. The console accepts
+for supported engines. The default TinyASR engine uses Metal or Vulkan for long files on compatible GPUs. The console accepts
 WAV, MP3, M4A, AAC, FLAC, OGG and WebM files. TinyASR handles both live protocols.
 Optional local components add
 [three Nemotron models and both Cohere Transcribe 2 models](docs/portability.md#optional-speech-models),
 [speaker labels for Parakeet and Nemotron](docs/portability.md#speaker-labels)
 and [GigaAM v4 file and live input](docs/gigaam.md#console-setup).
-The first request for a missing Whisper or Parakeet model downloads and verifies its weights.
+The first request for a missing model or language pack downloads and verifies its weights.
 Use `--offline` to restrict the process to local models.
 See [headless setup and deployment](docs/portability.md) for network access, model paths and testing.
 
@@ -106,10 +106,15 @@ already running, the next request returns HTTP 429 rather than queuing an upload
 |------------------|------------------------------------|-------------------------------------|----------|
 | file             | Audio file                         | wav, mp3, m4a                       | yes      |
 | model            | Model to use                       | model ID                            | no       |
-| prompt           | Guide style/tone (Whisper)         | string                              | no       |
-| response_format  | Output format                      | json, text, srt, vtt, verbose_json  | no       |
-| language         | Input language (ISO 639‑1)         | 2‑letter code                       | no       |
-| diarize          | Enable Fluid speaker diarization   | true, false (default false)         | no       |
+| prompt | Whisper context or TinyASR vocabulary | string | no |
+| keywords[] | TinyASR spelling hints | one term per field | no |
+| response_format | Output format | json, text, srt, vtt, verbose_json, diarized_json | no |
+| language | Input language | language or variant code | no |
+| languages[] | Candidate languages for TinyASR files | one code per field, instead of language | no |
+| chunking_strategy | Automatic audio chunking | auto | no |
+| known_speaker_names[], known_speaker_references[] | [TinyASR speaker references](docs/tinyasr.md#identify-known-speakers) | up to 4 names and 2–10 s audio data URLs | no |
+| timestamp_granularities[] | Timings for verbose_json | segment, word (TinyASR) | no |
+| diarize | Include speaker segments in supported JSON formats | true, false (default false) | no |
 | stream           | Enable OpenAI file SSE  | true, false                         | no       |
 
 ### Models
@@ -122,7 +127,7 @@ already running, the next request returns HTTP 429 rather than queuing an upload
 | `nemotron-labs-unified-asr-0.6b` | 25 European languages | Batch and incremental Core ML transcription (including Russian) |
 | `cohere-transcribe-2.0-nano` | 14 languages; no Russian | Compact on-device batch and live transcription (~0.51 GB) |
 | `cohere-transcribe-2.0` | 14 languages; no Russian | Full-precision on-device batch transcription (~4.0 GB) |
-| `tinyasr-en-ru-uk` | English, Russian, Ukrainian | Compact CPU model with incremental committed text |
+| `tinyasr-en-ru-uk` | [94 language and script codes](ThirdParty/TinyASRGPU/checkpoint.json) | Automatic quality pass, long-file GPU batches, dictionary and speaker labels |
 | `tiny-q5_1` | Multilingual | Fast Whisper transcription |
 | `large-v3-turbo-q5_0` | Multilingual | Balanced Whisper quality and speed |
 | `medium-q5_0` | Multilingual | Higher-quality Whisper transcription |
@@ -130,18 +135,27 @@ already running, the next request returns HTTP 429 rather than queuing an upload
 Select Parakeet v2 in the menu or pass `model=parakeet-tdt-0.6b-v2`. Parakeet v3 remains the default Fluid model; `default` and `fluid-default` still resolve to v3. The two versions use separate caches.
 
 Models are downloaded on first request or explicit selection and cached locally.
-Starting the app does not download the saved model, and a model preparation failure does not stop the API server. For the multilingual Nemotron model, pass `language` as an ISO 639-1 code such as `en`, `de`, or `ru`; locale forms such as `de-DE` are also accepted. If omitted, the model uses automatic language selection. The English Nemotron model always transcribes as English.
+At startup the app checks for the [Turbo weights update](#whisper-large-v3-turbo-update). A model preparation failure does not stop the API server. For the multilingual Nemotron model, pass `language` as an ISO 639-1 code such as `en`, `de`, or `ru`; locale forms such as `de-DE` are also accepted. If omitted, the model uses automatic language selection. The English Nemotron model always transcribes as English.
 
 An optional local [GigaAM v4 RNN-T setup](docs/gigaam.md) adds Russian/English ONNX transcription without changing the default model.
 
-Select TinyASR in the menu or pass `model=tinyasr-en-ru-uk` (`tinyasr` is an alias).
-The engine and verified English, Russian and Ukrainian models ship inside the app (~39 MiB of
-uncompressed resources). TinyASR works offline on first use and preloads in the background.
-Omit `language` for automatic selection, or choose `en`, `ru`, or `uk` for the fastest recognition.
-TinyASR supports all batch formats and text/JSON streaming, without speaker diarization.
+#### TinyASR files and speaker labels
 
-It emits committed text pieces after the upload, not revisable live microphone hypotheses.
-Selecting a model is optional; existing selections and defaults are unchanged.
+On an Apple M4 Pro, the local server transcribed a one-hour Russian audiobook in **9.19 seconds** with Metal, down from 40.19 seconds in 3.1.0. Word error rate fell from 4.62% to 4.39%. [Test conditions and short-file results](docs/tinyasr.md#measurements-on-apple-m4-pro)
+
+Use `model=tinyasr` for local recognition. English, Russian and Ukrainian are bundled. Specify another `language` to download just its verified pack. File recognition automatically runs beam 4, checks for missed speech and ranks spellings using the current recording. Use `prompt` or `keywords[]` for names and technical terms.
+
+```sh
+curl -fsS http://localhost:12017/v1/audio/transcriptions \
+  -F file=@meeting.wav -F model=tinyasr -F language=en \
+  -F response_format=diarized_json -F chunking_strategy=auto
+```
+
+The first speaker request downloads 29.8 MB of verified weights. All analysis runs locally. See [the Python SDK examples, speaker references, word times and offline guide](docs/tinyasr.md).
+
+#### Whisper Large v3 Turbo update
+
+Version 3.1.1 uses the [original OpenAI large-v3-turbo weights in Q5_0](https://huggingface.co/ggerganov/whisper.cpp/blob/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-large-v3-turbo-q5_0.bin). The desktop app and `serve` update a previously downloaded stock file in the background. `transcribe` checks it when you request Turbo. Allow one online run and about 574 MB of temporary disk space. The existing Core ML encoder, model selection and user imports stay in place. [Update checks and offline use](docs/model-storage.md#upgrading-whisper-large-v3-turbo).
 
 Both [Cohere Transcribe 2 models](https://github.com/FluidInference/FluidAudio/releases/tag/v0.18.6)
 are optional and download on first selection or request, then run locally. Send a file up to 10
@@ -158,8 +172,7 @@ or prompts. For Russian, use TinyASR or a multilingual model that supports Russi
 and all three Nemotron variants support `diarize=true` on JSON responses (including
 `verbose_json`) and on streamed JSON. Cohere supports speaker labels on JSON, including
 streamed JSON. With diarization enabled, the server returns the labels with the final
-transcript, not as live speaker changes. Whisper, TinyASR and GigaAM do not provide
-speaker labels. The bidirectional WebSocket does not currently return speaker labels.
+transcript. TinyASR also supports labeled files and file SSE. Whisper and GigaAM do not provide speaker labels. The bidirectional WebSocket does not currently return speaker labels.
 
 #### Model availability
 
@@ -173,7 +186,7 @@ curl -fsS 'http://localhost:12017/v1/audio/transcriptions/status?mode=live&langu
 Status never downloads or starts inference. `availability: "local"` means the assets (or local
 worker descriptor) were found for that mode and language. The macOS app reports `resident` for TinyASR. The console also reports the loaded model’s `device` and `backend`.
 Use `mode=file_stream&diarize=true` to check the recognition path used for streamed files with
-speaker labels; the status does not check the speaker detector separately.
+speaker labels. For TinyASR this check includes both speaker files.
 
 Cohere Nano and Nemotron download missing live assets on first use. The native WebSocket emits
 `ready` when the session can receive audio. OpenAI Realtime starts the model on the first
@@ -219,9 +232,8 @@ extension field `speaker_segments_status` without discarding the transcript.
   requests. SRT, VTT, and verbose segment JSON are non-streamed exports.
 - Unsupported options return HTTP errors instead of being silently ignored.
   HTTP errors use `{"error":{"message":...,"type":...,"code":...,"param":...}}`.
-- Known-speaker reference audio, language lists, keywords, token probabilities,
-  word timestamps on uploaded files, and nonzero temperature are not supported.
-  Local models do not expose OpenAI billing or fabricated confidence metadata.
+- TinyASR accepts known-speaker references, language lists, keywords and word timestamps.
+  Nonzero temperature, token log probabilities and cloud usage metadata are unavailable.
   `verbose_json` exposes local segment metadata, not every Whisper-1 field.
   Actual request support is in the model catalog; not all models support every
   language, diarization, format, or live input.
@@ -260,8 +272,8 @@ Other models can be selected explicitly:
 
 `GET /v1/models` distinguishes live capability (`supports_live_streaming`) from
 streamed responses to an uploaded file (`supports_streaming`). Native live starts
-an automatic download at connection time for a missing Cohere Nano or Nemotron model;
-the cold startup window is at most 10 minutes. Wait for `ready` before sending
+an automatic download at connection time for a missing TinyASR language pack, Cohere Nano or Nemotron model.
+The cold startup window is at most 10 minutes. Wait for `ready` before sending
 PCM rather than relying on the short pending-audio queue. A missing bundled
 TinyASR model or external GigaAM worker still returns HTTP 503.
 
@@ -279,7 +291,7 @@ TinyASR model or external GigaAM worker still returns HTTP 503.
 The existing LAN API-key requirement also applies at upgrade. Direct browser
 connections must be from the same loopback origin. For a web client hosted
 elsewhere, use an authenticated same-origin gateway, not an API key in the URL.
-Limits: 4 live sessions in total, at most 1 non-TinyASR session, 8 KiB per binary
+The server allows 4 live sessions in total and one large-model or additional-pack session at a time, 8 KiB per binary
 message (an even number of bytes), 10 s of queued audio, 20 s without client messages
 once ready, and 10 minutes of audio per connection. For changes to multipart responses, see [the file streaming migration notes](#openai-compatible-file-transcription).
 

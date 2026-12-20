@@ -48,6 +48,7 @@ let package = Package(
                 .linkedLibrary("ggml-base", .when(platforms: [.macOS])),
                 .linkedLibrary("c++", .when(platforms: [.macOS])),
                 .linkedLibrary("ggml-metal", .when(platforms: [.macOS])),
+                .linkedFramework("CoreGraphics", .when(platforms: [.macOS])),
                 .linkedFramework("Metal", .when(platforms: [.macOS])),
                 .linkedFramework("MetalKit", .when(platforms: [.macOS])),
                 .linkedFramework("Accelerate", .when(platforms: [.macOS]))

@@ -5,13 +5,14 @@ import Foundation
 enum WhisperAudioConverter {
     static let targetSampleRate = AudioFileLimits.targetRate
 
-    static func convertToWhisperFormat(from url: URL) -> [Float]? {
+    static func convertToWhisperFormat(from url: URL, maximumSeconds: Int = Int(AudioFileLimits.maximumDuration)) -> [Float]? {
         guard let file = try? AVAudioFile(forReading: url) else { return nil }
         let source = file.processingFormat
         let length = file.length
         guard let estimatedFrames = AudioFileLimits.outputFrames(
             inputFrames: length, rate: source.sampleRate, channels: source.channelCount
-        ), let target = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: targetSampleRate,
+        ), estimatedFrames <= maximumSeconds * Int(targetSampleRate),
+              let target = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: targetSampleRate,
                                       channels: 1, interleaved: false) else { return nil }
 
         let blockFrames = AVAudioFrameCount(min(length, Int64(source.sampleRate)))

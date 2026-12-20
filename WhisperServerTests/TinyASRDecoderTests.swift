@@ -13,7 +13,8 @@ final class TinyASRDecoderTests: XCTestCase {
         XCTAssertEqual(TinyASRDecoder.Language.parse("EN-US"), .en)
         XCTAssertEqual(TinyASRDecoder.Language.parse("ru-RU"), .ru)
         XCTAssertEqual(TinyASRDecoder.Language.parse("uk-UA"), .uk)
-        XCTAssertNil(TinyASRDecoder.Language.parse("ja"))
+        XCTAssertEqual(TinyASRDecoder.Language.parse("ja")?.rawValue, "ja")
+        XCTAssertNil(TinyASRDecoder.Language.parse("zz"))
         XCTAssertNil(TinyASRDecoder.Language.parse("-en"))
     }
 

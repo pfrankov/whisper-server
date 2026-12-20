@@ -3,10 +3,11 @@ import Vapor
 
 extension FileTranscriptionRequest {
     func tinyASRLanguage() throws -> TinyASRDecoder.Language {
-        guard let parsed = TinyASRDecoder.Language.parse(language) else {
-            throw Abort(.badRequest, reason: "TinyASR supports English, Russian and Ukrainian")
+        guard var parsed = TinyASRDecoder.Language.parse(language) else {
+            throw Abort(.badRequest, reason: "Unsupported TinyASR language")
         }
         try ASRAPICapabilities.tiny.validate(format: format, stream: streaming, diarize: diarize, prompt: prompt)
+        parsed.choices = languageHints
         return parsed
     }
 
@@ -20,31 +21,40 @@ extension FileTranscriptionRequest {
             return OpenAIAudioWire.stream(request, cleanup: lease.release) { emit in
                 var text = ""
                 _ = try await transcribe { piece in
-                    let delta = text.isEmpty ? piece.text : " " + piece.text
-                    try await emit(.delta(delta))
-                    text.append(delta)
+                    for (i, part) in piece.deltas.enumerated() {
+                        let delta = !text.isEmpty && !piece.joinsPrevious && i == 0 ? " " + part : part
+                        try await emit(.delta(delta))
+                        text.append(delta)
+                    }
                 }
                 return .init(text: text)
             }
         }
 
         var segments: [WhisperSubtitleFormatter.TranscriptionSegment] = []
+        var text = ""
+        var words = [[String: Any]]()
         let duration: TimeInterval
         do {
             duration = try await transcribe { piece in
+                piece.append(to: &text)
+                if wordTimestamps { words.append(contentsOf: piece.timedWords) }
                 segments.append(.init(startTime: piece.start, endTime: piece.end, text: piece.text))
             }
+        } catch is ModelAsset.Failure {
+            throw Abort(.serviceUnavailable, reason: "Could not prepare the requested TinyASR models")
         } catch TinyASRDecoder.Failure.invalidAudio {
             throw Abort(.badRequest, reason: "TinyASR requires a valid audio file")
         }
 
-        return format.response(body: try format.render(segments, duration: duration))
+        return format.response(body: try format.render(segments, duration: duration, text: text, words: wordTimestamps ? words : nil))
     }
 }
 
 extension WhisperSubtitleFormatter.ResponseFormat {
-    func render(_ segments: [WhisperSubtitleFormatter.TranscriptionSegment], duration: TimeInterval) throws -> String {
-        let transcript = segments.map(\.text).joined(separator: " ")
+    func render(_ segments: [WhisperSubtitleFormatter.TranscriptionSegment], duration: TimeInterval,
+                text: String? = nil, words: [[String: Any]]? = nil) throws -> String {
+        let transcript = text ?? segments.map(\.text).joined(separator: " ")
         let output: String?
         switch self {
         case .text: output = transcript
@@ -54,9 +64,9 @@ extension WhisperSubtitleFormatter.ResponseFormat {
             throw Abort(.badRequest, reason: "This model does not support diarization")
         case .json: output = OpenAIAudioWire.jsonString(["text": transcript])
         case .verboseJson:
-            output = OpenAIAudioWire.verboseJSON(
-                payload: ["text": transcript], segments: segments, duration: duration
-            )
+            var payload: [String: Any] = ["text": transcript]
+            if let words { payload["words"] = words }
+            output = OpenAIAudioWire.verboseJSON(payload: payload, segments: segments, duration: duration)
         }
         guard let output else { throw Abort(.internalServerError, reason: "Could not encode transcription") }
         return output

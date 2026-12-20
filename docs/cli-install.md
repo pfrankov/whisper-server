@@ -26,7 +26,10 @@ Stop the server with Ctrl-C. Use `--port 12018` if the menu bar app is running.
 The default address is loopback. Before exposing the server to a network, read the
 [network and authentication notes](docs/portability.md#run-from-source).
 
-Omit `--offline` to allow verified Whisper and Parakeet downloads. For example,
+Omit `--offline` for verified downloads. Reuse your previous `--models` directory to update stock Whisper Large v3 Turbo automatically. The update downloads 574 MB once. Keep an internet connection available for the initial run or preinstall the [new file](docs/model-storage.md#upgrading-whisper-large-v3-turbo).
+
+Use `./whisper-server transcribe meeting.wav --model tinyasr --language en --diarize` for local speaker labels. Read the [TinyASR guide](docs/tinyasr.md) for language packs, names and file streaming.
+ For example,
 `./whisper-server transcribe jfk.wav --model tiny-q5_1 --format srt` prints subtitles.
 The [model guide](docs/portability.md) also explains GPU selection and optional
 Python workers. In examples written for a source checkout, use `./whisper-server`

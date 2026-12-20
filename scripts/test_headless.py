@@ -85,7 +85,18 @@ def check_files(port, transcript):
     stream = post("json", "text/event-stream", stream="true", model="tinyasr")
     events = assert_transcript(stream, check_text, minimum_deltas=2)
     assert events[-1]["text"].strip() == transcript
-    print("All five file formats, incremental SSE and invalid requests passed.", flush=True)
+    options = dict(model=MODEL, chunking_strategy="auto")
+    labeled = post("diarized_json", **options)
+    assert labeled["task"] == "transcribe" and labeled["text"] == transcript
+    assert {s["speaker"] for s in labeled["segments"]} == {"A"}
+    events = read_stream(post("diarized_json", "text/event-stream", stream="true", **options))
+    segments = [e for e in events if e["type"] == "transcript.text.segment"]
+    deltas = [e for e in events if e["type"] == "transcript.text.delta"]
+    assert segments == labeled["segments"]
+    assert [d["segment_id"] for d in deltas] == [s["id"] for s in segments]
+    assert "".join(d["delta"] for d in deltas) == events[-1]["text"] == transcript
+    check_text(post("json", model="tinyasr", prompt="America")["text"])
+    print("All six file formats, TinyASR vocabulary, diarized SSE and invalid requests passed.", flush=True)
 
 
 def check_backend(port, name, *, live=False):
@@ -205,6 +216,8 @@ def check_server(process, port, transcript):
     assert {name for name, item in entries.items() if item["supports_live_streaming"]} == {MODEL} | (optional - {COHERE})
     model = entries[MODEL]
     assert model["id"] == MODEL and "tinyasr" in model["aliases"], model
+    assert {"de", "ru", "uk", "en", "ja", "zh-Hant"} <= set(model["capabilities"]["language_codes"])
+    assert model["capabilities"]["allows_prompt"] and "diarized_json" in model["capabilities"]["file_formats"]
     assert catalog["defaults"] == dict.fromkeys(("batch", "file_stream", "live"), MODEL), catalog
     status = request(port, ENDPOINT + "/status?model=tinyasr")
     assert status["model"] == MODEL and status["mode"] == "batch" and status["availability"] == "local", status

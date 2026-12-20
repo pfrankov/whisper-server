@@ -108,7 +108,7 @@ def check_live(base, fixture):
                    f"{host.scheme}://{host.hostname}:{host.port + 1}"):
         with Client(base, origin=origin, status=403):
             pass
-    with Client(base, query="language=ja", status=400):
+    with Client(base, query="language=zz", status=400):
         pass
     with Client(base) as odd:
         assert odd.receive()["type"] == "ready"

@@ -117,7 +117,7 @@ POST `/v1/audio/transcriptions` — multipart form fields:
 - `language` (optional): ISO‑639‑1 code, e.g. `en`
 - `prompt` (optional): text prompt
 - `stream` (optional): `true`/`false` — enables streaming
-- `diarize` (optional): `true`/`false` — Fluid provider only; adds `speaker_segments` in JSON
+- `diarize` (optional): `true`/`false` — TinyASR and supported speaker-capable models, adds `speaker_segments` in JSON
 
 Content‑type returned depends on `response_format`. File SSE responses use `text/event-stream`; there is no raw chunked fallback.
 
@@ -155,3 +155,19 @@ Most tests are HTTP-level and do not require building from source. If you want t
 - Default port: `12017`
 - Temporary files are cleaned after each request
 - The server serializes transcription requests to keep things stable
+
+## TinyASR GPU and Turbo updates
+
+Use [the pack compatibility test](docs/tinyasr.md#verify-the-catalog) for the entire language catalog.
+The short fixture verifies the file and WebSocket paths and does not measure per-language accuracy.
+The headless tests also exercise the real speaker models, word timing and SSE events.
+The desktop tests check an update with the previous file installed, selection preservation,
+same-name imports and reuse of the existing Core ML encoder. Migration failure tests use
+a private temporary directory.
+
+Run the native inference tests with the same dependency pins as the release.
+
+```sh
+RUSTUP_TOOLCHAIN=1.91.1 python3 scripts/prepare_rust.py
+cargo +1.91.1 test --manifest-path ThirdParty/Cargo.toml --locked --offline --lib --features c-api
+```

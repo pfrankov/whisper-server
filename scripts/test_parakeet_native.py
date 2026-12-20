@@ -97,8 +97,10 @@ def check_model_readiness(base, catalog_response):
 
     live = status('mode=live&model=tinyasr&language=en-US')
     assert live['model'] == expected['live'] and live['availability'] == 'local' and isinstance(live['resident'], bool)
+    assert status('mode=live&model=tinyasr&language=ja')['availability'] in ('missing', 'local')
+    assert status('model=tinyasr&language=ru&diarize=true')['availability'] in ('missing', 'local')
     for query in ('mode=live&model=parakeet-tdt-0.6b-v2', 'mode=live&diarize=true',
-                  'mode=live&model=tinyasr&language=ja', 'mode=batch&model=not-a-model'):
+                  'mode=live&model=tinyasr&language=zz', 'mode=batch&model=not-a-model'):
         assert status(query, '400')['error']['type'] == 'invalid_request_error'
 
     # The unpublished warm-up route must not be required or exposed.
@@ -112,7 +114,7 @@ def check_model_readiness(base, catalog_response):
 def check_model_capabilities(base, fixture, catalog):
     lookup = {item['id']: item for item in catalog}
     for model, output, live, speakers in (
-        ('tinyasr-en-ru-uk', 'incremental', True, []),
+        ('tinyasr-en-ru-uk', 'incremental', True, ['json', 'verbose_json']),
         ('parakeet-tdt-0.6b-v2', 'final', False, ['json', 'verbose_json']),
         ('parakeet-tdt-0.6b-v3', 'final', False, ['json', 'verbose_json']),
         ('nemotron-speech-streaming-en-0.6b', 'final', True, ['json', 'verbose_json']),
@@ -130,13 +132,13 @@ def check_model_capabilities(base, fixture, catalog):
         assert data['diarization_formats'] == (speakers + ['diarized_json'] if speakers else []), (model, data)
         assert data['stream_diarization_formats'] == (['json', 'diarized_json'] if speakers else []), (model, data)
         assert data['stream_formats'] == (['text', 'json', 'diarized_json'] if speakers else ['text', 'json']), (model, data)
-        assert data['allows_prompt'] is False, (model, data)
+        assert data['allows_prompt'] is (model == 'tinyasr-en-ru-uk'), (model, data)
         assert data.get('stream_output_with_diarization') == ('final' if speakers else None), (model, data)
 
     url = base + '/v1/audio/transcriptions'
     args = ['curl', '-sS', '--max-time', '30', '-F', f'file=@{fixture}', '-w', '\n%{http_code}']
     for model, flags, reason in (
-        ('tinyasr-en-ru-uk', ('diarize=true',), 'diarize=true'),
+        ('tinyasr-en-ru-uk', ('diarize=true', 'response_format=text'), 'diarize=true'),
         ('parakeet-tdt-0.6b-v3', ('diarize=true', 'response_format=text'), 'diarize=true'),
         ('cohere-transcribe-2.0-nano', ('response_format=srt',), 'Unsupported response_format'),
         ('parakeet-tdt-0.6b-v2', ('prompt=test',), 'prompt is not supported'),
@@ -580,7 +582,9 @@ def check_tinyasr(base, catalog, fixture, evidence):
                              '-F', 'response_format=json')
     assert read_stream(with_no_accept)[-1]['text'] == report['text']
 
-    for rejected in (['-F', 'language=ja'], ['-F', 'diarize=true'],
+    labeled = json.loads(request('-f', '-F', 'model=tinyasr', '-F', 'language=en', '-F', 'diarize=true'))
+    assert labeled['text'] == report['text'] and {s['speaker'] for s in labeled['speaker_segments']} == {'A'}
+    for rejected in (['-F', 'language=zz'], ['-F', 'diarize=true', '-F', 'response_format=text'],
                      ['-F', 'stream=true', '-F', 'response_format=srt']):
         assert request('-F', 'model=tinyasr', '-o', '/dev/null', '-w', '%{http_code}', *rejected) == '400'
     print('TinyASR catalog, timestamped batch, incremental SSE without negotiation and rejection passed', flush=True)

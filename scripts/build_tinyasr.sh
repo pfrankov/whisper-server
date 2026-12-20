@@ -8,6 +8,8 @@ work="$(mktemp -d "${TMPDIR:-/tmp}/whisperserver-tinyasr.XXXXXX")"
 trap 'rm -rf "$work"' EXIT
 mkdir -p "$output"
 export MACOSX_DEPLOYMENT_TARGET=27.0
+export RUSTUP_TOOLCHAIN=1.91.1
+python3 "$root/scripts/prepare_rust.py"
 export CARGO_TARGET_DIR="$output/cargo"
 target=aarch64-apple-darwin
 cargo +1.91.1 build --manifest-path "$vendor/Cargo.toml" \

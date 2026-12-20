@@ -10,10 +10,10 @@ use crate::compat::F32Ext;
 // Micro-kernel tile: MR rows x NR columns of accumulators. aarch64 has 32 vector registers
 // (4x16 = 16 accumulators); wasm SIMD / x86-64 SSE have 16 (2x16 = 8).
 const NR: usize = 16; // output columns per panel
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "arm", any(target_os = "android", target_os = "linux")))]
+const MR: usize = 2; // output rows per micro-kernel call (16 q registers: 2x16 = 8 accumulators)
+#[cfg(not(all(target_arch = "arm", any(target_os = "android", target_os = "linux"))))]
 const MR: usize = 6; // output rows per micro-kernel call
-#[cfg(not(target_arch = "aarch64"))]
-const MR: usize = 6;
 const MB: usize = 64; // rows per cache block
 /// Rows up to which x86-64 multiplies integer weights widened in registers (more: widened once per cache block).
 #[cfg(target_arch = "x86_64")]
@@ -150,7 +150,7 @@ fn rows(a: &[f32], k: usize, panel: &[f32], init: &[f32; NR], out: &mut [f32], s
 }
 
 /// out = init + rows(a) x panel, for R rows of `a` (each k long) and one panel of NR columns.
-#[cfg(not(target_arch = "aarch64"))]
+#[cfg(not(any(target_arch = "aarch64", all(target_arch = "arm", any(target_os = "android", target_os = "linux")))))]
 #[inline(always)]
 fn kernel<const R: usize>(a: &[f32], k: usize, panel: &[f32], init: &[f32; NR], out: &mut [[f32; NR]; R]) {
     let rows: [&[f32]; R] = core::array::from_fn(|r| &a[r * k..(r + 1) * k]);
@@ -164,6 +164,89 @@ fn kernel<const R: usize>(a: &[f32], k: usize, panel: &[f32], init: &[f32; NR], 
         }
     }
     *out = acc;
+}
+
+/// ARMv7 NEON version: R x 16 accumulators in q registers (R <= 2: 8 accumulators + 4 panel vectors + 2 broadcasts = 14 of 16 q registers).
+#[cfg(all(target_arch = "arm", any(target_os = "android", target_os = "linux")))]
+#[inline(always)]
+#[allow(unsafe_code)]
+fn kernel<const R: usize>(a: &[f32], k: usize, panel: &[f32], init: &[f32; NR], out: &mut [[f32; NR]; R]) {
+    const { assert!(NR == 16 && (R == 1 || R == 2)) };
+    assert!(a.len() >= R * k && panel.len() >= k * NR);
+    if k == 0 {
+        *out = [*init; R];
+        return;
+    }
+    // SAFETY: ARMv7 NEON is enabled; pointers stay inside the asserted slices.
+    unsafe {
+        if R == 2 {
+            core::arch::asm!(
+                "vld1.32 {{d0, d1, d2, d3}}, [{ip}]!",
+                "vld1.32 {{d4, d5, d6, d7}}, [{ip}]",
+                "vmov q4, q0",
+                "vmov q5, q1",
+                "vmov q6, q2",
+                "vmov q7, q3",
+                "2:",
+                "vld1.32 {{d16, d17, d18, d19}}, [{bp}]!",
+                "vld1.32 {{d20, d21, d22, d23}}, [{bp}]!",
+                "vld1.32 {{d24[], d25[]}}, [{ap0}]!",
+                "vld1.32 {{d26[], d27[]}}, [{ap1}]!",
+                "vmla.f32 q0, q8, q12",
+                "vmla.f32 q1, q9, q12",
+                "vmla.f32 q2, q10, q12",
+                "vmla.f32 q3, q11, q12",
+                "vmla.f32 q4, q8, q13",
+                "vmla.f32 q5, q9, q13",
+                "vmla.f32 q6, q10, q13",
+                "vmla.f32 q7, q11, q13",
+                "subs {rem}, {rem}, #1",
+                "bne 2b",
+                "vst1.32 {{d0, d1, d2, d3}}, [{op0}]!",
+                "vst1.32 {{d4, d5, d6, d7}}, [{op0}]",
+                "vst1.32 {{d8, d9, d10, d11}}, [{op1}]!",
+                "vst1.32 {{d12, d13, d14, d15}}, [{op1}]",
+                ip = inout(reg) init.as_ptr() => _,
+                bp = inout(reg) panel.as_ptr() => _,
+                ap0 = inout(reg) a.as_ptr() => _,
+                ap1 = inout(reg) a.as_ptr().add(k) => _,
+                op0 = inout(reg) out[0].as_mut_ptr() => _,
+                op1 = inout(reg) out[1].as_mut_ptr() => _,
+                rem = inout(reg) k => _,
+                out("q0") _, out("q1") _, out("q2") _, out("q3") _,
+                out("q4") _, out("q5") _, out("q6") _, out("q7") _,
+                out("q8") _, out("q9") _, out("q10") _, out("q11") _,
+                out("q12") _, out("q13") _,
+                options(nostack),
+            );
+        } else {
+            core::arch::asm!(
+                "vld1.32 {{d0, d1, d2, d3}}, [{ip}]!",
+                "vld1.32 {{d4, d5, d6, d7}}, [{ip}]",
+                "2:",
+                "vld1.32 {{d16, d17, d18, d19}}, [{bp}]!",
+                "vld1.32 {{d20, d21, d22, d23}}, [{bp}]!",
+                "vld1.32 {{d24[], d25[]}}, [{ap0}]!",
+                "vmla.f32 q0, q8, q12",
+                "vmla.f32 q1, q9, q12",
+                "vmla.f32 q2, q10, q12",
+                "vmla.f32 q3, q11, q12",
+                "subs {rem}, {rem}, #1",
+                "bne 2b",
+                "vst1.32 {{d0, d1, d2, d3}}, [{op0}]!",
+                "vst1.32 {{d4, d5, d6, d7}}, [{op0}]",
+                ip = inout(reg) init.as_ptr() => _,
+                bp = inout(reg) panel.as_ptr() => _,
+                ap0 = inout(reg) a.as_ptr() => _,
+                op0 = inout(reg) out[0].as_mut_ptr() => _,
+                rem = inout(reg) k => _,
+                out("q0") _, out("q1") _, out("q2") _, out("q3") _,
+                out("q8") _, out("q9") _, out("q10") _, out("q11") _,
+                out("q12") _,
+                options(nostack),
+            );
+        }
+    }
 }
 
 /// NEON version: R x 16 accumulators in q registers, fused multiply-add (fmla by element).
@@ -266,7 +349,7 @@ pub fn ln(x: f32) -> f32 {
 #[allow(unsafe_code, clippy::approx_constant)]
 pub fn swoosh4(x: &mut [f32], shift: f32, c: f32) {
     use core::arch::aarch64::*;
-    assert!(x.len().is_multiple_of(4));
+    assert!(x.len() % 4 == 0);
     // SAFETY: NEON is mandatory on aarch64; every access is a whole 4-value chunk of x.
     unsafe {
         let f = |v: f32| vdupq_n_f32(v);
@@ -446,7 +529,23 @@ pub fn path() -> Path {
         P.store(p as u8 + 1, Ordering::Relaxed);
         p
     }
-    #[cfg(not(any(target_arch = "aarch64", all(target_arch = "wasm32", target_feature = "simd128"))))]
+    #[cfg(all(target_arch = "arm", any(target_os = "android", target_os = "linux"), feature = "std"))]
+    {
+        static P: std::sync::OnceLock<Path> = std::sync::OnceLock::new();
+        *P.get_or_init(|| {
+            if std::env::var("INT8_DOT").is_ok_and(|v| v == "0") {
+                return Path::F32;
+            }
+            match std::env::var("TINYASR_KERNEL").as_deref() {
+                Ok("f32") => Path::F32,
+                Ok("scalar") => Path::Scalar,
+                _ => Path::Neon,
+            }
+        })
+    }
+    #[cfg(all(target_arch = "arm", any(target_os = "android", target_os = "linux"), not(feature = "std")))]
+    return Path::Neon;
+    #[cfg(not(any(target_arch = "aarch64", all(target_arch = "arm", any(target_os = "android", target_os = "linux")), all(target_arch = "wasm32", target_feature = "simd128"))))]
     {
         // the integer arithmetic of the ARM kernels: x86-64 with AVX by default (its own kernels, the same results),
         // TINYASR_INT8=scalar (portable); TINYASR_INT8=0 or no AVX: f32
@@ -577,7 +676,7 @@ impl Quant {
 
     /// `lay`: the layout of the path that will multiply it.
     fn with_layout(n: usize, k: usize, group: usize, int4: bool, lay: Lay, code: impl Fn(usize, usize) -> i8, scale: impl Fn(usize, usize) -> f32) -> Quant {
-        assert!(n > 0 && group > 0 && group.is_multiple_of(16) && k.is_multiple_of(group));
+        assert!(n > 0 && group > 0 && group % 16 == 0 && k % group == 0);
         let wd = lay.width();
         let pb = k * wd / if int4 { 2 } else { 1 };
         let ng = k / group;
@@ -644,7 +743,7 @@ impl Quant {
     /// `gemm` of m rows; `wide`: they are the m / 2 rows of `a` as (hi, lo) pairs of int8 rows (`gemm_wide`).
     fn gemm_as(&self, a: &[f32], m: usize, bias: Option<&[f32]>, wide: bool) -> Vec<f32> {
         let per = if wide { 2 } else { 1 }; // rows of the product per row of `a`
-        assert!(m.is_multiple_of(per) && a.len() >= m / per * self.k);
+        assert!(m % per == 0 && a.len() >= m / per * self.k);
         let a = &a[..m / per * self.k];
         let path = path();
         assert!(!wide || !matches!(path, Path::F32 | Path::X86), "16-bit activations: integer kernels only");
@@ -819,7 +918,7 @@ impl Quant {
                 let (op, st) = if direct { (out[o0..].as_mut_ptr(), stride) } else { (part.as_mut_ptr(), 8) };
                 assert!(!direct || pairs == 0 || o0 + (rows - 1) * stride + 8 <= out.len());
                 assert!(act.q.len() >= pairs * 2 * k && act.s.len() >= pairs * ng * 4 && w.len() >= k * if self.int4 { 4 } else { 8 } && sw.len() >= ng * 8);
-                assert!(g.is_multiple_of(16) && k.is_multiple_of(g));
+                assert!(g % 16 == 0 && k % g == 0);
                 // SAFETY: the path was picked for this CPU's features (`path`); `pairs` row pairs of 2k codes and of
                 // ng x 4 scales in act, the panel's weights and scales, 8 bias values and 2 * pairs rows of 8 outputs
                 // `st` apart from op (asserted).
@@ -935,7 +1034,7 @@ impl Quant {
         let (n, k, g) = (self.n, self.k, self.group);
         let ng = k / g;
         let pb = self.panel_bytes();
-        assert!(q.len() >= rows * k && sa.len() >= rows * ng && g.is_multiple_of(16));
+        assert!(q.len() >= rows * k && sa.len() >= rows * ng && g % 16 == 0);
         for jp in jp0..jp1 {
             let w = &self.w[jp * pb..(jp + 1) * pb];
             let sw = &self.s[jp * ng * 8..(jp + 1) * ng * 8];
@@ -950,7 +1049,7 @@ impl Quant {
                 let mut part = if cols < 8 { vec![0f32; rows * 8] } else { Vec::new() };
                 let (op, st) = if cols < 8 { (part.as_mut_ptr(), 8) } else { (out[j0 - c0..].as_mut_ptr(), stride) };
                 assert!(cols < 8 || rows == 0 || (rows - 1) * stride + j0 - c0 + 8 <= out.len());
-                assert!(w.len() >= k * if self.int4 { 4 } else { 8 } && sw.len() >= ng * 8 && k.is_multiple_of(g));
+                assert!(w.len() >= k * if self.int4 { 4 } else { 8 } && sw.len() >= ng * 8 && k % g == 0);
                 // SAFETY: the `sdot` layout is built only on the dotprod path (`Quant::new`); `rows` rows of k codes in
                 // q and of ng scales in sa (asserted above the loop), the panel's weights and scales, 8 bias values and
                 // rows of 8 outputs `st` apart from op (asserted here).
@@ -992,7 +1091,7 @@ impl Quant {
 fn tile4(rr: usize, int4: bool, a: &[i8], sa: &[f32], w: &[u8], sw: &[f32], k: usize, g: usize, t: &mut [[f32; 8]; 4]) {
     let ng = k / g;
     assert!((1..=4).contains(&rr) && a.len() >= rr * k && sa.len() >= rr * ng);
-    assert!(w.len() >= k * if int4 { 4 } else { 8 } && sw.len() >= ng * 8 && g.is_multiple_of(16) && k.is_multiple_of(g));
+    assert!(w.len() >= k * if int4 { 4 } else { 8 } && sw.len() >= ng * 8 && g % 16 == 0 && k % g == 0);
     for r in 0..rr {
         for o in 0..8 {
             let mut f = 0f32;
@@ -1192,7 +1291,7 @@ fn quant8(x: &[f32], inv: f32, out: &mut [i8]) {
 fn tile(path: Path, rp: usize, int4: bool, a: &[i8], sa: &[f32], w: &[u8], sw: &[f32], k: usize, g: usize, t: &mut [[[f32; 4]; 4]; RPMAX]) {
     let ng = k / g;
     assert!((1..=RPMAX).contains(&rp) && (rp <= 2 || path == Path::Mmla) && a.len() >= rp * 2 * k && sa.len() >= rp * ng * 4);
-    assert!(w.len() >= k * if int4 { 4 } else { 8 } && sw.len() >= ng * 8 && g.is_multiple_of(16) && k.is_multiple_of(g));
+    assert!(w.len() >= k * if int4 { 4 } else { 8 } && sw.len() >= ng * 8 && g % 16 == 0 && k % g == 0);
     match path {
         #[cfg(target_arch = "aarch64")]
         Path::Mmla | Path::Neon => {
@@ -1223,6 +1322,19 @@ fn tile(path: Path, rp: usize, int4: bool, a: &[i8], sa: &[f32], w: &[u8], sw: &
                 }
             }
         }
+        #[cfg(all(target_arch = "arm", any(target_os = "android", target_os = "linux")))]
+        Path::Neon => {
+            #[allow(unsafe_code)]
+            // SAFETY: as above; ARMv7 NEON is enabled.
+            unsafe {
+                match (rp, int4) {
+                    (2, true) => neon_arm::plain::<2, true>(a.as_ptr(), sa.as_ptr(), w.as_ptr(), sw.as_ptr(), k, g, t),
+                    (2, false) => neon_arm::plain::<2, false>(a.as_ptr(), sa.as_ptr(), w.as_ptr(), sw.as_ptr(), k, g, t),
+                    (_, true) => neon_arm::plain::<1, true>(a.as_ptr(), sa.as_ptr(), w.as_ptr(), sw.as_ptr(), k, g, t),
+                    (_, false) => neon_arm::plain::<1, false>(a.as_ptr(), sa.as_ptr(), w.as_ptr(), sw.as_ptr(), k, g, t),
+                }
+            }
+        }
         #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
         Path::Wasm => {
             #[allow(unsafe_code)]
@@ -1248,7 +1360,7 @@ fn tile_scalar(rp: usize, int4: bool, a: &[i8], sa: &[f32], w: &[u8], sw: &[f32]
         let base = (o / 2) * 16 + (o % 2) * 8 + kk % 8;
         if int4 {
             let b = w[base + (kk / 16) * 64];
-            (if (kk / 8).is_multiple_of(2) { b << 4 } else { b & 0xf0 }) as i8 as i32
+            (if (kk / 8) % 2 == 0 { b << 4 } else { b & 0xf0 }) as i8 as i32
         } else {
             w[base + (kk / 8) * 64] as i8 as i32
         }
@@ -1549,6 +1661,277 @@ mod neon {
     }
 }
 
+#[cfg(all(target_arch = "arm", any(target_os = "android", target_os = "linux")))]
+#[allow(unsafe_code, clippy::needless_range_loop)]
+mod neon_arm {
+    /// ARMv7 NEON: same widening multiply-accumulate as aarch64 `neon::plain` (vmull.s8 + vmlal.s8 + vpadal.s16),
+    /// one output pair at a time so RP <= 2 row pairs hold at most 8 int32x4 accumulators in the 16 q registers.
+    #[inline(never)]
+    pub unsafe fn plain<const RP: usize, const INT4: bool>(a: *const i8, sa: *const f32, w: *const u8, sw: *const f32, k: usize, g: usize, t: &mut [[[f32; 4]; 4]; super::RPMAX]) {
+        const { assert!(RP == 1 || RP == 2) };
+        let ng = k / g;
+        let steps = g / 16;
+        // SAFETY: as `neon::plain`; ARMv7 NEON is enabled.
+        unsafe {
+            let mut accf = [[[0f32; 4]; 4]; RP];
+            for pp in 0..4 {
+                for c in 0..ng {
+                    let mut sums = [[0i32; 4]; RP];
+                    let wp0 = w.add(c * g * if INT4 { 4 } else { 8 } + 16 * pp);
+                    let ap0_init = a.add(c * g * 2);
+                    let stride_w: usize = 64;
+                    if RP == 2 {
+                        let s0 = sums[0].as_mut_ptr();
+                        let s1 = sums[1].as_mut_ptr();
+                        if INT4 {
+                            core::arch::asm!(
+                                "vmov.i32 q0, #0",
+                                "vmov.i32 q1, #0",
+                                "vmov.i32 q2, #0",
+                                "vmov.i32 q3, #0",
+                                "vmov.i32 q4, #0",
+                                "vmov.i32 q5, #0",
+                                "vmov.i32 q6, #0",
+                                "vmov.i32 q7, #0",
+                                "vmov.i8 q12, #0xf0",
+                                "2:",
+                                "pld [{wp}, #128]",
+                                "vld1.8 {{d18, d19}}, [{wp}], {sw}",
+                                "vld1.8 {{d20, d21, d22, d23}}, [{ap0}]!",
+                                "vshl.i8 q8, q9, #4",
+                                "vand q9, q9, q12",
+                                "vmull.s8 q13, d20, d16",
+                                "vmull.s8 q14, d20, d17",
+                                "vmull.s8 q15, d21, d16",
+                                "vmlal.s8 q13, d22, d18",
+                                "vmlal.s8 q14, d22, d19",
+                                "vmlal.s8 q15, d23, d18",
+                                "vpadal.s16 q0, q13",
+                                "vmull.s8 q13, d21, d17",
+                                "vpadal.s16 q1, q14",
+                                "vmlal.s8 q13, d23, d19",
+                                "vpadal.s16 q2, q15",
+                                "vld1.8 {{d20, d21, d22, d23}}, [{ap1}]!",
+                                "vpadal.s16 q3, q13",
+                                "vmull.s8 q13, d20, d16",
+                                "vmull.s8 q14, d20, d17",
+                                "vmull.s8 q15, d21, d16",
+                                "vmlal.s8 q13, d22, d18",
+                                "vmlal.s8 q14, d22, d19",
+                                "vmlal.s8 q15, d23, d18",
+                                "vpadal.s16 q4, q13",
+                                "vmull.s8 q13, d21, d17",
+                                "vpadal.s16 q5, q14",
+                                "vmlal.s8 q13, d23, d19",
+                                "vpadal.s16 q6, q15",
+                                "subs {rem}, {rem}, #1",
+                                "vpadal.s16 q7, q13",
+                                "bne 2b",
+                                "vpadd.i32 d0, d0, d1",
+                                "vpadd.i32 d2, d2, d3",
+                                "vpadd.i32 d0, d0, d2",
+                                "vpadd.i32 d4, d4, d5",
+                                "vpadd.i32 d6, d6, d7",
+                                "vpadd.i32 d1, d4, d6",
+                                "vst1.32 {{d0, d1}}, [{s0}]",
+                                "vpadd.i32 d8, d8, d9",
+                                "vpadd.i32 d10, d10, d11",
+                                "vpadd.i32 d8, d8, d10",
+                                "vpadd.i32 d12, d12, d13",
+                                "vpadd.i32 d14, d14, d15",
+                                "vpadd.i32 d9, d12, d14",
+                                "vst1.32 {{d8, d9}}, [{s1}]",
+                                wp = inout(reg) wp0 => _,
+                                sw = in(reg) stride_w,
+                                ap0 = inout(reg) ap0_init => _,
+                                ap1 = inout(reg) ap0_init.add(2 * k) => _,
+                                rem = inout(reg) steps => _,
+                                s0 = in(reg) s0,
+                                s1 = in(reg) s1,
+                                out("q0") _, out("q1") _, out("q2") _, out("q3") _,
+                                out("q4") _, out("q5") _, out("q6") _, out("q7") _,
+                                out("q8") _, out("q9") _, out("q10") _, out("q11") _,
+                                out("q12") _, out("q13") _, out("q14") _, out("q15") _,
+                                options(nostack),
+                            );
+                        } else {
+                            core::arch::asm!(
+                                "vmov.i32 q0, #0",
+                                "vmov.i32 q1, #0",
+                                "vmov.i32 q2, #0",
+                                "vmov.i32 q3, #0",
+                                "vmov.i32 q4, #0",
+                                "vmov.i32 q5, #0",
+                                "vmov.i32 q6, #0",
+                                "vmov.i32 q7, #0",
+                                "2:",
+                                "pld [{wp}, #128]",
+                                "vld1.8 {{d16, d17}}, [{wp}], {sw}",
+                                "vld1.8 {{d18, d19}}, [{wp}], {sw}",
+                                "vld1.8 {{d20, d21, d22, d23}}, [{ap0}]!",
+                                "vmull.s8 q13, d20, d16",
+                                "vmull.s8 q14, d20, d17",
+                                "vmull.s8 q15, d21, d16",
+                                "vmlal.s8 q13, d22, d18",
+                                "vmlal.s8 q14, d22, d19",
+                                "vmlal.s8 q15, d23, d18",
+                                "vpadal.s16 q0, q13",
+                                "vmull.s8 q13, d21, d17",
+                                "vpadal.s16 q1, q14",
+                                "vmlal.s8 q13, d23, d19",
+                                "vpadal.s16 q2, q15",
+                                "vld1.8 {{d20, d21, d22, d23}}, [{ap1}]!",
+                                "vpadal.s16 q3, q13",
+                                "vmull.s8 q13, d20, d16",
+                                "vmull.s8 q14, d20, d17",
+                                "vmull.s8 q15, d21, d16",
+                                "vmlal.s8 q13, d22, d18",
+                                "vmlal.s8 q14, d22, d19",
+                                "vmlal.s8 q15, d23, d18",
+                                "vpadal.s16 q4, q13",
+                                "vmull.s8 q13, d21, d17",
+                                "vpadal.s16 q5, q14",
+                                "vmlal.s8 q13, d23, d19",
+                                "vpadal.s16 q6, q15",
+                                "subs {rem}, {rem}, #1",
+                                "vpadal.s16 q7, q13",
+                                "bne 2b",
+                                "vpadd.i32 d0, d0, d1",
+                                "vpadd.i32 d2, d2, d3",
+                                "vpadd.i32 d0, d0, d2",
+                                "vpadd.i32 d4, d4, d5",
+                                "vpadd.i32 d6, d6, d7",
+                                "vpadd.i32 d1, d4, d6",
+                                "vst1.32 {{d0, d1}}, [{s0}]",
+                                "vpadd.i32 d8, d8, d9",
+                                "vpadd.i32 d10, d10, d11",
+                                "vpadd.i32 d8, d8, d10",
+                                "vpadd.i32 d12, d12, d13",
+                                "vpadd.i32 d14, d14, d15",
+                                "vpadd.i32 d9, d12, d14",
+                                "vst1.32 {{d8, d9}}, [{s1}]",
+                                wp = inout(reg) wp0 => _,
+                                sw = in(reg) stride_w,
+                                ap0 = inout(reg) ap0_init => _,
+                                ap1 = inout(reg) ap0_init.add(2 * k) => _,
+                                rem = inout(reg) steps => _,
+                                s0 = in(reg) s0,
+                                s1 = in(reg) s1,
+                                out("q0") _, out("q1") _, out("q2") _, out("q3") _,
+                                out("q4") _, out("q5") _, out("q6") _, out("q7") _,
+                                out("q8") _, out("q9") _, out("q10") _, out("q11") _,
+                                out("q13") _, out("q14") _, out("q15") _,
+                                options(nostack),
+                            );
+                        }
+                    } else {
+                        let s0 = sums[0].as_mut_ptr();
+                        if INT4 {
+                            core::arch::asm!(
+                                "vmov.i32 q0, #0",
+                                "vmov.i32 q1, #0",
+                                "vmov.i32 q2, #0",
+                                "vmov.i32 q3, #0",
+                                "vmov.i8 q12, #0xf0",
+                                "2:",
+                                "pld [{wp}, #128]",
+                                "vld1.8 {{d18, d19}}, [{wp}], {sw}",
+                                "vld1.8 {{d20, d21, d22, d23}}, [{ap0}]!",
+                                "vshl.i8 q8, q9, #4",
+                                "vand q9, q9, q12",
+                                "vmull.s8 q13, d20, d16",
+                                "vmull.s8 q14, d20, d17",
+                                "vmull.s8 q15, d21, d16",
+                                "vmlal.s8 q13, d22, d18",
+                                "vmlal.s8 q14, d22, d19",
+                                "vmlal.s8 q15, d23, d18",
+                                "vpadal.s16 q0, q13",
+                                "vmull.s8 q13, d21, d17",
+                                "vpadal.s16 q1, q14",
+                                "vmlal.s8 q13, d23, d19",
+                                "vpadal.s16 q2, q15",
+                                "subs {rem}, {rem}, #1",
+                                "vpadal.s16 q3, q13",
+                                "bne 2b",
+                                "vpadd.i32 d0, d0, d1",
+                                "vpadd.i32 d2, d2, d3",
+                                "vpadd.i32 d0, d0, d2",
+                                "vpadd.i32 d4, d4, d5",
+                                "vpadd.i32 d6, d6, d7",
+                                "vpadd.i32 d1, d4, d6",
+                                "vst1.32 {{d0, d1}}, [{s0}]",
+                                wp = inout(reg) wp0 => _,
+                                sw = in(reg) stride_w,
+                                ap0 = inout(reg) ap0_init => _,
+                                rem = inout(reg) steps => _,
+                                s0 = in(reg) s0,
+                                out("q0") _, out("q1") _, out("q2") _, out("q3") _,
+                                out("q8") _, out("q9") _, out("q10") _, out("q11") _,
+                                out("q12") _, out("q13") _, out("q14") _, out("q15") _,
+                                options(nostack),
+                            );
+                        } else {
+                            core::arch::asm!(
+                                "vmov.i32 q0, #0",
+                                "vmov.i32 q1, #0",
+                                "vmov.i32 q2, #0",
+                                "vmov.i32 q3, #0",
+                                "2:",
+                                "pld [{wp}, #128]",
+                                "vld1.8 {{d16, d17}}, [{wp}], {sw}",
+                                "vld1.8 {{d18, d19}}, [{wp}], {sw}",
+                                "vld1.8 {{d20, d21, d22, d23}}, [{ap0}]!",
+                                "vmull.s8 q13, d20, d16",
+                                "vmull.s8 q14, d20, d17",
+                                "vmull.s8 q15, d21, d16",
+                                "vmlal.s8 q13, d22, d18",
+                                "vmlal.s8 q14, d22, d19",
+                                "vmlal.s8 q15, d23, d18",
+                                "vpadal.s16 q0, q13",
+                                "vmull.s8 q13, d21, d17",
+                                "vpadal.s16 q1, q14",
+                                "vmlal.s8 q13, d23, d19",
+                                "vpadal.s16 q2, q15",
+                                "subs {rem}, {rem}, #1",
+                                "vpadal.s16 q3, q13",
+                                "bne 2b",
+                                "vpadd.i32 d0, d0, d1",
+                                "vpadd.i32 d2, d2, d3",
+                                "vpadd.i32 d0, d0, d2",
+                                "vpadd.i32 d4, d4, d5",
+                                "vpadd.i32 d6, d6, d7",
+                                "vpadd.i32 d1, d4, d6",
+                                "vst1.32 {{d0, d1}}, [{s0}]",
+                                wp = inout(reg) wp0 => _,
+                                sw = in(reg) stride_w,
+                                ap0 = inout(reg) ap0_init => _,
+                                rem = inout(reg) steps => _,
+                                s0 = in(reg) s0,
+                                out("q0") _, out("q1") _, out("q2") _, out("q3") _,
+                                out("q8") _, out("q9") _, out("q10") _, out("q11") _,
+                                out("q13") _, out("q14") _, out("q15") _,
+                                options(nostack),
+                            );
+                        }
+                    }
+                    let sw0 = *sw.add(c * 8 + 2 * pp);
+                    let sw1 = *sw.add(c * 8 + 2 * pp + 1);
+                    for r in 0..RP {
+                        let sap = sa.add((r * ng + c) * 4);
+                        accf[r][pp][0] += sums[r][0] as f32 * (*sap * sw0);
+                        accf[r][pp][1] += sums[r][1] as f32 * (*sap.add(1) * sw1);
+                        accf[r][pp][2] += sums[r][2] as f32 * (*sap.add(2) * sw0);
+                        accf[r][pp][3] += sums[r][3] as f32 * (*sap.add(3) * sw1);
+                    }
+                }
+            }
+            for r in 0..RP {
+                t[r] = accf[r];
+            }
+        }
+    }
+}
+
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[allow(unsafe_code, clippy::needless_range_loop)]
 mod wasm {
@@ -1789,7 +2172,9 @@ impl QuantF {
     /// (`Quant::gemm_wide`: within ~1e-4 of the f32 product relative to the row's largest term, 3-7x faster) and the
     /// weights are stored for it alone.
     pub fn new(n: usize, k: usize, code: impl Fn(usize, usize) -> i8, scale: impl Fn(usize) -> f32) -> QuantF {
-        let int = cfg!(target_arch = "aarch64") && matches!(path(), Path::Neon | Path::Dot | Path::Mmla) && k.is_multiple_of(16);
+        let int = (cfg!(target_arch = "aarch64") || cfg!(all(target_arch = "arm", any(target_os = "android", target_os = "linux"))))
+            && matches!(path(), Path::Neon | Path::Dot | Path::Mmla)
+            && k % 16 == 0;
         QuantF::new_as(n, k, int, code, scale)
     }
 
@@ -2123,7 +2508,7 @@ impl ActX {
     fn new(a: &[f32], m: usize, k: usize, g: usize) -> ActX {
         let ng = k / g;
         let (mut q, mut s, mut sum) = (vec![0i8; m * k], vec![0f32; m * ng], vec![0i32; m * ng]);
-        if g.is_multiple_of(16) && x86() >= X86::Avx {
+        if g % 16 == 0 && x86() >= X86::Avx {
             assert!(a.len() >= m * k);
             #[allow(unsafe_code)]
             // SAFETY: a holds m rows of k, q m x k, s and sum m x ng (just made); the level was detected on this CPU.
@@ -2319,7 +2704,7 @@ mod x86 {
                 let k0 = b * ks;
                 let sc = _mm256_loadu_ps(s.add(k0 / g * 8));
                 let t = transpose(w.add(b * 64));
-                let byte = |i: usize| if i.is_multiple_of(2) { t[i / 2] } else { _mm_unpackhi_epi64(t[i / 2], t[i / 2]) };
+                let byte = |i: usize| if i % 2 == 0 { t[i / 2] } else { _mm_unpackhi_epi64(t[i / 2], t[i / 2]) };
                 let wv = |v: __m128i| _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(v)), sc);
                 for h in 0..if INT4 { 2 } else { 1 } {
                     for i in 0..8 {
@@ -2352,7 +2737,7 @@ mod x86 {
                 let sc = _mm512_insertf32x8::<1>(_mm512_castps256_ps512(_mm256_loadu_ps(s0.add(k0 / g * 8))), _mm256_loadu_ps(s1.add(k0 / g * 8)));
                 let (t0, t1) = (transpose(w0.add(b * 64)), transpose(w1.add(b * 64)));
                 // byte i of outputs 0..8 (low half), 8..16 (high half)
-                let byte = |i: usize| if i.is_multiple_of(2) { _mm_unpacklo_epi64(t0[i / 2], t1[i / 2]) } else { _mm_unpackhi_epi64(t0[i / 2], t1[i / 2]) };
+                let byte = |i: usize| if i % 2 == 0 { _mm_unpacklo_epi64(t0[i / 2], t1[i / 2]) } else { _mm_unpackhi_epi64(t0[i / 2], t1[i / 2]) };
                 let wv = |v: __m128i| _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(v)), sc);
                 for h in 0..if INT4 { 2 } else { 1 } {
                     for i in 0..8 {
@@ -2409,7 +2794,7 @@ mod x86 {
         let (k, g, ng, pb) = (q.k, q.group, q.k / q.group, q.panel_bytes());
         let np = q.n.div_ceil(8);
         let pairs = (jp1 - jp0).div_ceil(2);
-        assert!(jp0.is_multiple_of(2) && jp1 <= np && a.len() >= m * k && init.len() >= jp0 * 8 + pairs * 16 && q.w.len() >= jp1 * pb && q.s.len() >= jp1 * ng * 8);
+        assert!(jp0 % 2 == 0 && jp1 <= np && a.len() >= m * k && init.len() >= jp0 * 8 + pairs * 16 && q.w.len() >= jp1 * pb && q.s.len() >= jp1 * ng * 8);
         assert!(m == 0 || o.len() >= (m - 1) * stride + pairs * 16);
         let zero = vec![0f32; ng * 8];
         for pp in 0..pairs {
@@ -2500,7 +2885,7 @@ mod x86 {
     #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,avx2,fma")]
     pub unsafe fn act_avx512(a: &[f32], m: usize, k: usize, g: usize, q: &mut [i8], s: &mut [f32], sum: &mut [i32]) {
         let ng = k / g;
-        assert!(g.is_multiple_of(16) && a.len() >= m * k && q.len() >= m * k && s.len() >= m * ng && sum.len() >= m * ng);
+        assert!(g % 16 == 0 && a.len() >= m * k && q.len() >= m * k && s.len() >= m * ng && sum.len() >= m * ng);
         // SAFETY: every access is inside the m x k (q, a) and m x ng (s, sum) asserted above.
         unsafe {
             let (ap, qp) = (a.as_ptr(), q.as_mut_ptr());
@@ -2533,7 +2918,7 @@ mod x86 {
     #[target_feature(enable = "avx")]
     pub unsafe fn act_avx(a: &[f32], m: usize, k: usize, g: usize, q: &mut [i8], s: &mut [f32], sum: &mut [i32]) {
         let ng = k / g;
-        assert!(g.is_multiple_of(16) && a.len() >= m * k && q.len() >= m * k && s.len() >= m * ng && sum.len() >= m * ng);
+        assert!(g % 16 == 0 && a.len() >= m * k && q.len() >= m * k && s.len() >= m * ng && sum.len() >= m * ng);
         // SAFETY: as `act_avx512`.
         unsafe {
             let (ap, qp) = (a.as_ptr(), q.as_mut_ptr());
@@ -3136,6 +3521,8 @@ mod tests {
                     paths.push(Path::Mmla);
                 }
             }
+            #[cfg(all(target_arch = "arm", any(target_os = "android", target_os = "linux")))]
+            paths.push(Path::Neon);
             let mut first: Option<Vec<f32>> = None;
             for &path in &paths {
                 let act = pack_act(&a, m, k, g);
@@ -3385,7 +3772,7 @@ mod tests {
     }
 
     /// 16-bit activations on the integer kernels against the f32 product of the same int8 weights.
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", all(target_arch = "arm", any(target_os = "android", target_os = "linux"))))]
     #[test]
     fn quantf_wide_matches_f32() {
         if path() == Path::F32 {

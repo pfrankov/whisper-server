@@ -134,9 +134,9 @@ final class ModelManager: @unchecked Sendable {
     /// Public accessor to the directory where Whisper model files are cached.
     var modelsDirectoryURL: URL? { modelsDirectory }
     private var userModelsDirectory: URL?
-    private var currentDownloadTasks: [URLSessionDownloadTask] = []
-    private var urlSession: URLSession!
-    private var progressObservation: NSKeyValueObservation?
+    private let turbo: ModelAsset
+    private let downloadWeights: ModelAsset.Download?
+    private static let turboID = "large-v3-turbo-q5_0"
     private var suppressAutoPrepare: Bool = false
     private var whisperPreparationTask: Task<Void, Never>?
     private var fluidPreparationTask: Task<Void, Never>?
@@ -146,14 +146,16 @@ final class ModelManager: @unchecked Sendable {
     private let prepareFluidModel: (FluidTranscriptionService.ModelDescriptor) async throws -> Void
 
     init(
+        modelsDirectory: URL? = nil,
+        turbo: ModelAsset = .whisperTurbo,
+        downloadWeights: ModelAsset.Download? = nil,
         prepareFluidModel: @escaping (FluidTranscriptionService.ModelDescriptor) async throws -> Void = ModelManager.prepareFluidModel
     ) {
         self.prepareFluidModel = prepareFluidModel
+        self.turbo = turbo
+        self.downloadWeights = downloadWeights
         suppressAutoPrepare = true
-        let configuration = URLSessionConfiguration.default
-        self.urlSession = URLSession(configuration: configuration, delegate: nil, delegateQueue: OperationQueue())
-
-        setupModelsDirectory()
+        setupModelsDirectory(modelsDirectory)
         loadModelDefinitions()
         selectedModelID = UserDefaults.standard.string(forKey: "selectedModelID") ?? availableModels.first?.id
         if let fluidID = UserDefaults.standard.string(forKey: "selectedFluidModelID"),
@@ -201,11 +203,6 @@ final class ModelManager: @unchecked Sendable {
 #if DEBUG
     /// Removes all cached data and resets model selections to their defaults (debug builds only).
     func resetAllData() throws {
-        // Cancel any active downloads
-        currentDownloadTasks.forEach { $0.cancel() }
-        currentDownloadTasks.removeAll()
-        progressObservation?.invalidate()
-        progressObservation = nil
         whisperPreparationTask?.cancel()
         whisperPreparationTask = nil
         fluidPreparationTask?.cancel()
@@ -268,14 +265,14 @@ final class ModelManager: @unchecked Sendable {
 
     // MARK: - Private Setup & Loading
 
-    private func setupModelsDirectory() {
+    private func setupModelsDirectory(_ directory: URL? = nil) {
         guard let appSupportURL = fileManager.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
             currentStatus = "Error: Cannot access Application Support"
             return
         }
         // Use Bundle Identifier to create a unique subdirectory
         let bundleID = Bundle.main.bundleIdentifier ?? "WhisperServer"
-        modelsDirectory = appSupportURL.appendingPathComponent(bundleID).appendingPathComponent("Models")
+        modelsDirectory = directory ?? appSupportURL.appendingPathComponent(bundleID).appendingPathComponent("Models")
 
         guard let modelsDirectory = modelsDirectory else { return }
 
@@ -477,17 +474,7 @@ final class ModelManager: @unchecked Sendable {
         }
 
         let model = availableModels[index]
-        let otherModels = availableModels.enumerated().filter { $0.offset != index }.map { $0.element }
-
         let removedModelWasSelected = (selectedModelID == model.id)
-
-        let isShared: (ModelFile) -> Bool = { file in
-            otherModels.contains { other in
-                other.files.contains { candidate in
-                    candidate.filename == file.filename && candidate.type == file.type
-                }
-            }
-        }
 
         let removeIfExists: (URL) throws -> Void = { url in
             if self.fileManager.fileExists(atPath: url.path) {
@@ -505,15 +492,6 @@ final class ModelManager: @unchecked Sendable {
             if fileInfo.type == "zip" {
                 let unzippedName = (fileInfo.filename as NSString).deletingPathExtension
                 try removeIfExists(userDir.appendingPathComponent(unzippedName))
-            }
-
-            guard let modelsDir = modelsDirectory, !isShared(fileInfo) else { continue }
-
-            try removeIfExists(modelsDir.appendingPathComponent(fileInfo.filename))
-
-            if fileInfo.type == "zip" {
-                let unzippedName = (fileInfo.filename as NSString).deletingPathExtension
-                try removeIfExists(modelsDir.appendingPathComponent(unzippedName))
             }
         }
 
@@ -641,7 +619,7 @@ final class ModelManager: @unchecked Sendable {
         }
     }
 
-    // MARK: - Model Preparation (Checking & Downloading) - To be implemented
+    // MARK: - Model preparation
 
     private static func prepareFluidModel(_ descriptor: FluidTranscriptionService.ModelDescriptor) async throws {
         if let cohere = descriptor.cohereModel {
@@ -821,670 +799,179 @@ final class ModelManager: @unchecked Sendable {
         }
 
         try Task.checkCancellation()
-        let filesExist = checkModelFilesExist(model: model, directory: modelsDir)
-        try Task.checkCancellation()
-
-        if filesExist, let paths = getPaths(for: model, directory: modelsDir) {
-            await MainActor.run {
-                self.currentStatus = "Model '\(model.name)' is ready."
-                self.downloadProgress = nil
-                self.isModelReady = true
-                NotificationCenter.default.post(name: .modelIsReady, object: self)
-            }
+        if let paths = getPaths(for: model, directory: modelsDir) {
+            await markReady(model)
             return paths
         }
 
         await MainActor.run {
-            self.currentStatus = "Downloading model: \(model.name)..."
-            self.downloadProgress = 0.0
+            self.currentStatus = "Preparing \(model.name)..."
+            self.downloadProgress = 0
             self.isModelReady = false
         }
-        try Task.checkCancellation()
-
-        if OfflineQA.configuration != nil {
-            throw ModelPreparationError.modelVerificationFailed
-        }
         do {
-            try await downloadAndPrepareModel(model: model, directory: modelsDir)
+            let directory = try storage(for: model, in: modelsDir)
+            if model.id == Self.turboID {
+                try await prepareTurbo(in: directory, existingOnly: false)
+            }
+            for file in model.files {
+                try Task.checkCancellation()
+                if installed(file, in: directory) { continue }
+                guard OfflineQA.configuration == nil else { throw ModelPreparationError.modelVerificationFailed }
+                let destination = directory.appendingPathComponent(file.filename)
+                if file.url != "local" {
+                    guard let remote = URL(string: file.url), remote.scheme == "https" else {
+                        throw ModelPreparationError.modelVerificationFailed
+                    }
+                    try await downloadFile(from: remote, to: destination, modelID: model.id)
+                }
+                if file.type == "zip" {
+                    await MainActor.run {
+                        self.currentStatus = "Unzipping \(file.filename)..."
+                        self.downloadProgress = nil
+                    }
+                    try await unzipFile(at: destination, to: directory)
+                    guard installed(file, in: directory) else { throw ModelPreparationError.modelVerificationFailed }
+                    try fileManager.removeItem(at: destination)
+                }
+            }
+            try Task.checkCancellation()
+            guard let paths = getPaths(for: model, directory: directory) else {
+                throw ModelPreparationError.modelVerificationFailed
+            }
+            await markReady(model)
+            return paths
         } catch {
             await MainActor.run {
-                self.currentStatus = "Error downloading model: \(error.localizedDescription)"
+                guard self.selectedProvider == .whisper, self.selectedModelID == model.id else { return }
+                self.currentStatus = "Error preparing model: \(error.localizedDescription)"
                 self.downloadProgress = nil
                 self.isModelReady = false
                 NotificationCenter.default.post(name: .modelPreparationFailed, object: self)
             }
             throw error
         }
-        try Task.checkCancellation()
+    }
 
-        guard let preparedPaths = getPaths(for: model, directory: modelsDir) else {
-            await MainActor.run {
-                self.currentStatus = "Error: Model verification failed"
-                self.downloadProgress = nil
-                self.isModelReady = false
-                NotificationCenter.default.post(name: .modelPreparationFailed, object: self)
+    @MainActor private func markReady(_ model: Model) {
+        guard selectedProvider == .whisper, selectedModelID == model.id else { return }
+        currentStatus = "Model '\(model.name)' is ready."
+        downloadProgress = nil
+        isModelReady = true
+        NotificationCenter.default.post(name: .modelIsReady, object: self)
+    }
+
+    /// A launch check must never select an inactive model or install a missing one.
+    func refreshInstalledTurbo() async throws {
+        guard let directory = modelsDirectory,
+              fileManager.fileExists(atPath: directory.appendingPathComponent(turbo.filename).path) else { return }
+        try await prepareTurbo(in: directory, existingOnly: true)
+    }
+
+    private func prepareTurbo(in directory: URL, existingOnly: Bool) async throws {
+        let offline = OfflineQA.configuration != nil && downloadWeights == nil
+        _ = try await turbo.prepare(in: directory, offline: offline, existingOnly: existingOnly) { [self] remote, staging in
+            if let downloadWeights {
+                try await downloadWeights(remote, staging)
+            } else {
+                try await downloadFile(from: remote, to: staging, modelID: Self.turboID, limit: turbo.bytes)
             }
-            throw ModelPreparationError.modelVerificationFailed
         }
-
-        return preparedPaths
     }
 
     func localWhisperPaths(modelID: String) -> (binPath: URL, encoderDir: URL)? {
-        guard let model = availableModels.first(where: { $0.id == modelID }),
-              let directory = modelsDirectory,
-              checkModelFilesExist(model: model, directory: directory, reportMissing: false) else { return nil }
+        guard let model = availableModels.first(where: { $0.id == modelID }), let directory = modelsDirectory else {
+            return nil
+        }
         return getPaths(for: model, directory: directory)
     }
 
-    private func checkModelFilesExist(model: Model, directory: URL, reportMissing: Bool = true) -> Bool {
-        for fileInfo in model.files {
-            var isDirectory: ObjCBool = false
-
-            if fileInfo.type == "zip" {
-                let unzippedName = (fileInfo.filename as NSString).deletingPathExtension
-                let mainURL = directory.appendingPathComponent(unzippedName)
-                let userURL = userModelsDirectory?.appendingPathComponent(unzippedName)
-                let existsInMain = fileManager.fileExists(atPath: mainURL.path, isDirectory: &isDirectory) && isDirectory.boolValue
-                let existsInUser = (userURL != nil) && fileManager.fileExists(atPath: userURL!.path, isDirectory: &isDirectory) && isDirectory.boolValue
-                if !(existsInMain || existsInUser) {
-                    if reportMissing { print("Missing unzipped directory in main/user: \(mainURL.path) / \(userURL?.path ?? "nil")") }
-                    return false
-                }
-            } else if fileInfo.type == "mlmodelc" {
-                let mainURL = directory.appendingPathComponent(fileInfo.filename)
-                let userURL = userModelsDirectory?.appendingPathComponent(fileInfo.filename)
-                let existsInMain = fileManager.fileExists(atPath: mainURL.path, isDirectory: &isDirectory) && isDirectory.boolValue
-                let existsInUser = (userURL != nil) && fileManager.fileExists(atPath: userURL!.path, isDirectory: &isDirectory) && isDirectory.boolValue
-                if !(existsInMain || existsInUser) {
-                    if reportMissing { print("Missing Core ML bundle in main/user: \(mainURL.path) / \(userURL?.path ?? "nil")") }
-                    return false
-                }
-            } else { // For .bin and other regular files
-                let mainURL = directory.appendingPathComponent(fileInfo.filename)
-                var exists = fileManager.fileExists(atPath: mainURL.path, isDirectory: &isDirectory) && !isDirectory.boolValue
-                if !exists, let userDir = userModelsDirectory {
-                    let userURL = userDir.appendingPathComponent(fileInfo.filename)
-                    exists = fileManager.fileExists(atPath: userURL.path, isDirectory: &isDirectory) && !isDirectory.boolValue
-                }
-                if !exists {
-                    if reportMissing { print("Missing file in main/user: \(mainURL.path)") }
-                    return false
-                }
-            }
-        }
-        return true // All required files/directories exist
+    private func storage(for model: Model, in directory: URL) throws -> URL {
+        guard model.id.hasPrefix("user-") else { return directory }
+        guard let userModelsDirectory else { throw ModelPreparationError.modelsDirectoryUnavailable }
+        return userModelsDirectory
     }
 
-    // MARK: - Downloading Logic
-
-    private func downloadAndPrepareModel(model: Model, directory: URL) async throws {
-        // First, clean up any potentially corrupted files from previous attempts
-        try cleanupModelDirectory(model: model, directory: directory)
-        
-        var downloadedZipURLs: [URL] = []
-        var allFilesReady = true
-
-        // Step 1: Download all required files
-        for fileInfo in model.files {
-            let destinationURL = directory.appendingPathComponent(fileInfo.filename)
-            var needsDownload = true
-
-            // For locally imported models, skip network downloads entirely
-            if fileInfo.url == "local" || fileInfo.url.lowercased().hasPrefix("file://") {
-                needsDownload = false
-            }
-            
-            if needsDownload {
-                guard let url = URL(string: fileInfo.url) else {
-                    print("❌ Invalid URL string: \(fileInfo.url)")
-                    allFilesReady = false
-                    throw NSError(domain: "ModelManager", code: 1, userInfo: [NSLocalizedDescriptionKey: "Invalid URL string: \(fileInfo.url)"])
-                }
-
-                print("🔽 Downloading \(fileInfo.filename) from \(url)...")
-                DispatchQueue.main.async { [weak self] in
-                    self?.currentStatus = "Downloading \(fileInfo.filename)..."
-                    self?.downloadProgress = 0 // Reset progress for new file
-                }
-
-                do {
-                    let temporaryURL = try await downloadFile(from: url, to: destinationURL)
-                    print("✅ Successfully downloaded \(fileInfo.filename)")
-                    
-                    if fileInfo.type == "zip" {
-                        downloadedZipURLs.append(temporaryURL)
-                    }
-                } catch {
-                    print("❌ Failed to download \(fileInfo.filename): \(error)")
-                    allFilesReady = false
-                    throw error
-                }
-            } else if fileInfo.type == "zip" {
-                downloadedZipURLs.append(destinationURL)
-            }
+    private func installed(_ file: ModelFile, in directory: URL) -> Bool {
+        let url = directory.appendingPathComponent(file.filename)
+        if file.type == "bin" {
+            guard let info = try? url.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey]) else { return false }
+            return info.isRegularFile == true && (info.fileSize ?? 0) > 0
         }
-
-        // Step 2: Extract all zip files
-        for zipURL in downloadedZipURLs {
-            let unzippedName = (zipURL.lastPathComponent as NSString).deletingPathExtension
-            let unzippedDestinationURL = directory.appendingPathComponent(unzippedName)
-
-            // Always remove existing directory to start fresh
-            if fileManager.fileExists(atPath: unzippedDestinationURL.path) {
-                do {
-                    print("🗑️ Removing existing directory: \(unzippedDestinationURL.path)")
-                    try fileManager.removeItem(at: unzippedDestinationURL)
-                } catch {
-                    print("⚠️ Failed to remove existing directory: \(error)")
-                }
-            }
-            
-            // Proceed with unzip
-            print("📦 Unzipping \(zipURL.path) to \(directory.path)...")
-            DispatchQueue.main.async { [weak self] in
-                self?.currentStatus = "Unzipping \(zipURL.lastPathComponent)..."
-                self?.downloadProgress = nil
-            }
-            
-            do {
-                try await unzipFile(at: zipURL, to: directory)
-                print("📦 Unzip completed successfully")
-                
-                // Verify the unzipped directory exists and has contents
-                var isDirectory: ObjCBool = false
-                if fileManager.fileExists(atPath: unzippedDestinationURL.path, isDirectory: &isDirectory) && isDirectory.boolValue {
-                    do {
-                        let contents = try fileManager.contentsOfDirectory(atPath: unzippedDestinationURL.path)
-                        print("📦 Unzipped directory contains \(contents.count) items")
-                        if contents.isEmpty {
-                            print("⚠️ Unzipped directory is empty!")
-                            allFilesReady = false
-                        }
-                    } catch {
-                        print("⚠️ Failed to check unzipped directory contents: \(error)")
-                        allFilesReady = false
-                    }
-                } else {
-                    print("❌ Unzipped directory was not created: \(unzippedDestinationURL.path)")
-                    allFilesReady = false
-                }
-            } catch {
-                print("❌ Failed to unzip \(zipURL.lastPathComponent): \(error)")
-                allFilesReady = false
-            }
-
-            // Delete the zip file after successful unzip or if it wasn't needed
-            print("🗑️ Deleting archive \(zipURL.path)...")
-            deleteFile(at: zipURL)
-        }
-
-        if !allFilesReady {
-            throw NSError(domain: "ModelManager", code: 10, userInfo: [
-                NSLocalizedDescriptionKey: "Failed to prepare all model files"
-            ])
-        }
-        
-        // Extra validation step - use getPathsForSelectedModel to verify everything is ready
-        guard getPathsForSelectedModel() != nil else {
-            throw NSError(domain: "ModelManager", code: 11, userInfo: [
-                NSLocalizedDescriptionKey: "Model verification failed after preparation"
-            ])
-        }
-
-        DispatchQueue.main.async { [weak self] in
-             self?.currentStatus = "Model '\(model.name)' is ready."
-             self?.downloadProgress = nil
-             print("✅ Model \(model.name) preparation complete.")
-             self?.isModelReady = true
-             NotificationCenter.default.post(name: .modelIsReady, object: self)
-         }
+        let extracted = file.type == "zip" ? url.deletingPathExtension() : url
+        return (try? fileManager.contentsOfDirectory(atPath: extracted.path).isEmpty) == false
     }
-
-    /// Clean up any corrupted model files before downloading
-    private func cleanupModelDirectory(model: Model, directory: URL) throws {
-        print("🧹 Cleaning up model directory before download")
-        
-        for fileInfo in model.files {
-            let localURL = directory.appendingPathComponent(fileInfo.filename)
-            
-            // Remove any existing bin files
-            if fileInfo.type == "bin" && fileManager.fileExists(atPath: localURL.path) {
-                print("🧹 Removing existing bin file: \(localURL.path)")
-                try? fileManager.removeItem(at: localURL)
-            }
-            
-            // Remove any existing zip files and their extracted directories
-            if fileInfo.type == "zip" {
-                // Remove zip file if it exists
-                if fileManager.fileExists(atPath: localURL.path) {
-                    print("🧹 Removing existing zip file: \(localURL.path)")
-                    try? fileManager.removeItem(at: localURL)
-                }
-                
-                // Remove the extracted directory if it exists
-                let unzippedName = (fileInfo.filename as NSString).deletingPathExtension
-                let unzippedURL = directory.appendingPathComponent(unzippedName)
-                if fileManager.fileExists(atPath: unzippedURL.path) {
-                    print("🧹 Removing existing unzipped directory: \(unzippedURL.path)")
-                    try? fileManager.removeItem(at: unzippedURL)
-                }
-            }
-        }
-        
-        // Optional: List what's left in the directory after cleanup
-        do {
-            let remaining = try fileManager.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
-            if remaining.isEmpty {
-                print("🧹 Directory is now empty")
-            } else {
-                print("🧹 Remaining files after cleanup:")
-                for item in remaining {
-                    print("  - \(item.lastPathComponent)")
-                }
-            }
-        } catch {
-            print("🧹 Error listing directory contents: \(error)")
-        }
-    }
-
-    private func downloadFile(from url: URL, to destinationURL: URL) async throws -> URL {
-        print("🔽 Downloading from: \(url.absoluteString)")
-        print("🔽 To destination: \(destinationURL.path)")
-        
-        // First check if the destination path's parent directory exists
-        let destinationDirectory = destinationURL.deletingLastPathComponent()
-        var isDirectory: ObjCBool = false
-        
-        if !fileManager.fileExists(atPath: destinationDirectory.path, isDirectory: &isDirectory) || !isDirectory.boolValue {
-            do {
-                try fileManager.createDirectory(at: destinationDirectory, withIntermediateDirectories: true)
-                print("🔽 Created destination directory: \(destinationDirectory.path)")
-            } catch {
-                print("🔽 Error creating destination directory: \(error)")
-                throw error
-            }
-        } else {
-            print("🔽 Destination directory exists")
-        }
-        
-        return try await withCheckedThrowingContinuation { continuation in
-            var downloadTask: URLSessionDownloadTask!
-            
-            let downloadHandler: @Sendable (URL?, URLResponse?, Error?) -> Void = { [weak self] (temporaryURL: URL?, response: URLResponse?, error: Error?) in
-                // Cleanup observation on completion or error
-                self?.progressObservation?.invalidate()
-                self?.progressObservation = nil
-                 
-                if let self = self {
-                    DispatchQueue.main.async {
-                        self.currentDownloadTasks.removeAll { $0 === downloadTask }
-                    }
-                }
-
-                if let error = error {
-                    print("🔽 Download error: \(error.localizedDescription)")
-                    // Ensure partial downloads are removed
-                    if let tempURL = temporaryURL {
-                        self?.deleteFile(at: tempURL)
-                    }
-                    continuation.resume(throwing: error)
-                    return
-                }
-
-                guard let httpResponse = response as? HTTPURLResponse, (200...299).contains(httpResponse.statusCode) else {
-                     let statusCode = (response as? HTTPURLResponse)?.statusCode ?? -1
-                    print("🔽 Invalid download response: Status code \(statusCode)")
-                    if let tempURL = temporaryURL {
-                        self?.deleteFile(at: tempURL)
-                    }
-                    continuation.resume(throwing: NSError(domain: "ModelManager", code: 2, userInfo: [NSLocalizedDescriptionKey: "Invalid HTTP status code: \(statusCode)"])) 
-                    return
-                }
-
-                guard let temporaryURL = temporaryURL else {
-                    print("🔽 Download error: Missing temporary file URL.")
-                    continuation.resume(throwing: NSError(domain: "ModelManager", code: 3, userInfo: [NSLocalizedDescriptionKey: "Missing temporary download URL"])) 
-                    return
-                }
-                
-                // Verify the temporary downloaded file
-                do {
-                    let attrs = try FileManager.default.attributesOfItem(atPath: temporaryURL.path)
-                    if let fileSize = attrs[.size] as? UInt64 {
-                        print("🔽 Downloaded file size: \(fileSize) bytes")
-                        if fileSize < 1000 {
-                            print("🔽 Warning: Downloaded file is suspiciously small!")
-                        }
-                    }
-                    
-                    // For bin files, check if we can read a header to verify it's a valid file
-                    if destinationURL.pathExtension.lowercased() == "bin" {
-                        let fileHandle = try FileHandle(forReadingFrom: temporaryURL)
-                        let header = try fileHandle.read(upToCount: 16)
-                        try fileHandle.close()
-                        
-                        if header == nil || header!.isEmpty {
-                            print("🔽 Warning: Could not read header from downloaded file")
-                        } else {
-                            print("🔽 Successfully verified file header")
-                        }
-                    }
-                } catch {
-                    print("🔽 Error verifying downloaded file: \(error)")
-                    // Continue anyway since we already have the file
-                }
-
-                do {
-                    guard let self = self else {
-                        try? FileManager.default.removeItem(at: temporaryURL)
-                        continuation.resume(throwing: NSError(domain: "ModelManager", code: 5, userInfo: [NSLocalizedDescriptionKey: "Self reference lost during download completion"]))
-                        return
-                    }
-                    
-                    // Ensure destination directory exists (it should, but double-check)
-                    try self.fileManager.createDirectory(at: destinationURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-                    
-                    // If a file exists at the destination, remove it first.
-                    if self.fileManager.fileExists(atPath: destinationURL.path) {
-                        try self.fileManager.removeItem(at: destinationURL)
-                        print("🔽 Removed existing file at destination")
-                    }
-                    
-                    // Move the downloaded file to the final destination
-                    try self.fileManager.moveItem(at: temporaryURL, to: destinationURL)
-                    print("🔽 Successfully moved file to: \(destinationURL.path)")
-                    
-                    // Verify the final file
-                    if self.fileManager.fileExists(atPath: destinationURL.path) {
-                        let attrs = try self.fileManager.attributesOfItem(atPath: destinationURL.path)
-                        if let fileSize = attrs[.size] as? UInt64 {
-                            print("🔽 Final file size: \(fileSize) bytes")
-                        }
-                        
-                        var isDir: ObjCBool = false
-                        if self.fileManager.fileExists(atPath: destinationURL.path, isDirectory: &isDir) {
-                            print("🔽 Is directory: \(isDir.boolValue)")
-                        }
-                    } else {
-                        print("🔽 Warning: File not found at destination after move")
-                    }
-                    
-                    continuation.resume(returning: destinationURL)
-                } catch {
-                    print("🔽 Error moving downloaded file: \(error)")
-                     // Cleanup temp file if move fails
-                    self?.deleteFile(at: temporaryURL)
-                    continuation.resume(throwing: error)
-                }
-            }
-            
-            // Create the download task
-            downloadTask = urlSession.downloadTask(with: url, completionHandler: downloadHandler)
-
-            // Observe download progress
-            self.progressObservation = downloadTask.progress.observe(\.fractionCompleted) { [weak self] progress, _ in
-                DispatchQueue.main.async {
-                    self?.downloadProgress = progress.fractionCompleted
-                    if progress.fractionCompleted > 0 && Int(progress.fractionCompleted * 100) % 10 == 0 {
-                        print("🔽 Download progress: \(Int(progress.fractionCompleted * 100))%")
-                    }
-                }
-            }
-
-            DispatchQueue.main.async { [weak self] in
-                self?.currentDownloadTasks.append(downloadTask)
-            }
-            downloadTask.resume()
-        }
-    }
-
-    // MARK: - Unzipping Logic
-
-    private func unzipFile(at sourceURL: URL, to destinationDirectoryURL: URL) async throws {
-        // Validate source file exists and is readable
-        guard FileManager.default.fileExists(atPath: sourceURL.path),
-              FileManager.default.isReadableFile(atPath: sourceURL.path) else {
-            print("📦❌ Source zip file doesn't exist or isn't readable: \(sourceURL.path)")
-            throw NSError(domain: "ModelManager", code: 4, userInfo: [
-                NSLocalizedDescriptionKey: "Source zip file doesn't exist or isn't readable"
-            ])
-        }
-        
-        // Validate destination directory exists and is writable
-        var isDirectory: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: destinationDirectoryURL.path, isDirectory: &isDirectory),
-              isDirectory.boolValue,
-              FileManager.default.isWritableFile(atPath: destinationDirectoryURL.path) else {
-            print("📦❌ Destination directory doesn't exist or isn't writable: \(destinationDirectoryURL.path)")
-            throw NSError(domain: "ModelManager", code: 4, userInfo: [
-                NSLocalizedDescriptionKey: "Destination directory doesn't exist or isn't writable"
-            ])
-        }
-        
-        // Test if file is a valid zip file
-        let fileHandle: FileHandle
-        do {
-            fileHandle = try FileHandle(forReadingFrom: sourceURL)
-            let header = try fileHandle.read(upToCount: 4)
-            try fileHandle.close()
-            
-            // ZIP files start with PK header (0x50 0x4B 0x03 0x04)
-            guard let data = header, data.count >= 4,
-                  data[0] == 0x50 && data[1] == 0x4B else {
-                print("📦❌ File is not a valid ZIP file: \(sourceURL.path)")
-                throw NSError(domain: "ModelManager", code: 4, userInfo: [
-                    NSLocalizedDescriptionKey: "File is not a valid ZIP file"
-                ])
-            }
-        } catch {
-            print("📦❌ Failed to verify ZIP file format: \(error)")
-            throw NSError(domain: "ModelManager", code: 4, userInfo: [
-                NSLocalizedDescriptionKey: "Failed to verify ZIP file format: \(error.localizedDescription)"
-            ])
-        }
-        
-        print("📦 Unzipping file with size: \((try? FileManager.default.attributesOfItem(atPath: sourceURL.path)[.size] as? UInt64) ?? 0) bytes")
-        
-        try await Task.detached(priority: .userInitiated) { // Run Process on a background thread
-            print("📦 Starting unzip process...")
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: "/usr/bin/unzip")
-            // Arguments: -o (overwrite without prompt), zip file path, -d (destination directory), destination path
-            process.arguments = ["-o", sourceURL.path, "-d", destinationDirectoryURL.path]
-
-            // Capture output/errors for debugging
-            let pipe = Pipe()
-            process.standardOutput = pipe
-            process.standardError = pipe
-
-            do {
-                try process.run()
-                process.waitUntilExit()
-
-                let outputData = pipe.fileHandleForReading.readDataToEndOfFile()
-                let outputString = String(data: outputData, encoding: .utf8) ?? "No output"
-                print("📦 Unzip output: \(outputString)")
-
-                if process.terminationStatus != 0 {
-                    print("📦❌ Unzip failed with status \(process.terminationStatus): \(outputString)")
-                    throw NSError(domain: "ModelManager", code: 4, userInfo: [
-                        NSLocalizedDescriptionKey: "Unzip failed: \(outputString) (Status: \(process.terminationStatus))"
-                    ])
-                }
-                
-                // Extract the unzipped directory name from the output
-                let unzippedDirName = (sourceURL.lastPathComponent as NSString).deletingPathExtension
-                let unzippedDirPath = destinationDirectoryURL.appendingPathComponent(unzippedDirName).path
-                
-                // Verify the directory was created
-                var isDir: ObjCBool = false
-                if FileManager.default.fileExists(atPath: unzippedDirPath, isDirectory: &isDir) && isDir.boolValue {
-                    print("📦✅ Successfully unzipped to directory: \(unzippedDirPath)")
-                } else {
-                    print("📦⚠️ Warning: expected unzipped directory not found at \(unzippedDirPath)")
-                    // We'll continue anyway since the files might be extracted directly to the destination
-                }
-            } catch {
-                print("📦❌ Error running unzip process: \(error)")
-                throw error // Re-throw the error
-            }
-        }.value
-    }
-
-    // MARK: - File Deletion Logic
-
-    private func deleteFile(at url: URL) {
-        do {
-            try fileManager.removeItem(at: url)
-            print("Deleted file: \(url.path)")
-        } catch {
-            // Log error but don't necessarily fail the whole operation if cleanup fails
-            print("Warning: Could not delete file \(url.path): \(error.localizedDescription)")
-        }
-    }
-
-    // MARK: - Get Model Paths
 
     private func getPaths(for model: Model, directory: URL) -> (binPath: URL, encoderDir: URL)? {
-        var binPath: URL?
-        var encoderDir: URL?
+        guard let base = try? storage(for: model, in: directory),
+              model.id != Self.turboID || turbo.isVerified(in: base),
+              let bin = model.files.first(where: { $0.type == "bin" }),
+              model.files.allSatisfy({ installed($0, in: base) }) else { return nil }
+        let encoder = model.files.first { $0.type == "zip" || $0.type == "mlmodelc" }
+        let bundle = encoder.map { file in
+            let url = base.appendingPathComponent(file.filename)
+            return file.type == "zip" ? url.deletingPathExtension() : url
+        }
+        return (base.appendingPathComponent(bin.filename), bundle ?? base)
+    }
 
-        for fileInfo in model.files {
-            let localURL = directory.appendingPathComponent(fileInfo.filename)
-            let localUserURL = userModelsDirectory?.appendingPathComponent(fileInfo.filename)
+    private func downloadFile(from url: URL, to destination: URL, modelID: String, limit: Int? = nil) async throws {
+        let progress = DownloadProgress(limit: limit) { [weak self] fraction in
+            guard let self, self.selectedProvider == .whisper, self.selectedModelID == modelID,
+                  self.downloadProgress != nil else { return }
+            self.downloadProgress = fraction
+        }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 60
+        let (temporary, response) = try await URLSession.shared.download(for: request, delegate: progress)
+        defer { try? fileManager.removeItem(at: temporary) }
+        try Task.checkCancellation()
+        guard (response as? HTTPURLResponse)?.statusCode == 200,
+              let size = try temporary.resourceValues(forKeys: [.fileSizeKey]).fileSize, size > 0,
+              limit == nil || limit == size else { throw ModelPreparationError.modelVerificationFailed }
+        if fileManager.fileExists(atPath: destination.path) {
+            _ = try fileManager.replaceItemAt(destination, withItemAt: temporary)
+        } else {
+            try fileManager.moveItem(at: temporary, to: destination)
+        }
+    }
 
-            if fileInfo.type == "bin" {
-                var fileExists = fileManager.fileExists(atPath: localURL.path)
-                if !fileExists, let userURL = localUserURL {
-                    fileExists = fileManager.fileExists(atPath: userURL.path)
-                    if fileExists { binPath = userURL }
-                }
+    private final class DownloadProgress: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
+        private let limit: Int?
+        private let report: @MainActor @Sendable (Double) -> Void
+        private var percent = -1
 
-                do {
-                    let resourceValues = try localURL.resourceValues(forKeys: [.isDirectoryKey, .isRegularFileKey, .fileSizeKey])
-                    _ = resourceValues
-                } catch {
-                    // Ignore detailed resource errors here
-                }
+        init(limit: Int?, report: @escaping @MainActor @Sendable (Double) -> Void) {
+            self.limit = limit
+            self.report = report
+        }
 
-                if fileExists {
-                    do {
-                        let actualURL = (binPath ?? localURL)
-                        let fileHandle = try FileHandle(forReadingFrom: actualURL)
-                        let header = try fileHandle.read(upToCount: 16)
-                        try fileHandle.close()
+        func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
+                        didFinishDownloadingTo location: URL) {}
 
-                        if header != nil && !header!.isEmpty {
-                            binPath = actualURL
-                        }
-                    } catch {
-                        return nil
-                    }
-                } else {
-                    let baseName = (localURL.lastPathComponent as NSString).deletingPathExtension
-                    do {
-                        let directoryContents = try fileManager.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
-                        for item in directoryContents where item.lastPathComponent.contains(baseName) {
-                            binPath = item
-                            break
-                        }
-                        if binPath == nil, let userDir = userModelsDirectory {
-                            let directoryContentsUser = try fileManager.contentsOfDirectory(at: userDir, includingPropertiesForKeys: nil)
-                            for item in directoryContentsUser where item.lastPathComponent.contains(baseName) {
-                                binPath = item
-                                break
-                            }
-                        }
-                    } catch {
-                        // Ignore directory listing errors here
-                    }
-
-                    if binPath == nil {
-                        return nil
-                    }
-                }
-            } else if fileInfo.type == "zip" {
-                let unzippedName = (fileInfo.filename as NSString).deletingPathExtension
-                let unzippedURL = directory.appendingPathComponent(unzippedName)
-                let unzippedUserURL = userModelsDirectory?.appendingPathComponent(unzippedName)
-                var isDirectory: ObjCBool = false
-
-                if fileManager.fileExists(atPath: unzippedURL.path, isDirectory: &isDirectory) && isDirectory.boolValue {
-                    do {
-                        let contents = try fileManager.contentsOfDirectory(atPath: unzippedURL.path)
-                        if !contents.isEmpty {
-                            encoderDir = unzippedURL
-                        }
-                    } catch {
-                        // Ignore listing errors; we'll fall back below
-                    }
-                } else if let unzippedUserURL {
-                    var isDirUser: ObjCBool = false
-                    if fileManager.fileExists(atPath: unzippedUserURL.path, isDirectory: &isDirUser) && isDirUser.boolValue {
-                        do {
-                            let contents = try fileManager.contentsOfDirectory(atPath: unzippedUserURL.path)
-                            if !contents.isEmpty {
-                                encoderDir = unzippedUserURL
-                            }
-                        } catch {
-                            // ignore
-                        }
-                    }
-                }
-
-                if encoderDir == nil {
-                    do {
-                        let directoryContents = try fileManager.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.isDirectoryKey])
-                        for item in directoryContents {
-                            var isDir: ObjCBool = false
-                            if fileManager.fileExists(atPath: item.path, isDirectory: &isDir), isDir.boolValue {
-                                if item.lastPathComponent.contains("encoder") || item.lastPathComponent.contains("mlmodelc") {
-                                    encoderDir = item
-                                    break
-                                }
-                            }
-                        }
-                        if encoderDir == nil, let userDir = userModelsDirectory {
-                            let directoryContentsUser = try fileManager.contentsOfDirectory(at: userDir, includingPropertiesForKeys: [.isDirectoryKey])
-                            for item in directoryContentsUser {
-                                var isDir: ObjCBool = false
-                                if fileManager.fileExists(atPath: item.path, isDirectory: &isDir), isDir.boolValue {
-                                    if item.lastPathComponent.contains("encoder") || item.lastPathComponent.contains("mlmodelc") {
-                                        encoderDir = item
-                                        break
-                                    }
-                                }
-                            }
-                        }
-                    } catch {
-                        // Ignore listing errors here
-                    }
-
-                    if encoderDir == nil {
-                        return nil
-                    }
-                }
-            } else if fileInfo.type == "mlmodelc" {
-                let mlDir = directory.appendingPathComponent(fileInfo.filename)
-                var isDir: ObjCBool = false
-                if fileManager.fileExists(atPath: mlDir.path, isDirectory: &isDir) && isDir.boolValue {
-                    encoderDir = mlDir
-                } else if let userDir = userModelsDirectory {
-                    let userMLDir = userDir.appendingPathComponent(fileInfo.filename)
-                    if fileManager.fileExists(atPath: userMLDir.path, isDirectory: &isDir) && isDir.boolValue {
-                        encoderDir = userMLDir
-                    }
-                }
+        func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didWriteData: Int64,
+                        totalBytesWritten: Int64, totalBytesExpectedToWrite: Int64) {
+            let total = limit.map(Int64.init) ?? totalBytesExpectedToWrite
+            if let limit, totalBytesWritten > limit { downloadTask.cancel(); return }
+            guard total > 0 else { return }
+            let fraction = min(1, Double(totalBytesWritten) / Double(total))
+            let next = Int(fraction * 100)
+            if next != percent {
+                percent = next
+                Task { @MainActor in report(fraction) }
             }
         }
+    }
 
-        // Fallback: encoder assets are optional for Whisper. If not specified, use the model directory.
-        if let bin = binPath {
-            if encoderDir == nil { encoderDir = directory }
-            if let encoder = encoderDir { return (bin, encoder) }
-        }
-        return nil
+    private func unzipFile(at archive: URL, to directory: URL) async throws {
+        try await Task.detached(priority: .userInitiated) {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/unzip")
+            process.arguments = ["-oq", archive.path, "-d", directory.path]
+            try process.run()
+            process.waitUntilExit()
+            guard process.terminationStatus == 0 else { throw ModelPreparationError.modelVerificationFailed }
+        }.value
     }
 
     func getPathsForSelectedModel() -> (binPath: URL, encoderDir: URL)? {

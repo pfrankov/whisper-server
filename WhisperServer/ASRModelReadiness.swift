@@ -56,14 +56,14 @@ extension ASRModelReadiness {
             try ASRAPICapabilities.fluid(descriptor).validateLanguage(language, model: descriptor)
             return .fluid(descriptor)
         }
-        guard options.diarize != true else {
-            throw Abort(.badRequest, reason: "The selected model does not support diarization")
-        }
-        if TinyASRService.matches(id) {
+        if TinyASRService.matches(id) || id == TinyASRService.diarizationAlias || id == TinyASRService.transcriptionAlias {
             guard TinyASRDecoder.Language.parse(language) != nil else {
-                throw Abort(.badRequest, reason: "TinyASR supports English, Russian and Ukrainian")
+                throw Abort(.badRequest, reason: "Unsupported TinyASR language")
             }
             return .tiny
+        }
+        guard options.diarize != true else {
+            throw Abort(.badRequest, reason: "The selected model does not support diarization")
         }
         if id.lowercased() == GigaAMTranscriptionService.modelID {
             guard GigaAMTranscriptionService.supportsLanguage(language) else {
@@ -84,17 +84,26 @@ extension ASRModelReadiness {
     ) async -> Status {
         let available: Bool
         let resident: Bool?
+        var backend: String?
         switch target {
         case .live(let selection):
-            available = selection.available
             if selection.id == TinyASRService.id {
-                resident = await TinyASRService.isResident
+                let verified = await TinyASRService.resources.verified(TinyASRDecoder.Language.parse(options.language) ?? .auto)
+                available = selection.available && verified
+                let loaded = await TinyASRService.isResident
+                resident = available && loaded
+                backend = "cpu"
             } else {
+                available = selection.available
                 resident = nil
             }
         case .tiny:
-            available = TinyASRService.hasBundledAssets
-            resident = await TinyASRService.isResident
+            let language = TinyASRDecoder.Language.parse(options.language) ?? .auto
+            let speakers = options.diarize == true || options.model == TinyASRService.diarizationAlias
+            let verified = await TinyASRService.resources.verified(language, speakers: speakers)
+            available = TinyASRService.hasBundledAssets && verified
+            backend = await TinyASRService.fileBackend
+            resident = available && backend != nil
         case .gigaam:
             available = GigaAMTranscriptionService.Installation.find() != nil
             resident = nil
@@ -120,7 +129,7 @@ extension ASRModelReadiness {
         }
         return Status(
             model: target.id, mode: mode, availability: available ? .local : .missing,
-            resident: resident
+            resident: resident, device: backend.map { $0 == "cpu" ? "cpu" : "gpu" }, backend: backend
         )
     }
 }

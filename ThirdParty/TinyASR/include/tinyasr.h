@@ -17,10 +17,11 @@ typedef struct tinyasr_models tinyasr_models;
 typedef struct tinyasr_session tinyasr_session;
 typedef struct tinyasr_file tinyasr_file;
 
-/* Version of the library (its API and the model files it reads): 7. Reads Silero VAD v5 or v6 and TZF7 model files
- * (which may set per-model VAD thresholds "vad_on" / "vad_off"), TZF6 files (whose languages carry their writing rules:
- * timed units per character for Chinese, its own sentence ends 。？！), TZF5 files (which may give the first token block
- * to the first language alone, for a model without English such as fr-de), TZF4 files (TZF3 plus a per-language decoder
+/* Version of the library (its API and the model files it reads): 8. Adds optional paragraph / line-break formatting
+ * via tinyasr_set_para (TPAR4 int4 model files). Reads Silero VAD v5 or v6 and TZF7 model files (which may set
+ * per-model VAD thresholds "vad_on" / "vad_off"), TZF6 files (whose languages carry their writing rules: timed units
+ * per character for Chinese, its own sentence ends 。？！), TZF5 files (which may give the first token block to the
+ * first language alone, for a model without English such as fr-de), TZF4 files (TZF3 plus a per-language decoder
  * vector, so a dialect code shapes the output), TZF3 files, which name their languages, and the TZF1 / TZF2 files of
  * version 2. Language codes are matched case-insensitively. */
 uint32_t tinyasr_version(void);
@@ -29,6 +30,10 @@ uint32_t tinyasr_version(void);
  * sentence ends after 1.6 s of silence) and silero_vad.onnx (v5 or v6). NULL on failure, with the reason in err. */
 tinyasr_models *tinyasr_load(const uint8_t *asr, size_t asr_len, const uint8_t *vad, size_t vad_len, char *err,
                              size_t err_len);
+/* Optional paragraph / line-break model (.tpar, uncompressed, copied). Call after tinyasr_load while no session or
+ * file is running; NULL disables paragraphing. When loaded, both live sessions and file transcriptions insert "\n" or
+ * "\n\n" words (with join=true) at line and paragraph boundaries. Returns 1 on success, 0 on failure (reason in err). */
+int tinyasr_set_para(tinyasr_models *m, const uint8_t *para, size_t para_len, char *err, size_t err_len);
 void tinyasr_free(tinyasr_models *m);
 uint32_t tinyasr_chunk_ms(const tinyasr_models *m); /* 0 for NULL */
 /* The model's languages: codes its file names ("en", "uz_cyrillic", ...), in its order; the library knows none of its
@@ -110,6 +115,7 @@ void tinyasr_set_parallel_for(tinyasr_models *m, tinyasr_parallel_for parallel_f
  * clock: monotonic seconds, or NULL. beam: beam width of the full-context passes (0: the default, 4; 1: greedy,
  * fastest; streaming text is always greedy). push / finish return a JSON array of events:
  *   {"type":"commit","words":[{"text":"Hello,","start":0.52,"end":0.9}, ...]}   final words, appended
+ *   {"type":"replace","words":[...]}   at finish when tinypar is set: replaces all committed words of the session with full-context paragraphs
  *   {"type":"partial","open":[...],"tail":[...]}   words not final yet (replace the previous partial); in a pause the
  *                                                  end-of-turn head says the speaker goes on after, the last ends "..."
  *   {"type":"language","lang":"uk"}      several languages: the recognizer switched to this one
@@ -118,7 +124,7 @@ void tinyasr_set_parallel_for(tinyasr_models *m, tinyasr_parallel_for parallel_f
  */
 /* NULL if m is NULL. */
 tinyasr_session *tinyasr_session_new(const tinyasr_models *m, const char *langs, const char *start_lang,
-                                     double (*clock)(void), uint32_t beam);
+                                     double (*clock)(void), uint32_t beam, int low_cpu);
 const char *tinyasr_session_push(tinyasr_session *s, const float *pcm, size_t n);
 const char *tinyasr_session_finish(tinyasr_session *s);
 const char *tinyasr_session_lang(const tinyasr_session *s); /* the current language's code (valid while the models are loaded) */
@@ -131,6 +137,32 @@ const char *tinyasr_file_lang(const tinyasr_file *f);
 const char *tinyasr_file_next(tinyasr_file *f);
 float tinyasr_file_progress(const tinyasr_file *f); /* 0..1; -1 for NULL */
 void tinyasr_file_free(tinyasr_file *f);
+
+/* WhisperServer file extensions. Each engine is used serially. begin starts a private
+ * recording, next borrows PCM only for this call, and clear releases the vocabulary.
+ * A batch result contains timed UTF-8 segments. Its storage belongs to the engine. */
+typedef struct tinyasr_batch tinyasr_batch;
+const char *tinyasr_catalog(void);
+const char *tinyasr_probe_language(const tinyasr_models *m, const float *pcm, size_t n);
+int32_t tinyasr_unpack(const uint8_t *gzip, size_t bytes, uint8_t *out, size_t expected);
+tinyasr_batch *tinyasr_batch_new(const uint8_t *asr, size_t asr_len, const char *language, const char *backend,
+                                 char *error, size_t capacity);
+const char *tinyasr_batch_begin(tinyasr_batch *batch, const char *terms, uint32_t beam);
+const char *tinyasr_batch_backend(const tinyasr_batch *batch);
+const char *tinyasr_batch_next(tinyasr_batch *batch, const tinyasr_models *native, const float *pcm, size_t n,
+                               size_t windows, size_t *consumed);
+void tinyasr_batch_clear(tinyasr_batch *batch);
+void tinyasr_batch_free(tinyasr_batch *batch);
+
+/* Local speaker analysis. Inputs are not retained. step returns 0 for another batch,
+ * 1 when finished and -1 on error. No speaker identity crosses recordings. */
+typedef struct tinyasr_speakers tinyasr_speakers;
+tinyasr_speakers *tinyasr_speakers_new(const uint8_t *seg, size_t seg_len, const uint8_t *voice, size_t voice_len);
+int32_t tinyasr_speakers_begin(tinyasr_speakers *s, size_t samples);
+int32_t tinyasr_speakers_enroll(tinyasr_speakers *s, const float *pcm, size_t n);
+int32_t tinyasr_speakers_step(tinyasr_speakers *s, const float *pcm, size_t n);
+const char *tinyasr_speakers_finish(tinyasr_speakers *s);
+void tinyasr_speakers_free(tinyasr_speakers *s);
 
 #ifdef __cplusplus
 }

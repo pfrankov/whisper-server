@@ -1,0 +1,8 @@
+These source releases omit the root license files from their crates.io archives.
+The source archives and the Cargo lockfile identify individual versions.
+objc2 and related Apple bindings (Mads Marquart), MIT license
+https://github.com/madsmtm/objc2/blob/d7d2fa23ceaa5e6096c923b081040e5d81b3b9df/LICENSE.md
+profiling 1.0.18
+https://github.com/aclysma/profiling/blob/8271551172eb6fa4cba47369aedd93790c623df9/LICENSE-MIT
+spirv 0.4.0+sdk-1.4.341.0
+https://github.com/gfx-rs/rspirv/blob/8afc3d0ac8e158128cd1410bb2e4b4c26ab11bb4/LICENSE

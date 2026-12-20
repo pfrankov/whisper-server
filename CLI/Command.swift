@@ -33,7 +33,7 @@ struct Command {
       --offline           Never download missing weights
       --format FORMAT     text (default), json, verbose_json, srt, vtt or diarized_json
       --diarize           Add speaker labels to supported JSON formats
-      --prompt TEXT       Initial context for Whisper
+      --prompt TEXT       Whisper context or newline-separated TinyASR dictionary entries
 
     Serve runs in the foreground on 127.0.0.1:12017 by default. Stop with Ctrl-C or SIGTERM.
     Set WHISPER_API_KEY to require a bearer token for non-loopback clients.
@@ -104,6 +104,7 @@ struct Command {
         }
         self.models = models
         if let file {
+            if model == .tinyASR, diarize, !seen.contains("--format") { format = .diarizedJson }
             if format == .diarizedJson { diarize = true }
             if diarize && !model.capabilities.diarizationFormats.contains(format.rawValue) {
                 throw Invalid("Speaker labels require an installed speaker runtime, a supported model and a JSON format.")

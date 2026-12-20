@@ -2,6 +2,9 @@
 //! on it.
 #![allow(unsafe_code)]
 
+mod batch;
+mod speakers;
+
 use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
@@ -103,6 +106,11 @@ pub fn events_json(ev: &[Event]) -> String {
                 words(w, &mut o);
                 o.push('}');
             }
+            Event::Replace(w) => {
+                o.push_str("{\"type\":\"replace\",\"words\":");
+                words(w, &mut o);
+                o.push('}');
+            }
             Event::Partial { open, tail } => {
                 o.push_str("{\"type\":\"partial\",\"open\":");
                 words(open, &mut o);
@@ -161,6 +169,38 @@ pub unsafe extern "C" fn tinyasr_load(
                 }
             }
             core::ptr::null_mut()
+        }
+    }
+}
+
+/// Bind an optional `tinypar` paragraph / line-break model (.tpar, uncompressed, copied).
+/// Pass null (or len 0) to disable paragraphing. Returns 1 on success, 0 on failure (reason in `err`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tinyasr_set_para(
+    m: *mut Models,
+    para: *const u8,
+    para_len: usize,
+    err: *mut c_char,
+    err_len: usize,
+) -> i32 {
+    // SAFETY: m is null or came from tinyasr_load, and no session or file uses it at the moment.
+    let Some(m) = (unsafe { m.as_mut() }) else {
+        return 0;
+    };
+    // SAFETY: caller passes valid (pointer, length) pair or null.
+    let data = unsafe { bytes(para, para_len) }.filter(|b| !b.is_empty());
+    match m.set_para(data) {
+        Ok(()) => 1,
+        Err(e) => {
+            if !err.is_null() && err_len > 0 {
+                let n = e.len().min(err_len - 1);
+                // SAFETY: err has err_len bytes.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(e.as_ptr(), err as *mut u8, n);
+                    *err.add(n) = 0;
+                }
+            }
+            0
         }
     }
 }
@@ -258,7 +298,7 @@ pub unsafe extern "C" fn tinyasr_lang(m: *const Models, i: u32) -> *const c_char
 
 /// A live session. `langs`: the languages to recognize in, comma-separated ("en,ru"; null or "": all). One fixes the
 /// language; with several the recognizer picks among them, starting from `start_lang` (may be null). `clock`: a monotonic clock in seconds, or null (re-decode time is then estimated).
-/// `beam`: beam width of the full-context passes (0: the default, 4; 1: greedy).
+/// `beam`: beam width of the full-context passes (0: the default, 4; 1: greedy). `low_cpu`: non-zero to save CPU on low/mid-range devices.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tinyasr_session_new(
     m: *const Models,
@@ -266,6 +306,7 @@ pub unsafe extern "C" fn tinyasr_session_new(
     start_lang: *const c_char,
     clock: Option<extern "C" fn() -> f64>,
     beam: u32,
+    low_cpu: i32,
 ) -> *mut CSession {
     // SAFETY: m is null or came from tinyasr_load and outlives the session (the caller's contract).
     let Some(m): Option<&'static Models> = (unsafe { m.as_ref() }) else {
@@ -275,6 +316,7 @@ pub unsafe extern "C" fn tinyasr_session_new(
     if beam > 0 {
         opt.beam = beam as usize;
     }
+    opt.low_cpu = low_cpu != 0;
     // SAFETY: null or NUL-terminated strings.
     opt.start_lang = unsafe { text(start_lang) }.into();
     if let Some(c) = clock {
