@@ -39,7 +39,9 @@ Use Ctrl-C or SIGTERM to stop. If the menu bar app is running, choose another po
 `serve --port 12018`. Choose a default file model with `serve --model large-v3-turbo-q5_0`.
 The console runs TinyASR, three Whisper variants and Parakeet TDT v2/v3.
 Both commands [select acceleration automatically](docs/portability.md#automatic-gpu-selection)
-for supported engines. The default TinyASR engine uses Metal or Vulkan for long files on compatible GPUs. The console accepts
+for supported engines. TinyASR automatically uses Metal or Vulkan for long files on compatible GPUs.
+Linux builds from this source also support [TinyASR on NVIDIA CUDA](docs/tinyasr.md#choose-a-file-backend)
+with `--tinyasr-backend cuda`. The console accepts
 WAV, MP3, M4A, AAC, FLAC, OGG and WebM files. TinyASR handles both live protocols.
 Optional local components add
 [three Nemotron models and both Cohere Transcribe 2 models](docs/portability.md#optional-speech-models),
@@ -142,6 +144,8 @@ An optional local [GigaAM v4 RNN-T setup](docs/gigaam.md) adds Russian/English O
 #### TinyASR files and speaker labels
 
 On an Apple M4 Pro, the local server transcribed a one-hour Russian audiobook in **9.19 seconds** with Metal, down from 40.19 seconds in 3.1.0. Word error rate fell from 4.62% to 4.39%. [Test conditions and short-file results](docs/tinyasr.md#measurements-on-apple-m4-pro)
+
+On one Windows RTX 4090, the [native TinyASR engine](docs/tinyasr-4090.md) processed the same hour in **1.31 s with CUDA** and **2.82 s with Vulkan** after warm-up. Both produced the same text and timestamps with **4.39% WER**. The comparison includes both decoding passes, the dynamic dictionary and ranking. HTTP timings are reported separately.
 
 Use `model=tinyasr` for local recognition. English, Russian and Ukrainian are bundled. Specify another `language` to download just its verified pack. File recognition automatically runs beam 4, checks for missed speech and ranks spellings using the current recording. Use `prompt` or `keywords[]` for names and technical terms.
 

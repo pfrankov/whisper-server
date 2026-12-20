@@ -96,6 +96,15 @@ final class TinyASRDecoder: @unchecked Sendable {
         }
     }
 
+    enum FileBackend: String, Sendable {
+        case auto, cpu, metal, vulkan, cuda
+
+        func forFile(accelerated: Bool) -> Self {
+            self == .auto && !accelerated ? .cpu : self
+        }
+    }
+
+    private let fileBackend: FileBackend
     private let model: OpaquePointer
     private let asr: Data
     private let vad: Data
@@ -141,7 +150,8 @@ final class TinyASRDecoder: @unchecked Sendable {
             }
             let data = try await root.resources.unpack(pack)
             try Task.checkCancellation()
-            let decoder = try TinyASRDecoder(asr: data, vad: root.vad, threads: root.threads, resources: root.resources)
+            let decoder = try TinyASRDecoder(asr: data, vad: root.vad, threads: root.threads, resources: root.resources,
+                                              fileBackend: root.fileBackend)
             current = (pack.name, decoder)
             return decoder
         }
@@ -153,7 +163,9 @@ final class TinyASRDecoder: @unchecked Sendable {
     }
 
     init(asr: Data, vad: Data, threads: UInt32,
-         resources: TinyASRResources = .init(directory: FileManager.default.temporaryDirectory, offline: true)) throws {
+         resources: TinyASRResources = .init(directory: FileManager.default.temporaryDirectory, offline: true),
+         fileBackend: FileBackend = .auto) throws {
+        self.fileBackend = fileBackend
         self.asr = asr
         self.vad = vad
         self.threads = threads
@@ -267,7 +279,7 @@ final class TinyASRDecoder: @unchecked Sendable {
         guard length >= 2_560 else { return }
         let fixed = try language.rawValue == "auto"
             ? detect(samples, length: length, hints: language.choices) : language
-        let accelerated = fixed != nil && length > 30 * 16_000
+        let backend = fileBackend.forFile(accelerated: fixed != nil && length > 30 * 16_000)
         var active: (decoder: TinyASRDecoder, batch: TinyASRBatch)?
         var offset = 0
         while offset < length {
@@ -283,12 +295,13 @@ final class TinyASRDecoder: @unchecked Sendable {
             if active?.batch.language != code {
                 if let active { await active.decoder.batch.put(active.batch) }
                 let owner = try await decoder(for: code)
-                let current = try await owner.batch.take(asr: owner.asr, language: code, accelerate: accelerated)
+                let current = try await owner.batch.take(asr: owner.asr, language: code, requested: backend)
                 try current.begin(prompt ?? "")
                 active = (owner, current)
             }
             guard let active else { throw Failure.invalidResponse }
-            let limit = streaming && offset == 0 ? 1 : (streaming ? 8 : 48)
+            // Non-streamed files use the bounded queue of the selected device.
+            let limit = streaming ? (offset == 0 ? 1 : 8) : Int.max
             let pieces = try active.batch.next(
                 samples, model: active.decoder.model, offset: &offset, length: length, limit: limit
             )

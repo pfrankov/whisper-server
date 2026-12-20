@@ -1,4 +1,8 @@
+import AsyncHTTPClient
 import Foundation
+import NIOCore
+import NIOHTTP2
+import Synchronization
 import XCTest
 @testable import WhisperServerCLI
 
@@ -134,5 +138,56 @@ extension WhisperTurboTests {
         } catch is CancellationError {}
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: dir.path), [asset.filename])
         XCTAssertEqual(try Data(contentsOf: dir.appendingPathComponent(asset.filename)), Data("old".utf8))
+    }
+}
+
+extension WhisperTurboTests {
+    func testClosedHTTP2StreamDiscardsPartialWeightsAndRetriesOnce() async throws {
+        let dir = try cache("old")
+        let asset = fixture
+        let file = try await asset.prepare(in: dir, offline: false) { _, staging in
+            var calls = 0
+            try await asset.receive(to: staging) {
+                calls += 1
+                if calls == 1 {
+                    let body = AsyncThrowingStream<ByteBuffer, Error> { producer in
+                        producer.yield(ByteBuffer(string: "n"))
+                        producer.finish(throwing: NIOHTTP2Errors.streamClosed(streamID: 1, errorCode: .internalError))
+                    }
+                    return HTTPClientResponse(body: .stream(body))
+                }
+                return HTTPClientResponse(body: .bytes(ByteBuffer(string: "new")))
+            }
+            XCTAssertEqual(calls, 2)
+        }
+        XCTAssertEqual(try Data(contentsOf: file), Data("new".utf8))
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: dir.path), [asset.filename])
+    }
+
+    func testTransferAttemptsAreBoundedAndDoNotRetryRejectedOrCorruptResponses() async throws {
+        let asset = fixture
+        for kind in ["interrupted", "cancelled", "http", "oversize", "checksum"] {
+            let dir = try cache("old")
+            let attempts = Mutex(0)
+            do {
+                _ = try await asset.prepare(in: dir, offline: false) { _, staging in
+                    try await asset.receive(to: staging) {
+                        attempts.withLock { $0 += 1 }
+                        switch kind {
+                        case "interrupted": throw URLError(.networkConnectionLost)
+                        case "cancelled": throw CancellationError()
+                        case "http": return HTTPClientResponse(status: .forbidden)
+                        case "oversize": return HTTPClientResponse(body: .bytes(ByteBuffer(string: "new!")))
+                        default: return HTTPClientResponse(body: .bytes(ByteBuffer(string: "bad")))
+                        }
+                    }
+                }
+                XCTFail("The invalid response was accepted")
+            } catch {
+                XCTAssertEqual(attempts.withLock { $0 }, kind == "interrupted" ? 2 : 1, kind)
+                XCTAssertEqual(try Data(contentsOf: dir.appendingPathComponent(asset.filename)), Data("old".utf8))
+                XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: dir.path), [asset.filename])
+            }
+        }
     }
 }

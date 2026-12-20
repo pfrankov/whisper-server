@@ -13,6 +13,7 @@ struct Command {
 
     typealias Format = WhisperSubtitleFormatter.ResponseFormat
     var model = FileModel.tinyASR
+    var tinyASRBackend = TinyASRDecoder.FileBackend.auto
     var prompt: String?
     var format = Format.text
     var offline = false
@@ -29,6 +30,7 @@ struct Command {
                           parakeet-tdt-0.6b-v2, parakeet-tdt-0.6b-v3, gigaam-v4-rnnt,
                           nemotron-en, nemotron-multilingual, nemotron-unified,
                           cohere-transcribe-2.0-nano or cohere-transcribe-2.0
+      --tinyasr-backend   auto (default), cuda, vulkan, metal or cpu for TinyASR files
       --models DIRECTORY  Local model cache
       --offline           Never download missing weights
       --format FORMAT     text (default), json, verbose_json, srt, vtt or diarized_json
@@ -42,8 +44,9 @@ struct Command {
     Use scripts/setup_runtime.py and WHISPER_RUNTIME_DIR for Nemotron, Cohere or Parakeet speaker labels.
     Supported models use the GPU automatically when available.
 
-    TinyASR can use Metal on macOS or Vulkan on Linux for long files and speaker analysis.
-    Short clips and live speech recognition run on CPU. Speaker labels work without Python.
+    TinyASR can use Metal on macOS and Vulkan or CUDA on Linux for file recognition.
+    Choose --tinyasr-backend cuda to require CUDA. Speaker analysis uses Metal, Vulkan or CPU.
+    Auto uses CPU for short clips. Live recognition uses CPU. Speaker labels work without Python.
     English, Russian and Ukrainian are included. Other languages and speaker weights download on demand.
     Models default to the TinyASRModels directory next to the executable.
     """
@@ -81,6 +84,11 @@ struct Command {
                 throw Invalid("Expected a value for \(option). See --help.")
             }
             switch option {
+            case "--tinyasr-backend":
+                guard let selected = TinyASRDecoder.FileBackend(rawValue: value.lowercased()) else {
+                    throw Invalid("Unknown TinyASR backend. See --help.")
+                }
+                tinyASRBackend = selected
             case "--models":
                 models = URL(fileURLWithPath: value, isDirectory: true)
             case "--host" where isServer:
@@ -108,6 +116,9 @@ struct Command {
         }
         self.models = models
         if let file {
+            if seen.contains("--tinyasr-backend") && model != .tinyASR {
+                throw Invalid("--tinyasr-backend applies to TinyASR files only.")
+            }
             if model == .tinyASR, diarize, !seen.contains("--format") { format = .diarizedJson }
             if format == .diarizedJson { diarize = true }
             if diarize {

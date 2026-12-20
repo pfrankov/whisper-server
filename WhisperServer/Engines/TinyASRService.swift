@@ -27,7 +27,8 @@ enum TinyASRService {
         }
     }
 
-    static func load(from directory: URL, threads: UInt32, cache: URL? = nil, offline: Bool = false) async throws -> TinyASRDecoder {
+    static func load(from directory: URL, threads: UInt32, cache: URL? = nil, offline: Bool = false,
+                     fileBackend: TinyASRDecoder.FileBackend = .auto) async throws -> TinyASRDecoder {
         async let recognizer = loadResource(in: directory,
             "en-ru-uk.tzf", size: 38_257_705,
             sha: "78ab8bfdf294829dcc804ec9403283bb9ce4e69483ea59812c49ea5934b7ee69"
@@ -37,7 +38,8 @@ enum TinyASRService {
             sha: "f6f4407b41e05e277e7f5cfd9b9ae957b1dfe763c6076a934734c0b448e09b31"
         )
         return try await TinyASRDecoder(asr: recognizer, vad: vad, threads: threads,
-                                         resources: .init(directory: cache ?? directory, offline: offline))
+                                         resources: .init(directory: cache ?? directory, offline: offline),
+                                         fileBackend: fileBackend)
     }
 
     private static func loadResource(in directory: URL, _ name: String, size: Int, sha: String) async throws -> Data {

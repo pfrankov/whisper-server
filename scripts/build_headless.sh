@@ -29,8 +29,16 @@ if [[ "$(uname -s)" == Linux ]]; then
     done < "$out/whisper-build/ggml-link.txt"
     flags+=(-Xlinker --end-group -Xlinker -lstdc++)
 fi
-swift build "${flags[@]}" --product whisper-server
+# SwiftPM sees -ltinyasr but does not track changes to the external archive.
+# Invalidate only stale link products. The staged CLI stays usable until install.
 bin="$(swift build -c "$configuration" --show-bin-path)"
+for product in "$bin/whisper-server" "$bin/WhisperServerPackageTests.xctest" \
+    "$bin/CLITests.xctest/Contents/MacOS/CLITests"; do
+    if [[ -f "$product" && "$out/cargo/release/libtinyasr.a" -nt "$product" ]]; then
+        unlink "$product"
+    fi
+done
+swift build "${flags[@]}" --product whisper-server
 install -m 755 "$bin/whisper-server" "$out/whisper-server"
 if [[ "$(uname -s)" == Darwin ]]; then
     install -m 644 "$out/whisper-sdk/bin/default.metallib" "$out/whisper-sdk/bin/ggml-tensor.metallib" "$out/"

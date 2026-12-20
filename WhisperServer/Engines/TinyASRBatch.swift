@@ -7,17 +7,17 @@ final class TinyASRBatch: @unchecked Sendable {
     typealias Piece = TinyASRDecoder.Piece
     private let pointer: OpaquePointer
     let language: TinyASRDecoder.Language
-    let accelerate: Bool
+    let requested: TinyASRDecoder.FileBackend
 
-    init(asr: Data, language: TinyASRDecoder.Language, accelerate: Bool) throws {
+    init(asr: Data, language: TinyASRDecoder.Language, requested: TinyASRDecoder.FileBackend) throws {
         self.language = language
-        self.accelerate = accelerate
+        self.requested = requested
         var error = [CChar](repeating: 0, count: 1024)
         let result = asr.withUnsafeBytes { bytes in
             language.rawValue.withCString { code in
                 error.withUnsafeMutableBufferPointer { message in
                     tinyasr_batch_new(bytes.bindMemory(to: UInt8.self).baseAddress, bytes.count, code,
-                                      accelerate ? "auto" : "cpu", message.baseAddress, message.count)
+                                      requested.rawValue, message.baseAddress, message.count)
                 }
             }
         }
@@ -105,12 +105,12 @@ actor TinyASRBatchCache {
     private var idle: TinyASRBatch?
     private var expire: Task<Void, Never>?
 
-    func take(asr: Data, language: TinyASRDecoder.Language, accelerate: Bool) throws -> TinyASRBatch {
+    func take(asr: Data, language: TinyASRDecoder.Language, requested: TinyASRDecoder.FileBackend) throws -> TinyASRBatch {
         expire?.cancel()
         let cached = idle
         idle = nil
-        if let cached, cached.language == language, cached.accelerate == accelerate { return cached }
-        return try TinyASRBatch(asr: asr, language: language, accelerate: accelerate)
+        if let cached, cached.language == language, cached.requested == requested { return cached }
+        return try TinyASRBatch(asr: asr, language: language, requested: requested)
     }
 
     func put(_ engine: TinyASRBatch) {
