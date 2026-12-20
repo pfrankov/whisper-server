@@ -72,6 +72,8 @@ extension FileTranscriptionRequest {
                 )
             } catch TinyASRSpeakers.Failure.noSpeech {
                 throw Abort(.badRequest, reason: "Expected clear speech in the speaker reference")
+            } catch TinyASRDecoder.Failure.invalidVocabulary {
+                throw Abort(.badRequest, reason: TinyASRDecoder.Failure.invalidVocabulary.localizedDescription)
             } catch is ModelAsset.Failure {
                 throw Abort(.serviceUnavailable, reason: "Could not prepare the requested TinyASR models")
             }

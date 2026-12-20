@@ -72,6 +72,13 @@ pub unsafe extern "C" fn tinyasr_batch_new(
 }
 
 /// # Safety
+/// The text is null or a NUL-terminated UTF-8 dictionary.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tinyasr_accepts_vocabulary(terms: *const c_char) -> i32 {
+    i32::from(tinyasr_gpu::accepts_vocabulary(unsafe { text(terms) }))
+}
+
+/// # Safety
 /// Batch is null or an exclusively borrowed live engine; terms is null or NUL-terminated.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tinyasr_batch_begin(

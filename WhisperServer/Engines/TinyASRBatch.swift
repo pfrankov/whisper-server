@@ -59,7 +59,9 @@ final class TinyASRBatch: @unchecked Sendable {
 
     func begin(_ vocabulary: String) throws {
         if let reason = vocabulary.withCString({ tinyasr_batch_begin(pointer, $0, 4) }) {
-            throw Failure.loading(String(cString: reason))
+            let message = String(cString: reason)
+            if message == "Dictionary too large" { throw Failure.invalidVocabulary }
+            throw Failure.loading(message)
         }
     }
 

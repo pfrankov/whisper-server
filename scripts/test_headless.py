@@ -96,6 +96,11 @@ def check_files(port, transcript):
     assert [d["segment_id"] for d in deltas] == [s["id"] for s in segments]
     assert "".join(d["delta"] for d in deltas) == events[-1]["text"] == transcript
     check_text(post("json", model="tinyasr", prompt="America")["text"])
+    # The body limit is shared by prompt and repeated keywords[] fields, before SSE starts.
+    full = "\n".join(["term"] * 512)
+    for options in ({"prompt": full, "keywords[]": "extra"}, {"prompt": "a" * 129, "stream": "true"}):
+        invalid = request(port, ENDPOINT, audio=audio, model="tinyasr", language="en", status=400, **options)
+        assert invalid["error"]["type"] == "invalid_request_error", invalid
     print("All six file formats, TinyASR vocabulary, diarized SSE and invalid requests passed.", flush=True)
 
 

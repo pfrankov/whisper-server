@@ -73,9 +73,15 @@ final class TinyASRDecoder: @unchecked Sendable {
         }
     }
 
+    static func acceptsVocabulary(_ prompt: String?) -> Bool {
+        guard let prompt, !prompt.isEmpty else { return true }
+        return !prompt.utf8.contains(0) && prompt.withCString { tinyasr_accepts_vocabulary($0) == 1 }
+    }
+
     enum Failure: LocalizedError {
         case unsupportedABI
         case loading(String)
+        case invalidVocabulary
         case invalidAudio
         case invalidResponse
 
@@ -83,6 +89,7 @@ final class TinyASRDecoder: @unchecked Sendable {
             switch self {
             case .unsupportedABI: return "Unsupported TinyASR library version"
             case .loading(let message): return "Could not load TinyASR: \(message)"
+            case .invalidVocabulary: return "TinyASR vocabulary exceeds the decoder limits."
             case .invalidAudio: return "Could not initialize TinyASR audio"
             case .invalidResponse: return "TinyASR returned invalid segment data"
             }

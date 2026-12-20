@@ -79,3 +79,14 @@ extension TinyASRIntegrationTests {
         XCTAssertFalse(local)
     }
 }
+
+extension TinyASRIntegrationTests {
+    func testVocabularyLimitsApplyBeforeLoadingTheModel() throws {
+        let valid = Array(repeating: "term", count: 512).joined(separator: "\n")
+        XCTAssertNoThrow(try FileModel.tinyASR.validate(language: nil, prompt: valid))
+        XCTAssertThrowsError(try FileModel.tinyASR.validate(language: nil, prompt: valid + "\nextra"))
+        XCTAssertNoThrow(try FileModel.tinyASR.validate(language: "ru", prompt: String(repeating: "я", count: 128)))
+        XCTAssertThrowsError(try FileModel.tinyASR.validate(language: "ru", prompt: String(repeating: "я", count: 129)))
+        XCTAssertNoThrow(try FileModel.whisperTiny.validate(language: nil, prompt: String(repeating: "a", count: 129)))
+    }
+}

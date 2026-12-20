@@ -73,6 +73,22 @@ impl Node {
     }
 }
 
+/// The transport checks the same normalized limits before opening a response stream.
+pub fn accepts_vocabulary(lines: &str) -> bool {
+    if lines.len() > 65_536 || lines.lines().count() > 512 || lines.contains('\0') {
+        return false;
+    }
+    let mut total = 0;
+    for line in lines.lines() {
+        let size = normalize(line).trim().chars().count();
+        total += size;
+        if size > 128 || total > 16_384 {
+            return false;
+        }
+    }
+    true
+}
+
 impl Context {
     pub(crate) fn compile(
         pieces: &[String],
@@ -80,11 +96,11 @@ impl Context {
         lines: &str,
         _locale: &str,
     ) -> Result<Self, &'static str> {
+        if !accepts_vocabulary(lines) || ids.len() > 65535 {
+            return Err("Dictionary too large");
+        }
         if lines.trim().is_empty() {
             return Ok(Self::default());
-        }
-        if lines.len() > 65536 || lines.lines().count() > 512 || ids.len() > 65535 {
-            return Err("Dictionary too large");
         }
         // Retain the user's casing separately from the matching key. Fold
         // the whole vocabulary with the browser's Unicode rules in one call.
@@ -120,7 +136,6 @@ impl Context {
         }
         // Enumerate only vocabulary substrings of terms, never a dense
         // state × vocabulary product. Prefix states are shared across terms.
-        let mut visited = 0;
         let mut edges = 0;
         for (spelling, line) in spellings.zip(lines.lines()) {
             let line = normalize(line);
@@ -131,10 +146,6 @@ impl Context {
             let mut path = vec![(0, 0)];
             let mut p = 0;
             for (i, c) in s.char_indices() {
-                visited += 1;
-                if visited > 16384 || path.len() > 128 {
-                    return Err("Dictionary too large");
-                }
                 let prev = p;
                 if let Some(&n) = nodes[prev].next.get(&c) {
                     p = n
@@ -253,7 +264,18 @@ impl Context {
 
 #[cfg(test)]
 mod tests {
-    use super::Context;
+    use super::{Context, accepts_vocabulary};
+
+    #[test]
+    fn checks_terms_after_normalization() {
+        assert!(accepts_vocabulary(&"тест\r\n".repeat(512)));
+        assert!(!accepts_vocabulary(&"x\n".repeat(513)));
+        let row = "я".repeat(128) + "\n";
+        assert!(accepts_vocabulary(&row.repeat(128)));
+        assert!(!accepts_vocabulary(&(row.repeat(128) + "x")));
+        assert!(!accepts_vocabulary(&"a".repeat(129)));
+        assert!(!accepts_vocabulary(&" ".repeat(65_537)));
+    }
 
     fn total(terms: &str, tokens: &[&str]) -> f32 {
         // Exercise language filtering too. The original IDs are not contiguous.

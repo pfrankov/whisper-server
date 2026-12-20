@@ -4,9 +4,11 @@ import json
 import os
 from pathlib import Path
 import plistlib
-from release_version import expected_app_version
 import shutil
 import subprocess
+
+from package_corresponding_source import package as package_source
+from release_version import expected_app_version
 
 root = Path(os.environ['QA_ROOT'])
 app = root / 'DerivedData/Build/Products/Release/WhisperServer.app'
@@ -22,8 +24,8 @@ def run(*args):
 
 
 def digest(path):
-    return hashlib.sha256(path.read_bytes()).hexdigest()
-
+    with path.open('rb') as stream:
+        return hashlib.file_digest(stream, 'sha256').hexdigest()
 
 
 expected_version, expected_build = expected_app_version()
@@ -50,11 +52,10 @@ def inspect(bundle):
             'executable_sha256': digest(executable), 'whisper_framework_sha256': digest(framework)}
 
 
-source_archive = Path(run(
-    'python3', 'scripts/package_corresponding_source.py', '--app', str(app), '--output', str(output),
-    '--swift-checkouts', str(root / 'DerivedData/SourcePackages/checkouts'),
-    '--whisper', str(root / 'whisper.cpp'), '--whisper-revision', os.environ['WHISPER_REVISION']
-).decode().strip())
+source_archive = package_source(
+    app, output, root / 'DerivedData/SourcePackages/checkouts',
+    root / 'whisper.cpp', os.environ['WHISPER_REVISION'],
+)
 
 # Sign nested code first; the app alone receives its existing Release entitlements.
 run('codesign', '--force', '--sign', '-', str(app / 'Contents/Frameworks/whisper.framework'))

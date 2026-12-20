@@ -143,6 +143,7 @@ void tinyasr_file_free(tinyasr_file *f);
  * A batch result contains timed UTF-8 segments. Its storage belongs to the engine. */
 typedef struct tinyasr_batch tinyasr_batch;
 const char *tinyasr_catalog(void);
+int32_t tinyasr_accepts_vocabulary(const char *terms);
 const char *tinyasr_probe_language(const tinyasr_models *m, const float *pcm, size_t n);
 int32_t tinyasr_unpack(const uint8_t *gzip, size_t bytes, uint8_t *out, size_t expected);
 tinyasr_batch *tinyasr_batch_new(const uint8_t *asr, size_t asr_len, const char *language, const char *backend,

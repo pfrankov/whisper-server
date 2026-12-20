@@ -33,7 +33,7 @@ Use the API key configured on the server for authenticated LAN access. `tinyasr`
 
 ### Recognize specific names
 
-Use `prompt` for newline-separated spellings or supply `keywords[]` as repeated multipart fields. The CLI accepts `--prompt`. Hints bias the decoder toward plausible words and take precedence over automatic ranking. A hint does not force a global replacement. Keep the vocabulary within 512 lines and 64 KiB.
+Use `prompt` for newline-separated spellings or supply `keywords[]` as repeated multipart fields. The CLI accepts `--prompt`. Hints bias the decoder toward plausible words and take precedence over automatic ranking. A hint does not force a global replacement. The combined vocabulary accepts at most 512 lines and 64 KiB. Keep each entry within 128 normalized characters and the whole list within 16,384. Oversized lists return HTTP 400 before SSE starts.
 
 The recognizer compares acoustic alternatives with high-confidence words and recent word pairs from the same recording. It uses an additional local [word membership table](https://github.com/pfrankov/whisper-server/blob/3.1.1/ThirdParty/TinyASRGPU/ranking/README.md) for English, Russian, Ukrainian, German and French. Every new request starts with an empty recording dictionary. There is no shared history across users.
 

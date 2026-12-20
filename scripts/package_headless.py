@@ -60,7 +60,9 @@ def package():
                      "scripts/setup_gigaam.sh", "scripts/gigaam_worker.py"):
             (staging / path).parent.mkdir(exist_ok=True)
             shutil.copy2(root / path, staging / path)
-        shutil.copyfile(root / "docs/cli-install.md", staging / "README.md")
+        # The installation guide moves up one level in the console archive.
+        guide = (root / "docs/cli-install.md").read_text()
+        (staging / "README.md").write_text(guide.replace("](./", "](docs/"))
         shutil.copyfile(root / "jfk.wav", staging / "jfk.wav")
         metadata = dict(version=version, build=number, platform=platform_id, commit=git(root, "rev-parse", "HEAD"),
                         whisper_cpp_revision=components[0][2], swift=run("swift", "--version"), rust=run("rustc", "--version"),

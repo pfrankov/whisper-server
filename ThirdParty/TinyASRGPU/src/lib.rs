@@ -11,6 +11,7 @@ pub mod speaker;
 mod tzf;
 mod weights;
 
+pub use decoder::context::accepts_vocabulary;
 use decoder::Decoder;
 use fbank::Fbank;
 use graph::Plan;

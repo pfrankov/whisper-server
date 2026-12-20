@@ -7,6 +7,9 @@ extension FileTranscriptionRequest {
             throw Abort(.badRequest, reason: "Unsupported TinyASR language")
         }
         try ASRAPICapabilities.tiny.validate(format: format, stream: streaming, diarize: diarize, prompt: prompt)
+        guard TinyASRDecoder.acceptsVocabulary(prompt) else {
+            throw Abort(.badRequest, reason: TinyASRDecoder.Failure.invalidVocabulary.localizedDescription)
+        }
         parsed.choices = languageHints
         return parsed
     }
@@ -41,6 +44,8 @@ extension FileTranscriptionRequest {
                 if wordTimestamps { words.append(contentsOf: piece.timedWords) }
                 segments.append(.init(startTime: piece.start, endTime: piece.end, text: piece.text))
             }
+        } catch TinyASRDecoder.Failure.invalidVocabulary {
+            throw Abort(.badRequest, reason: TinyASRDecoder.Failure.invalidVocabulary.localizedDescription)
         } catch is ModelAsset.Failure {
             throw Abort(.serviceUnavailable, reason: "Could not prepare the requested TinyASR models")
         } catch TinyASRDecoder.Failure.invalidAudio {

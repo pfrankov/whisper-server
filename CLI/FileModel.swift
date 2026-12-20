@@ -119,6 +119,9 @@ enum FileModel: String, CaseIterable, Sendable {
         if let prompt, !prompt.isEmpty, !capabilities.allowsPrompt || prompt.utf8.contains(0) {
             throw Command.Invalid("Invalid or unsupported prompt for this model.")
         }
+        if self == .tinyASR, !TinyASRDecoder.acceptsVocabulary(prompt) {
+            throw TinyASRDecoder.Failure.invalidVocabulary
+        }
         guard let language, language != "auto" else { return }
         switch self {
         case .tinyASR:
