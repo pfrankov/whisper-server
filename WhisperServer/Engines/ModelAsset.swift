@@ -4,6 +4,7 @@ import CryptoKit
 import Crypto
 #endif
 import AsyncHTTPClient
+import NIOCore
 import Foundation
 import Synchronization
 #if os(Linux)
@@ -155,22 +156,52 @@ final class ModelAsset: Sendable {
 extension ModelAsset {
     func prepare(in directory: URL, offline: Bool, existingOnly: Bool = false) async throws -> URL {
         try await prepare(in: directory, offline: offline, existingOnly: existingOnly) { [self] url, staging in
-            guard FileManager.default.createFile(atPath: staging.path, contents: nil, attributes: [.posixPermissions: 0o600])
-            else { throw Failure("Cannot create a temporary model file.") }
-            let response = try await HTTPClient.shared.execute(
-                HTTPClientRequest(url: url.absoluteString), timeout: .seconds(600)
-            )
-            guard response.status == .ok else {
-                throw Failure("Could not download \(filename) (HTTP \(response.status.code)).")
+            let deadline = NIODeadline.now() + .seconds(600)
+            try await receive(to: staging) {
+                try await HTTPClient.shared.execute(HTTPClientRequest(url: url.absoluteString), deadline: deadline)
             }
-            let handle = try FileHandle(forWritingTo: staging)
-            defer { try? handle.close() }
-            var remaining = bytes
-            for try await chunk in response.body {
+        }
+    }
+
+    private struct Interrupted: Error {
+        let cause: Error
+    }
+
+    // Only a failed network read can restart this GET. File I/O, status and
+    // integrity failures must propagate without downloading the weights again.
+    private func readNetwork<Value>(_ operation: () async throws -> Value) async throws -> Value {
+        do { return try await operation() }
+        catch is CancellationError { throw CancellationError() }
+        catch { throw Interrupted(cause: error) }
+    }
+
+    func receive(to staging: URL, request: () async throws -> HTTPClientResponse) async throws {
+        guard FileManager.default.createFile(atPath: staging.path, contents: nil, attributes: [.posixPermissions: 0o600])
+        else { throw Failure("Cannot create a temporary model file.") }
+        let handle = try FileHandle(forWritingTo: staging)
+        defer { try? handle.close() }
+        for attempt in 0..<2 {
+            try Task.checkCancellation()
+            do {
+                let response = try await readNetwork(request)
+                guard response.status == .ok else {
+                    throw Failure("Could not download \(filename) (HTTP \(response.status.code)).")
+                }
+                var chunks = response.body.makeAsyncIterator()
+                var remaining = bytes
+                while let chunk = try await readNetwork({ try await chunks.next() }) {
+                    try Task.checkCancellation()
+                    remaining -= chunk.readableBytes
+                    guard remaining >= 0 else { throw Failure("Oversized model file: \(filename).") }
+                    try handle.write(contentsOf: Data(chunk.readableBytesView))
+                }
+                return
+            } catch let failure as Interrupted {
                 try Task.checkCancellation()
-                remaining -= chunk.readableBytes
-                guard remaining >= 0 else { throw Failure("Oversized model file: \(filename).") }
-                try handle.write(contentsOf: Data(chunk.readableBytesView))
+                guard attempt == 0 else { throw failure.cause }
+                try handle.truncate(atOffset: 0)
+                try handle.seek(toOffset: 0)
+                try await Task.sleep(for: .milliseconds(400))
             }
         }
     }

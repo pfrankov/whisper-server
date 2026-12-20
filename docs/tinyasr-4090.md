@@ -4,7 +4,7 @@ On December 20, 2026, CUDA processed an hour of Russian speech **2.16× as fast 
 
 ## Native engine on Windows
 
-The [comparison executable](../ThirdParty/TinyASRGPU/examples/compare.rs) runs both backends in one Windows process. It calls the same Rust file engine as the Swift console. The PC had a GeForce RTX 4090 (24,564 MiB), an Intel Core i7-11700KF and NVIDIA driver 581.29. The CUDA libraries came from Toolkit 12.1. The measurement starts at `Engine::begin` with decoded mono audio in memory and ends after the last ranked, timed result. It includes window selection, audio processing, encoder, greedy search, beam 4, local vocabulary updates, ranking and missing-speech checks. File reads, setup, hashing and scoring are outside the timer.
+The [comparison executable](https://github.com/pfrankov/whisper-server/blob/main/ThirdParty/TinyASRGPU/examples/compare.rs) runs both backends in one Windows process. It calls the same Rust file engine as the Swift console. The PC had a GeForce RTX 4090 (24,564 MiB), an Intel Core i7-11700KF and NVIDIA driver 581.29. The CUDA libraries came from Toolkit 12.1. The measurement starts at `Engine::begin` with decoded mono audio in memory and ends after the last ranked, timed result. It includes window selection, audio processing, encoder, greedy search, beam 4, local vocabulary updates, ranking and missing-speech checks. File reads, setup, hashing and scoring are outside the timer.
 
 | Queue | Backend | Batches | Median | Range | Real time |
 |---|---|---:|---:|---:|---:|

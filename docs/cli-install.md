@@ -7,7 +7,9 @@ and any Metal libraries together. Run the following in the extracted directory.
 - **Linux** targets Ubuntu 26.04 x86-64 with the Swift 6.4 runtime and the Vulkan loader
   (`libvulkan1`). The GPU is optional. The Ubuntu release includes Vulkan support.
   For Whisper and Parakeet, build from source with the CUDA toolkit for native CUDA.
-  TinyASR uses Vulkan on Linux.
+  TinyASR automatically selects Vulkan for long recordings. To use NVIDIA CUDA for
+  TinyASR files, add `--tinyasr-backend cuda` to `transcribe` or `serve` and install
+  the [CUDA 12 runtime libraries](./tinyasr.md#choose-a-file-backend).
 - **Both platforms** use FFmpeg 7 or later on PATH for compressed audio. The included
   WAV file and TinyASR work offline without FFmpeg or additional model downloads.
 
