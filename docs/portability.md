@@ -57,10 +57,13 @@ The default model is TinyASR. It chooses native CPU processing for short clips a
 |---|---|---|
 | Whisper and Parakeet | Metal | CUDA or Vulkan, including supported AMD and integrated GPUs |
 | Cohere Nano, Cohere Full and Nemotron Unified | PyTorch MPS | PyTorch CUDA or ROCm |
-| TinyASR long files and speaker estimation | Metal | Vulkan |
-| TinyASR live and short clips, Nemotron English, Nemotron Multilingual and GigaAM | CPU | CPU |
+| TinyASR file recognition | Metal | Vulkan in Auto, [CUDA on request](tinyasr.md#choose-a-file-backend) |
+| TinyASR speaker estimation | Metal | Vulkan |
+| TinyASR live and short clips in Auto, Nemotron English, Nemotron Multilingual and GigaAM | CPU | CPU |
 
 TinyASR shares acoustic projections between greedy and beam-4 decoding. It uses the CPU for preprocessing and context ranking. The optional sherpa-onnx speaker worker for other models uses the CPU. A host without a usable hardware adapter can run TinyASR on CPU. Inspect the file backend after recognition in `/v1/audio/transcriptions/status`.
+
+The TinyASR CUDA path loads the driver, [NVRTC](https://docs.nvidia.com/cuda/nvrtc/index.html) and [cuBLAS](https://docs.nvidia.com/cuda/cublas/index.html) at runtime. You can compile it without a CUDA SDK. The new flag selects only TinyASR file recognition. [RTX 4090 measurements and commands](tinyasr-4090.md)
 
 The native Whisper and Parakeet builds compile Metal kernels ahead of time on macOS. On Linux the build detects a CUDA 12+
 toolkit with nvcc and cuBLAS and/or the Vulkan SDK. On Ubuntu install

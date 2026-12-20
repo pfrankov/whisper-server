@@ -27,6 +27,13 @@ fn fold(s: &str) -> String {
         .collect()
 }
 
+// A gap of exactly eight frames is 320 ms regardless of the batch offset.
+// Round to the original PCM grid before applying inclusive time thresholds.
+fn within(start: f64, end: f64, seconds: f64) -> bool {
+    let rate = crate::audio::RATE as f64;
+    ((end - start) * rate).round() <= seconds * rate
+}
+
 impl Reading {
     fn new(decoded: &Decoded, start: f64, end: f64) -> Self {
         let at = |frame: usize| end.min(start + frame.saturating_sub(8) as f64 * 0.04);
@@ -42,7 +49,7 @@ impl Reading {
                 at(decoded.frames[code_unit] as usize).max(words.last().map_or(start, |w| w.end));
             let tail = end.min((onset + 0.04).max(at(decoded.frames[limit - 1] as usize + 1)));
             if let Some(last) = words.last_mut()
-                && onset - last.end <= 0.32
+                && within(last.end, onset, 0.32)
             {
                 last.end = onset;
             }
@@ -75,10 +82,10 @@ impl Reading {
         let mut j = 0;
         let mut missing = None;
         for word in &self.words {
-            while j < next.words.len() && next.words[j].end < word.start - 0.16 {
+            while j < next.words.len() && !within(next.words[j].end, word.start, 0.16) {
                 j += 1;
             }
-            if j < next.words.len() && next.words[j].start <= word.end + 0.16 {
+            if j < next.words.len() && within(word.end, next.words[j].start, 0.16) {
                 missing = None;
                 continue;
             }
@@ -248,7 +255,7 @@ impl Ranker {
                 self.terms.put(key.clone(), (hits + 1).min(2), 1024);
             }
             if let Some(prev) = previous
-                && w.start - prev.end <= 0.6
+                && within(prev.end, w.start, 0.6)
             {
                 self.pairs
                     .put(format!("{} {key}", prev.key), self.index, 512);
@@ -401,6 +408,18 @@ mod tests {
             margins: vec![48; frames.len()],
             frames,
             ..Decoded::default()
+        }
+    }
+    #[test]
+    fn a_batch_offset_cannot_change_the_gap_between_words() {
+        let mut sample = result("a b", 0);
+        for at in [0., 0.2, 600.12, 1800.8] {
+            sample.frames = vec![8, 8, 17];
+            let text = Reading::new(&sample, at, at + 1.);
+            assert_eq!(text.words[0].end, text.words[1].start);
+            sample.frames[2] += 1;
+            let text = Reading::new(&sample, at, at + 1.);
+            assert!(text.words[0].end < text.words[1].start);
         }
     }
     #[test]

@@ -1,11 +1,14 @@
 //! Native file recognition. Each request owns its vocabulary and timeline.
 //! The reusable device, window planner and acoustic weights belong to one model.
-use crate::rank::Ranker;
 use crate::decoder::History;
+use crate::fbank::Fbank;
+use crate::rank::Ranker;
 use crate::{Recognizer, audio, decoder::Decoded};
 use pollster::block_on;
 
 pub struct Engine {
+    #[cfg(all(feature = "gpu", any(target_os = "linux", target_os = "windows")))]
+    cuda: Option<crate::gpu::cuda::Cuda>,
     model: Recognizer,
     boundary: audio::Boundary,
     width: usize,
@@ -23,6 +26,39 @@ pub struct Segment {
 
 type Window = (usize, usize, Vec<f32>);
 
+// Prepare independent windows concurrently, then decode and update both
+// vocabulary histories in recording order. Short and streaming calls stay serial.
+fn features(bank: &Fbank, pcm: &[f32], windows: &mut [Window], refine: bool) -> Result<(), String> {
+    let fill = |group: &mut [Window]| {
+        for (offset, length, frame) in group {
+            let raw = &pcm[*offset..*offset + *length];
+            *frame = if refine {
+                let mut samples = raw.to_vec();
+                audio::lift_quiet_speech(&mut samples);
+                bank.features(&samples)
+            } else {
+                bank.features(raw)
+            };
+        }
+    };
+    if windows.len() < 12 {
+        fill(windows);
+        return Ok(());
+    }
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
+    let size = windows.len().div_ceil(workers);
+    std::thread::scope(|scope| {
+        let (first, rest) = windows.split_at_mut(size);
+        for group in rest.chunks_mut(size) {
+            std::thread::Builder::new()
+                .spawn_scoped(scope, move || fill(group))
+                .map_err(|e| format!("Could not start TinyASR audio worker: {e}"))?;
+        }
+        fill(first);
+        Ok(())
+    })
+}
+
 // If a device was lost during inference, only the first window ran on the CPU.
 // Resume at the next speech window, skipping any digital silence in between.
 fn completed_samples(
@@ -39,8 +75,28 @@ fn completed_samples(
 
 impl Engine {
     pub fn new(weights: &[u8], language: &str, backend: &str) -> Result<Self, String> {
-        let model = block_on(Recognizer::load(weights, language, backend))?;
+        // CUDA and Vulkan share the same model reader and host-side tables.
+        // Do not create a second GPU adapter for an explicit CUDA request.
+        let native_cuda = backend == "cuda";
+        #[cfg(not(all(feature = "gpu", any(target_os = "linux", target_os = "windows"))))]
+        if native_cuda {
+            return Err("CUDA is unavailable on this platform".into());
+        }
+        let model = block_on(Recognizer::load(
+            weights,
+            language,
+            if native_cuda { "cpu" } else { backend },
+        ))?;
         Ok(Self {
+            #[cfg(all(feature = "gpu", any(target_os = "linux", target_os = "windows")))]
+            cuda: if native_cuda {
+                Some(crate::gpu::cuda::Cuda::new(
+                    &model.encoder.weights,
+                    &model.encoder.template,
+                )?)
+            } else {
+                None
+            },
             model,
             boundary: audio::Boundary::for_language(language),
             width: 1,
@@ -57,6 +113,10 @@ impl Engine {
     }
 
     pub fn backend(&self) -> &str {
+        #[cfg(all(feature = "gpu", any(target_os = "linux", target_os = "windows")))]
+        if let Some(cuda) = &self.cuda {
+            return &cuda.name;
+        }
         self.model.backend()
     }
 
@@ -65,6 +125,11 @@ impl Engine {
         self.draft = Ranker::new(&self.language, terms);
         self.improved = Ranker::new(&self.language, terms);
         self.width = 1;
+        #[cfg(all(feature = "gpu", any(target_os = "linux", target_os = "windows")))]
+        if let Some(cuda) = &mut self.cuda {
+            cuda.prepare(&mut self.model.decoder)?;
+            self.width = crate::gpu::cuda::WINDOWS;
+        }
         #[cfg(feature = "gpu")]
         if let Some(gpu) = &mut self.model.encoder.gpu {
             let prepare = block_on(gpu.prepare_search(&mut self.model.decoder));
@@ -82,6 +147,10 @@ impl Engine {
             return Ok(vec![]);
         };
         let model = &mut self.model;
+        #[cfg(all(feature = "gpu", any(target_os = "linux", target_os = "windows")))]
+        if let Some(cuda) = &mut self.cuda {
+            return cuda.recognize(&model.encoder.template, &mut model.decoder, inputs);
+        }
         #[cfg(feature = "gpu")]
         if let Some(gpu) = &mut model.encoder.gpu {
             let run = block_on(gpu.recognize(&model.encoder.template, &mut model.decoder, inputs));
@@ -131,20 +200,16 @@ impl Engine {
                 break;
             }
             let n = self.boundary.cut(rest, rest.len())?;
-            let raw = &rest[..n];
-            let bank = &self.model.fbank;
-            let frame = if self.model.decoder.refine {
-                let mut x = raw.to_vec();
-                audio::lift_quiet_speech(&mut x);
-                bank.features(&x)
-            } else {
-                bank.features(raw)
-            };
-            if !frame.iter().all(|&v| v == f32::EPSILON.ln()) {
-                windows.push((consumed, n, frame));
-            }
+            windows.push((consumed, n, Vec::new()));
             consumed += n;
         }
+        features(
+            &self.model.fbank,
+            pcm,
+            &mut windows,
+            self.model.decoder.refine,
+        )?;
+        windows.retain(|w| !w.2.iter().all(|&v| v == f32::EPSILON.ln()));
         let inputs: Vec<_> = windows.iter().map(|w| w.2.as_slice()).collect();
         let results = self.infer(&inputs, &cpu)?;
         consumed = completed_samples(&windows, consumed, self.width, results.len())?;
@@ -177,6 +242,30 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::completed_samples;
+
+    #[test]
+    fn batch_features_keep_the_serial_order_and_gain() {
+        use super::{Fbank, Window, features};
+        let bank = Fbank::new();
+        let pcm: Vec<_> = (0..17 * 6400)
+            .map(|i| {
+                if i % 6400 < 4000 {
+                    0.
+                } else {
+                    0.005 * (i as f32 * 0.17).sin()
+                }
+            })
+            .collect();
+        for refined in [true, false] {
+            let mut batch: Vec<Window> = (0..17).map(|i| (i * 6400, 6400, vec![])).collect();
+            let mut serial = batch.clone();
+            features(&bank, &pcm, &mut batch, refined).unwrap();
+            for item in &mut serial {
+                features(&bank, &pcm, std::slice::from_mut(item), refined).unwrap();
+            }
+            assert_eq!(serial, batch);
+        }
+    }
 
     #[test]
     fn device_loss_retains_the_unprocessed_audio() {

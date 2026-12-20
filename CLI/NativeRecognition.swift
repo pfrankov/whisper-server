@@ -17,7 +17,7 @@ actor NativeRecognition {
 
     private let threads = Int32(max(1, min(4, ProcessInfo.processInfo.activeProcessorCount)))
     nonisolated let model: FileModel
-    private let pointer: OpaquePointer
+    private var pointer: OpaquePointer?
     nonisolated let backend: ComputeBackend
 
     init(model: FileModel, file: URL) throws {
@@ -40,12 +40,22 @@ actor NativeRecognition {
         pointer = loaded
     }
 
-    deinit {
+    private static func release(_ pointer: OpaquePointer?, model: FileModel) {
+        guard let pointer else { return }
         if model.isParakeet { parakeet_free(pointer) } else { whisper_free(pointer) }
+    }
+
+    deinit { Self.release(pointer, model: model) }
+
+    // This actor's serial executor drains any native call before the free.
+    func close() {
+        Self.release(pointer, model: model)
+        pointer = nil
     }
 
     func recognize(_ samples: [Float], language: String?, prompt: String?) throws
         -> [WhisperSubtitleFormatter.TranscriptionSegment] {
+        guard let pointer else { throw CancellationError() }
         let rate = Int(AudioFileLimits.targetRate)
         var segments = [WhisperSubtitleFormatter.TranscriptionSegment]()
         if model.isParakeet {

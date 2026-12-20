@@ -104,6 +104,7 @@ pub unsafe extern "C" fn tinyasr_batch_backend(batch: *const Batch) -> *const c_
         return ptr::null();
     };
     match batch.engine.backend().split_whitespace().next() {
+        Some("CUDA") => c"cuda".as_ptr(),
         Some("Metal") => c"metal".as_ptr(),
         Some("Vulkan") => c"vulkan".as_ptr(),
         _ => c"cpu".as_ptr(),

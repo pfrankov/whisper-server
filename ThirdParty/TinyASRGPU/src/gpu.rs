@@ -1,6 +1,8 @@
 //! The same WGSL program executes in the browser and on native adapters.
 //! Each encoder batch costs one submission. A complete token search has one readback.
 mod batch;
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+pub(crate) mod cuda;
 mod search;
 mod speaker;
 mod tune;

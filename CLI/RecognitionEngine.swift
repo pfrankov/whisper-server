@@ -4,6 +4,8 @@ import Foundation
 /// One resident ggml context. The upload lease covers both model loading and decoding.
 actor RecognitionEngine {
     private var context: NativeRecognition?
+    private var loading: Task<NativeRecognition, Error>?
+    private var stopped = false
     private var external: (model: FileModel, language: String?, session: RecognitionSession)?
     private weak var liveSession: RecognitionSession?
     nonisolated let directory: URL
@@ -17,8 +19,25 @@ actor RecognitionEngine {
         parakeet_log_set({ _, _, _ in }, nil)
     }
 
+    // Vapor routes can outlive the listener. Release the last ggml allocation
+    // before the process destroys the global Metal device registry.
+    func shutdown() async {
+        stopped = true
+        let resident = context
+        let pending = loading
+        let worker = external?.session
+        context = nil
+        external = nil
+        await resident?.close()
+        if let pending, let loaded = try? await pending.value { await loaded.close() }
+        await worker?.close()
+        await liveSession?.close()
+    }
+
     func makeLiveSession(model: FileModel, language: String?) async throws -> RecognitionSession {
+        guard !stopped else { throw CancellationError() }
         let session = try await RecognitionSession.make(model: model, language: language, live: true)
+        guard !stopped else { await session.close(); throw CancellationError() }
         liveSession = session
         return session
     }
@@ -37,24 +56,34 @@ actor RecognitionEngine {
     }
 
     func prepare(_ model: FileModel, language: String?) async throws {
+        guard !stopped else { throw CancellationError() }
         if model.usesWorker {
             if let external, external.model == model, external.language == language, external.session.running { return }
             context = nil
             external = nil
-            external = (model, language, try await RecognitionSession.make(model: model, language: language, live: false))
+            let worker = try await RecognitionSession.make(model: model, language: language, live: false)
+            guard !stopped else { await worker.close(); throw CancellationError() }
+            external = (model, language, worker)
             return
         }
         guard model != resident, let asset = model.asset else { return }
         let file = try await asset.prepare(in: directory, offline: offline)
         try Task.checkCancellation()
+        guard !stopped else { throw CancellationError() }
         context = nil
         external = nil
-        let prepared = try await withCheckedThrowingContinuation { (reply: CheckedContinuation<NativeRecognition, Error>) in
-            DispatchQueue.global(qos: .userInitiated).async {
-                reply.resume(with: Result { try NativeRecognition(model: model, file: file) })
+        let pending = Task {
+            try await withCheckedThrowingContinuation { (reply: CheckedContinuation<NativeRecognition, Error>) in
+                DispatchQueue.global(qos: .userInitiated).async {
+                    reply.resume(with: Result { try NativeRecognition(model: model, file: file) })
+                }
             }
         }
+        loading = pending
+        defer { loading = nil }
+        let prepared = try await pending.value
         try Task.checkCancellation()
+        guard !stopped else { throw CancellationError() }
         context = prepared
     }
 

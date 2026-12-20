@@ -1,5 +1,8 @@
 import CWhisper
 import Foundation
+#if os(Linux)
+import Glibc
+#endif
 
 @main
 enum WhisperServerCLI {
@@ -16,10 +19,19 @@ enum WhisperServerCLI {
         do {
             guard let executable = Bundle.main.executableURL else { throw CocoaError(.fileNoSuchFile) }
             let command = try Command(arguments: arguments, executable: executable.resolvingSymlinksInPath())
+            #if os(Linux)
+            // A headless WSL session can inherit a WSLg socket whose compositor
+            // never replies. Do not let Vulkan wait for a presentation surface.
+            if getenv("WSL_DISTRO_NAME") != nil {
+                unsetenv("WAYLAND_DISPLAY")
+                unsetenv("DISPLAY")
+            }
+            #endif
             let engine = RecognitionEngine(directory: command.models, offline: command.offline)
             func tinyASR() async throws -> TinyASRDecoder {
                 try await TinyASRService.load(
-                    from: command.models, threads: UInt32(max(1, min(4, ProcessInfo.processInfo.activeProcessorCount))), offline: command.offline
+                    from: command.models, threads: UInt32(max(1, min(4, ProcessInfo.processInfo.activeProcessorCount))),
+                    offline: command.offline, fileBackend: command.tinyASRBackend
                 )
             }
             switch command.action {

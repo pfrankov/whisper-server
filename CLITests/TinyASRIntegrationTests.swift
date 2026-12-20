@@ -3,6 +3,23 @@ import XCTest
 @testable import WhisperServerCLI
 
 final class TinyASRIntegrationTests: XCTestCase {
+    func testFileBackendSelectionIsExplicitAndScopedToTinyASR() throws {
+        func parse(_ arguments: [String]) throws -> Command {
+            try Command(arguments: arguments, executable: URL(fileURLWithPath: "/bin/whisper-server"))
+        }
+        XCTAssertEqual(try parse(["serve"]).tinyASRBackend, .auto)
+        for name in ["cpu", "metal", "vulkan", "cuda"] {
+            let flags = ["--tinyasr-backend", name]
+            XCTAssertEqual(try parse(["serve"] + flags).tinyASRBackend.rawValue, name)
+            XCTAssertEqual(try parse(["transcribe", "a.wav"] + flags).tinyASRBackend.rawValue, name)
+            XCTAssertThrowsError(try parse(["serve"] + flags + flags))
+        }
+        XCTAssertThrowsError(try parse(["serve", "--tinyasr-backend", "unknown"]))
+        XCTAssertThrowsError(try parse(["transcribe", "a.wav", "--model", "tiny-q5_1", "--tinyasr-backend", "cuda"]))
+        XCTAssertEqual(TinyASRDecoder.FileBackend.auto.forFile(accelerated: false), .cpu)
+        XCTAssertEqual(TinyASRDecoder.FileBackend.cuda.forFile(accelerated: false), .cuda)
+    }
+
     func testTinyASRUsesCatalogLanguagesAndPerRecordingVocabulary() throws {
         let command = try Command(arguments: [
             "transcribe", "sample.wav", "--model", "tinyasr", "--language", "de-DE",

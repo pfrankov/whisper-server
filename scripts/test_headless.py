@@ -289,13 +289,21 @@ def main():
         assert run("--version").startswith("WhisperServer ")
         help_text = run("--help")
         assert "serve" in help_text and "transcribe" in help_text, help_text
-        assert "Metal" in help_text and "Vulkan" in help_text and "without Python" in help_text, help_text
+        assert all(x in help_text for x in ("Metal", "Vulkan", "CUDA", "--tinyasr-backend", "without Python")), help_text
         assert "--diarize" in help_text and "TinyASR uses the CPU." not in help_text
         # Exercise adjacent model discovery when testing the staged distribution.
         model_options = [] if models == binary.parent / "TinyASRModels" else ["--models", models]
         transcript = run("transcribe", FIXTURE, "--language", "en", *model_options)
         check_text(transcript)
         print(f"CLI transcript: {transcript}", flush=True)
+        # Explicit device selection must never silently measure a CPU pass.
+        explicit = ["transcribe", FIXTURE, "--language", "en", "--offline", *model_options, "--tinyasr-backend"]
+        assert run(*explicit, "cpu") == transcript
+        missing_gpu = subprocess.run(
+            [binary, *explicit, "cuda"], cwd=work, env=dict(env, CUDA_VISIBLE_DEVICES="-1"),
+            text=True, capture_output=True, timeout=30,
+        )
+        assert missing_gpu.returncode == 1 and "CUDA" in missing_gpu.stderr and not missing_gpu.stdout, missing_gpu
         local_env = {k: v for k, v in env.items() if k != "WHISPER_RUNTIME_DIR"}
         speaker_args = [binary, "transcribe", FIXTURE, "--language", "en", "--diarize", *model_options]
         labeled = json.loads(subprocess.check_output(speaker_args, cwd=work, env=local_env, timeout=300))

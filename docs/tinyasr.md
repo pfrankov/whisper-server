@@ -112,8 +112,37 @@ The console stores optional packs and speaker models in `--models` or the adjace
 ## How files run
 
 - Quality mode runs automatically. The decoder shares one acoustic projection between a greedy pass and beam search with width four. It retains the first reading if the second drops consecutive, well-supported words. Russian and Ukrainian use a 200 ms low-energy boundary window. Other languages use 120 ms.
-- Short clips use native CPU encoding. Longer recordings with a stable language can use Metal on Apple Silicon or Vulkan on Linux. Available devices, the chosen language, batch size, and local CPU work affect throughput. The server reports the actual file backend on the status endpoint.
+- With the default settings, short clips use native CPU encoding. Longer recordings with a stable language can use Metal on Apple Silicon or Vulkan on Linux. Available devices, the chosen language, batch size, and local CPU work affect throughput. The server reports the actual file backend on the status endpoint.
 - Plain file SSE sends committed text incrementally. Live microphone sessions use the native streaming model, cache unchanged audio features, and keep a bounded draft. They can revise that draft until a commit.
+
+## Choose a file backend
+
+The new option is available in source builds after 3.1.1. The published 3.1.1 binaries predate this option.
+Build with [the console instructions](portability.md) and choose a device when starting either command.
+
+```sh
+.build/headless/whisper-server transcribe meeting.wav --language en --tinyasr-backend cuda
+.build/headless/whisper-server serve --tinyasr-backend cuda
+```
+
+| Value | File processing |
+| --- | --- |
+| `auto` | Default. Uses the existing Metal or Vulkan policy for long recordings and CPU for short clips. |
+| `cpu` | Keeps TinyASR file recognition on the CPU. |
+| `metal` | Requires Apple Metal. |
+| `vulkan` | Requires a hardware Vulkan adapter. |
+| `cuda` | Requires NVIDIA device 0 with compute capability 7.5 or newer and CUDA 12 libraries. |
+
+On Linux make the driver, `libnvrtc.so.12`, the matching NVRTC builtins and `libcublas.so.12` visible to the dynamic loader. No Python process or CUDA compiler executable is needed for TinyASR. Compilation of the embedded kernels happens on first use. The process keeps the compiled code when it releases the idle model.
+
+An explicit choice also applies to short files and file SSE. If it cannot be honored, the request fails. The HTTP request schema, live CPU decoder, speaker analysis and other models keep their existing behavior. To check the actual device after a request, use the status endpoint while the model is resident.
+
+```sh
+curl -fsS http://127.0.0.1:12017/v1/audio/transcriptions -F model=tinyasr -F language=en -F file=@jfk.wav
+curl -fsS 'http://127.0.0.1:12017/v1/audio/transcriptions/status?model=tinyasr&mode=batch'
+```
+
+The CUDA response reports `"device":"gpu"` and `"backend":"cuda"`. See [matched CUDA and Vulkan measurements](tinyasr-4090.md) for timings with the same recording and settings.
 
 ## Verify the catalog
 
