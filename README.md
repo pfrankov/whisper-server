@@ -172,7 +172,8 @@ or prompts. For Russian, use TinyASR or a multilingual model that supports Russi
 and all three Nemotron variants support `diarize=true` on JSON responses (including
 `verbose_json`) and on streamed JSON. Cohere supports speaker labels on JSON, including
 streamed JSON. With diarization enabled, the server returns the labels with the final
-transcript. TinyASR also supports labeled files and file SSE. Whisper and GigaAM do not provide speaker labels. The bidirectional WebSocket does not currently return speaker labels.
+transcript. TinyASR can label files, file SSE and the native microphone WebSocket.
+Whisper and GigaAM do not provide speaker labels.
 
 #### Model availability
 
@@ -248,9 +249,15 @@ be used offline. See [generation and release assets](docs/api/README.md).
 #### Live audio input
 
 Connect to `ws://localhost:12017/v1/audio/transcriptions/live?language=en`.
-Unlike the multipart endpoint, the WebSocket carries audio and text in both
-directions at the same time. If `model` is omitted, it still uses TinyASR
-(`en`, `ru`, `uk` or `auto`), independent of the menu's batch selection.
+The WebSocket carries audio and text in both directions. It defaults to TinyASR
+regardless of the menu's batch selection. Use `auto` for the three bundled languages
+or specify any language in the [pack catalog](docs/tinyasr.md#language-selection-and-storage).
+
+For microphone speaker labels, connect to
+`ws://localhost:12017/v1/audio/transcriptions/live?language=en&diarize=true`.
+TinyASR sends [speaker updates](docs/tinyasr.md#live-speaker-labels) while audio is arriving.
+Check `capabilities.live_diarization` in `GET /v1/models` before enabling this extension.
+The separate OpenAI Realtime subset returns a single transcript on commit.
 
 Cohere Transcribe 2 Nano live uses voice activity detection and ordinary Cohere inference on
 bounded utterances. It returns revisable snapshots while PCM is still arriving
@@ -291,7 +298,7 @@ TinyASR model or external GigaAM worker still returns HTTP 503.
 The existing LAN API-key requirement also applies at upgrade. Direct browser
 connections must be from the same loopback origin. For a web client hosted
 elsewhere, use an authenticated same-origin gateway, not an API key in the URL.
-The server allows 4 live sessions in total and one large-model or additional-pack session at a time, 8 KiB per binary
+The server allows 4 live sessions in total and one session using a large model, an additional pack or live speaker labels at a time, 8 KiB per binary
 message (an even number of bytes), 10 s of queued audio, 20 s without client messages
 once ready, and 10 minutes of audio per connection. For changes to multipart responses, see [the file streaming migration notes](#openai-compatible-file-transcription).
 

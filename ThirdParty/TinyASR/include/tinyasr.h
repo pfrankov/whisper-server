@@ -163,6 +163,10 @@ int32_t tinyasr_speakers_begin(tinyasr_speakers *s, size_t samples);
 int32_t tinyasr_speakers_enroll(tinyasr_speakers *s, const float *pcm, size_t n);
 int32_t tinyasr_speakers_step(tinyasr_speakers *s, const float *pcm, size_t n);
 const char *tinyasr_speakers_finish(tinyasr_speakers *s);
+/* Live only. Use a separate engine per session. Pass up to 4096 samples or finish with no input.
+ * Returns borrowed JSON turns, an empty string before the next analysis, or NULL on failure.
+ * Retains the current overlap and completed observations until the engine is freed. */
+const char *tinyasr_speakers_live(tinyasr_speakers *s, const float *pcm, size_t n, int32_t finish);
 void tinyasr_speakers_free(tinyasr_speakers *s);
 
 #ifdef __cplusplus

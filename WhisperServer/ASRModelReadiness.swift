@@ -45,8 +45,7 @@ extension ASRModelReadiness {
     private static func resolve(_ options: Options, mode: Mode, models: ModelManager) throws -> Target {
         let language = ASRLanguage.normalize(options.language)
         if mode == .live {
-            guard options.diarize != true else { throw Abort(.badRequest, reason: "Live audio does not support diarization") }
-            return .live(try MacLiveASR.catalog.resolve(options.model, language))
+            return .live(try MacLiveASR.catalog.resolve(options.model, language, options.diarize == true))
         }
         let trimmed = options.model?.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let id = (trimmed?.isEmpty == false ? trimmed : nil) ?? defaults(for: models).batch else {
@@ -88,7 +87,9 @@ extension ASRModelReadiness {
         switch target {
         case .live(let selection):
             if selection.id == TinyASRService.id {
-                let verified = await TinyASRService.resources.verified(TinyASRDecoder.Language.parse(options.language) ?? .auto)
+                let verified = await TinyASRService.resources.verified(
+                    TinyASRDecoder.Language.parse(options.language) ?? .auto, speakers: options.diarize == true
+                )
                 available = selection.available && verified
                 let loaded = await TinyASRService.isResident
                 resident = available && loaded

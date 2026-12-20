@@ -102,6 +102,50 @@ def check_overload(base):
         assert message == {"type": "error", "code": "overloaded"}, message
 
 
+def check_live_speakers(base, fixture):
+    """The ordinary text stays authoritative, even when speaker assignments change."""
+    for invalid in ("diarize=yes", "diarize=false&response_format=diarized_json", "model=gigaam-v4-rnnt&diarize=true"):
+        with Client(base, query=invalid, status=400):
+            pass
+    with wave.open(str(fixture)) as wav:
+        pcm = wav.readframes(wav.getnframes())
+    with Client(base, query="language=en&diarize=true") as client:
+        client.socket.settimeout(60)
+        assert client.receive()["type"] == "ready"
+        segments, committed, final = [], "", False
+        for offset in range(0, len(pcm), 6400):
+            client.send(2, pcm[offset:offset + 6400])
+            time.sleep(0.04)
+        client.send(1, b'{"type":"finish"}')
+        while (message := client.receive())["type"] != "end":
+            assert message["type"] == "transcript", message
+            for event in message["events"]:
+                assert not final, event
+                if event["type"] == "commit":
+                    for word in event["words"]:
+                        committed += ("" if not committed or word.get("join") else " ") + word["text"]
+                if event["type"] == "speakers":
+                    assert 0 <= event["from"] <= len(segments)
+                    segments[event["from"]:] = event["segments"]
+                    final = event["final"]
+        assert final and "your country" in committed.lower()
+        assert "".join(s["text"] for s in segments) == committed
+        assert {s["speaker"] for s in segments} == {"A"}
+        assert all(s["type"] == "transcript.text.segment" and s["id"] == f"seg_{i}"
+                   and 0 <= s["start"] <= s["end"] <= len(pcm) / 32000 for i, s in enumerate(segments))
+    # A completed recording must release its exclusive slot before the next upgrade.
+    with Client(base, query="language=en&response_format=diarized_json") as client:
+        assert client.receive()["type"] == "ready"
+        client.send(2, bytes(6400))
+        client.send(1, b'{"type":"finish"}')
+        updates = []
+        while (message := client.receive())["type"] != "end":
+            assert message["type"] == "transcript", message
+            updates.extend(e for e in message["events"] if e["type"] == "speakers")
+        assert updates == [{"type": "speakers", "from": 0, "segments": [], "final": True}], updates
+    print("Live speaker segments matched commits. Immediate reuse and silence passed.", flush=True)
+
+
 def check_live(base, fixture):
     host = urllib.parse.urlsplit(base)
     for origin in ("https://example.test", "null", f"http://localhost.example.test:{host.port}",

@@ -100,7 +100,7 @@ a live session to inspect its separate worker. Status requests never start a mod
 
 `GET /v1/models` lists the available engines. Select a file default with `--model` or override
 it per request. `GET /v1/audio/transcriptions/status?model=tiny-q5_1` inspects local availability
-and residency without downloading weights. The live default remains TinyASR.
+and residency without downloading weights. The live default remains TinyASR. It also accepts [speaker labels during microphone capture](tinyasr.md#live-speaker-labels) on the native WebSocket.
 
 `POST /v1/audio/transcriptions` accepts PCM16 RIFF/WAV (mono or stereo, 8–48 kHz) and
 compressed MP3, M4A, AAC, FLAC, OGG and WebM via FFmpeg. The multipart limit is 128 MiB

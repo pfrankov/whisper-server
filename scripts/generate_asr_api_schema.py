@@ -37,7 +37,7 @@ CAPS = {
     "file_formats": array(FMT), "stream_formats": array(FMT), "stream_output": OUTCOME,
     "diarization_formats": array(FMT), "stream_diarization_formats": array(FMT),
     "stream_output_with_diarization": OUTCOME, "language_policy": token("fixed", "automatic", "selectable"),
-    "language_codes": array(S), "allows_prompt": B, "live_audio": B,
+    "language_codes": array(S), "allows_prompt": B, "live_audio": B, "live_diarization": B,
 }
 DEVICE = {
     "device": token("cpu", "gpu"),
@@ -92,7 +92,11 @@ D["LegacyLiveCommit"] = event("commit", {"words": array(ref("LegacyLiveWord"))})
 D["LegacyLiveSnapshot"] = event("snapshot", {"text": S})
 D["LegacyLiveLanguage"] = event("language", {"lang": S})
 D["LegacyLiveEOU"] = event("eou", {"at": N, "p": typ("number", minimum=0, maximum=1)})
-D["LegacyLiveDelta"] = union("LegacyLivePartial", "LegacyLiveCommit", "LegacyLiveSnapshot", "LegacyLiveLanguage", "LegacyLiveEOU")
+D["LegacyLiveSpeakers"] = event("speakers", {
+    "from": typ("integer", minimum=0), "segments": array(ref("TranscriptionTextSegment")), "final": B,
+})
+D["LegacyLiveDelta"] = union("LegacyLivePartial", "LegacyLiveCommit", "LegacyLiveSnapshot", "LegacyLiveLanguage",
+                             "LegacyLiveEOU", "LegacyLiveSpeakers")
 D["LegacyLiveTranscript"] = event("transcript", {"events": array(ref("LegacyLiveDelta"))})
 D["LegacyLiveEnd"] = event("end", {})
 D["LegacyLiveError"] = event("error", {"code": S})
@@ -157,7 +161,9 @@ PATHS = {
     BASE + "/live": {"get": {
         "operationId": "upgradeNativeTranscription",
         "description": "Native WhisperServer WebSocket extension. After ready, send binary 16 kHz mono signed PCM16LE and a JSON finish event to finalize.",
-        "parameters": [param("model", ID), param("language", S)],
+        "parameters": [param("model", ID), param("language", S),
+                       param("diarize", description(B, "TinyASR only. Replace speaker segments starting at the supplied from index.")),
+                       param("response_format", token("json", "diarized_json"))],
         "responses": {"101": reply("Upgrade to the native WebSocket"), "default": reply("Upgrade was rejected")},
         "x-websocket": {"clientEvents": ref("LegacyLiveFinish"), "serverEvents": ref("LegacyLiveServerEvent")},
     }},
@@ -292,7 +298,9 @@ def verify(built):
     validates("LegacyLiveServerEvent", [
         {"type": "ready", "sample_rate": 16000, "encoding": "pcm_s16le", "channels": 1},
         {"type": "transcript", "events": [{"type": "snapshot", "text": "Hi"}]},
-    ], [{"type": "ready", "sample_rate": 24000, "encoding": "pcm_s16le", "channels": 1}])
+        {"type": "transcript", "events": [{"type": "speakers", "from": 0, "segments": [seg], "final": True}]},
+    ], [{"type": "ready", "sample_rate": 24000, "encoding": "pcm_s16le", "channels": 1},
+        {"type": "transcript", "events": [{"type": "speakers", "from": -1, "segments": [], "final": False}]}])
     validates("RealtimeClientEvent", [{"type": "input_audio_buffer.commit"},
                                       {"type": "input_audio_buffer.append", "event_id": "c1", "audio": "AAA="}],
               [{"type": "input_audio_buffer.append"}, {"type": "finish"}])

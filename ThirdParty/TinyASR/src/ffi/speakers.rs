@@ -2,10 +2,11 @@
 //! are cleared for each request before the first frame is processed.
 use super::{bytes, put, samples};
 use core::{ffi::c_char, ptr};
-use tinyasr_gpu::speaker::groups::Meeting;
+use tinyasr_gpu::speaker::groups::{Live, Meeting, Turn};
 
 pub struct Speakers {
     meeting: Meeting,
+    live: Live,
     out: Vec<u8>,
 }
 
@@ -25,6 +26,7 @@ pub unsafe extern "C" fn tinyasr_speakers_new(
     match Meeting::new(seg, voice, "auto") {
         Ok(meeting) => Box::into_raw(Box::new(Speakers {
             meeting,
+            live: Live::default(),
             out: vec![],
         })),
         Err(_) => ptr::null_mut(),
@@ -79,6 +81,36 @@ pub unsafe extern "C" fn tinyasr_speakers_finish(s: *mut Speakers) -> *const c_c
     let Ok(turns) = s.meeting.finish() else {
         return ptr::null();
     };
+    output(s, turns)
+}
+
+/// # Safety
+/// The engine belongs to this live session only. Each packet has n samples.
+/// A null return is a failure. An empty string means no new observations yet.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tinyasr_speakers_live(
+    s: *mut Speakers,
+    pcm: *const f32,
+    n: usize,
+    finish: i32,
+) -> *const c_char {
+    let Some(s) = (unsafe { s.as_mut() }) else {
+        return ptr::null();
+    };
+    if (pcm.is_null() && n > 0) || n > 4096 {
+        return ptr::null();
+    }
+    match s
+        .live
+        .push(&mut s.meeting, unsafe { samples(pcm, n) }, finish != 0)
+    {
+        Ok(Some(turns)) => output(s, turns),
+        Ok(None) => c"".as_ptr(),
+        Err(_) => ptr::null(),
+    }
+}
+
+fn output(s: &mut Speakers, turns: Vec<Turn>) -> *const c_char {
     let rows: Vec<_> = turns
         .into_iter()
         .map(|v| {

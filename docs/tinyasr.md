@@ -70,6 +70,30 @@ With speaker labels, the stream waits for the recording-wide grouping. Each `tra
 
 For the WhisperServer extension, use `diarize=true` with `json` or non-streaming `verbose_json` to receive `speaker_segments`. For individual word times use `response_format=verbose_json` and `timestamp_granularities[]=word` without diarization. You can also request `segment` in a second field. Timestamps are estimates. Only automatic chunking is supported.
 
+### Live speaker labels
+
+On the native microphone WebSocket, use `diarize=true` or `response_format=diarized_json` with TinyASR.
+For example, connect to `ws://localhost:12017/v1/audio/transcriptions/live?language=ru&diarize=true`.
+Check `/v1/audio/transcriptions/status?mode=live&model=tinyasr&language=ru&diarize=true` for local availability.
+Wait for `ready` before sending mono PCM16LE at 16 kHz. The first connection may download the same speaker models as a file request.
+
+The normal `partial` and `commit` events still carry the transcript. A `speakers` event in the same `events` array updates a separate list of labeled segments for committed words. Keep the first `from` entries and replace the remainder with `segments`. The array may be empty. Prepare to revise provisional labels as more voices arrive. Do not append labeled text to the plain transcript.
+
+```js
+const segments = [];
+function onTranscript(message) {
+  for (const event of message.events) {
+    if (event.type !== "speakers") continue;
+    segments.splice(event.from, segments.length - event.from, ...event.segments);
+    if (event.final) console.log(segments);
+  }
+}
+```
+
+Each segment has the same fields as a `transcript.text.segment` file event. After sending `{"type":"finish"}` for a nonempty recording, expect a final speaker update followed by `end`. If no voice is found the segments are empty and the original commits remain available. The recognizer keeps only the current overlap of raw audio for speaker analysis. It reuses completed observations and does not replay the recording at the end. A session can last up to 10 minutes.
+
+Named speaker references are available on uploaded files. The [OpenAI Realtime subset](openai-realtime-transcription.md) remains a separate, final-only transcription protocol.
+
 ## Language selection and storage
 
 The [catalog](https://github.com/pfrankov/whisper-server/blob/3.1.1/ThirdParty/TinyASRGPU/checkpoint.json) covers 94 language and script codes in 37 packs. The bundled pack includes English, Russian and Ukrainian. With no language hint, file recognition uses TinyLID and the bundled recognizer to choose among those three. Specify `language` for other languages. For several candidate languages use `languages[]` in place of `language`. Language variants sharing a pack use the same download. A language list guides file recognition. Live sessions take a single language code or use the bundled multilingual mode.

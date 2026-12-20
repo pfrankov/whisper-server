@@ -227,6 +227,27 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "diarize",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "description": "TinyASR only. Replace speaker segments starting at the supplied from index."
+            }
+          },
+          {
+            "name": "response_format",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "json",
+                "diarized_json"
+              ]
+            }
           }
         ],
         "responses": {
@@ -826,6 +847,9 @@
           },
           "live_audio": {
             "type": "boolean"
+          },
+          "live_diarization": {
+            "type": "boolean"
           }
         },
         "required": [
@@ -836,7 +860,8 @@
           "stream_diarization_formats",
           "language_policy",
           "allows_prompt",
-          "live_audio"
+          "live_audio",
+          "live_diarization"
         ]
       },
       "ModelStatus": {
@@ -1068,6 +1093,34 @@
           "p"
         ]
       },
+      "LegacyLiveSpeakers": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "type": "string",
+            "const": "speakers"
+          },
+          "from": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "segments": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TranscriptionTextSegment"
+            }
+          },
+          "final": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "type",
+          "from",
+          "segments",
+          "final"
+        ]
+      },
       "LegacyLiveDelta": {
         "oneOf": [
           {
@@ -1084,6 +1137,9 @@
           },
           {
             "$ref": "#/components/schemas/LegacyLiveEOU"
+          },
+          {
+            "$ref": "#/components/schemas/LegacyLiveSpeakers"
           }
         ]
       },

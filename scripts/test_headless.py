@@ -18,7 +18,7 @@ import uuid
 from openai_sse_contract import assert_transcript, read_stream
 from test_live_models import smoke as check_live_model
 from test_openai_realtime import check as check_realtime
-from test_tinyasr_live import check_live
+from test_tinyasr_live import check_live, check_live_speakers
 
 
 HOST = "127.0.0.1"
@@ -223,6 +223,7 @@ def check_server(process, port, transcript):
     assert model["id"] == MODEL and "tinyasr" in model["aliases"], model
     assert {"de", "ru", "uk", "en", "ja", "zh-Hant"} <= set(model["capabilities"]["language_codes"])
     assert model["capabilities"]["allows_prompt"] and "diarized_json" in model["capabilities"]["file_formats"]
+    assert {k for k, item in entries.items() if item["capabilities"]["live_diarization"]} == {MODEL}
     assert catalog["defaults"] == dict.fromkeys(("batch", "file_stream", "live"), MODEL), catalog
     status = request(port, ENDPOINT + "/status?model=tinyasr")
     assert status["model"] == MODEL and status["mode"] == "batch" and status["availability"] == "local", status
@@ -231,6 +232,8 @@ def check_server(process, port, transcript):
     check_native_models(port)
     base = f"http://{HOST}:{port}"
     check_live(base, FIXTURE)
+    assert request(port, ENDPOINT + "/status?mode=live&diarize=true")["availability"] == "local"
+    check_live_speakers(base, FIXTURE)
     check_realtime(base, FIXTURE)
     for name in sorted(optional):
         check_optional(port, name)

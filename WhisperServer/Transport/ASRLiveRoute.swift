@@ -147,20 +147,20 @@ enum ASRLiveRoute {
     }
 
     private static func selectModel(_ request: Request, catalog: LiveModelCatalog) throws -> LiveModel {
-        if let diarize = request.query[String.self, at: "diarize"]?.lowercased() {
-            guard diarize == "false" else {
-                throw Abort(.badRequest, reason: "Live audio does not support diarization; omit diarize or set it to false")
-            }
-        }
-        if let format = request.query[String.self, at: "response_format"],
-           format.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() != "json" {
-            throw Abort(.badRequest, reason: "Live audio emits JSON events only")
+        let setting = request.query[String.self, at: "diarize"]?.lowercased()
+        let format = request.query[String.self, at: "response_format"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? "json"
+        guard setting == nil || setting == "true" || setting == "false",
+              format == "json" || format == "diarized_json",
+              !(format == "diarized_json" && setting == "false") else {
+            throw Abort(.badRequest, reason: "Invalid live response format or diarize option")
         }
         if let prompt = request.query[String.self, at: "prompt"], !prompt.isEmpty {
             throw Abort(.badRequest, reason: "Live audio does not support prompt")
         }
         return try catalog.resolve(
-            request.query[String.self, at: "model"], request.query[String.self, at: "language"]
+            request.query[String.self, at: "model"], request.query[String.self, at: "language"],
+            setting == "true" || format == "diarized_json"
         )
     }
 
@@ -191,19 +191,24 @@ enum ASRLiveRoute {
         let activity = Activity(heavy: selection.heavy, cold: selection.downloadsMissingAssets && !selection.available)
         let backlog = Backlog()
         let worker = Task(priority: .userInitiated) {
-            defer {
-                continuation.finish()
-                sessions.leave(heavy: selection.heavy)
-            }
+            let finished: Bool
             do {
                 let session = try await selection.createSession()
-                await recognize(
+                finished = await recognize(
                     input, with: session, connection: connection, backlog: backlog, activity: activity
                 )
                 await session.close()
             } catch {
+                finished = false
                 await sendFailure(to: connection)
             }
+            continuation.finish()
+            sessions.leave(heavy: selection.heavy)
+            // A client may start its next recording immediately after receiving end.
+            guard finished, !Task.isCancelled, !socket.isClosed else { return }
+            connection.boundClosingHandshake()
+            try? await socket.send(#"{"type":"end"}"#)
+            try? await socket.close(code: .normalClosure)
         }
         let overflow: @Sendable () -> Void = {
             guard backlog.overflow() else { return }
@@ -260,7 +265,7 @@ enum ASRLiveRoute {
     private static func recognize(
         _ input: AsyncStream<Input>, with session: any LiveASRSession,
         connection: Connection, backlog: Backlog, activity: Activity
-    ) async {
+    ) async -> Bool {
         let socket = connection.socket
         do {
             try Task.checkCancellation()
@@ -277,7 +282,7 @@ enum ASRLiveRoute {
                         connection.boundClosingHandshake()
                         try await socket.send(#"{"type":"error","code":"audio_limit"}"#)
                         try await socket.close(code: .policyViolation)
-                        return
+                        return false
                     }
                     let update = try await session.push(decodePCM(data))
                     backlog.remove(data.readableBytes / 2)
@@ -289,20 +294,18 @@ enum ASRLiveRoute {
                         try Task.checkCancellation()
                         try await sendUpdate(update, lastSnapshot: &lastSnapshot, socket: socket)
                     }
-                    connection.boundClosingHandshake()
-                    try await socket.send(#"{"type":"end"}"#)
-                    try await socket.close(code: .normalClosure)
-                    return
+                    return true
                 case .invalid:
                     connection.boundClosingHandshake()
                     try await socket.send(#"{"type":"error","code":"invalid_message"}"#)
                     try await socket.close(code: .policyViolation)
-                    return
+                    return false
                 }
             }
         } catch {
             await sendFailure(to: connection)
         }
+        return false
     }
 
     private static func sendFailure(to connection: Connection) async {

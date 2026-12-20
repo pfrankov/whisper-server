@@ -6,13 +6,13 @@ Connect to `ws://localhost:12017/v1/realtime?intent=transcription`. Use the usua
 LAN bearer key if the server requires one. Direct browser connections follow the
 same loopback-origin restriction as the native WebSocket. The native
 `/v1/audio/transcriptions/live` protocol is unchanged, with 16 kHz binary PCM
-and its original transcript updates.
+and [optional TinyASR speaker updates](tinyasr.md#live-speaker-labels).
 
 1. Read `session.created`.
 2. Send `session.update` with the following shape and read `session.updated`.
    Use a **local** model ID available for live audio in `GET /v1/models`.
    Cohere Nano and Nemotron download missing assets automatically on the first audio append.
-   TinyASR uses bundled assets and GigaAM needs its running local worker.
+   TinyASR bundles English, Russian and Ukrainian and can fetch another selected language pack. GigaAM requires its running local worker.
    Only the format shown is supported;
    the format may be omitted to use the same default.
 3. Send `input_audio_buffer.append` JSON text messages with an `audio` string

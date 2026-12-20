@@ -15,7 +15,7 @@ import xml.etree.ElementTree as ET
 
 from openai_sse_contract import assert_transcript, parse_frame, read_stream
 from test_live_models import smoke as smoke_live_model
-from test_tinyasr_live import check_live
+from test_tinyasr_live import check_live, check_live_speakers
 from test_openai_realtime import check as check_openai_realtime
 
 unified_model = 'nemotron-labs-unified-asr-0.6b'
@@ -99,7 +99,8 @@ def check_model_readiness(base, catalog_response):
     assert live['model'] == expected['live'] and live['availability'] == 'local' and isinstance(live['resident'], bool)
     assert status('mode=live&model=tinyasr&language=ja')['availability'] in ('missing', 'local')
     assert status('model=tinyasr&language=ru&diarize=true')['availability'] in ('missing', 'local')
-    for query in ('mode=live&model=parakeet-tdt-0.6b-v2', 'mode=live&diarize=true',
+    assert status('mode=live&diarize=true')['availability'] in ('missing', 'local')
+    for query in ('mode=live&model=parakeet-tdt-0.6b-v2', 'mode=live&model=gigaam-v4-rnnt&diarize=true',
                   'mode=live&model=tinyasr&language=zz', 'mode=batch&model=not-a-model'):
         assert status(query, '400')['error']['type'] == 'invalid_request_error'
 
@@ -127,6 +128,7 @@ def check_model_capabilities(base, fixture, catalog):
         data = entry['capabilities']
         assert data['stream_output'] == output, (model, data)
         assert data['live_audio'] is entry['supports_live_streaming'] is live, (model, data)
+        assert data['live_diarization'] is (model == 'tinyasr-en-ru-uk'), (model, data)
         if model.startswith('cohere-'):
             assert entry['supports_streaming'] is True and not entry['default'], entry
         assert data['diarization_formats'] == (speakers + ['diarized_json'] if speakers else []), (model, data)
@@ -168,7 +170,7 @@ def check_model_capabilities(base, fixture, catalog):
         assert status['model'] == full and status['mode'] == mode, status
         assert status['availability'] in ('local', 'missing'), status
 
-    for flag in ('diarize=true', 'response_format=text', 'prompt=test', 'model=' + full):
+    for flag in ('diarize=invalid', 'response_format=text', 'prompt=test', 'model=' + full):
         result = run(['curl', '-sS', '--max-time', '10', '-o', '/dev/null', '-w', '%{http_code}',
                       '-H', 'Connection: Upgrade', '-H', 'Upgrade: websocket',
                       '-H', 'Sec-WebSocket-Version: 13', '-H', 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==',
@@ -705,6 +707,7 @@ with (evidence / 'app.log').open('w') as log:
             startup_stream = timed_stream(12017, reference.read_bytes(), 'tinyasr')
         check_tinyasr(base, catalog, reference, evidence)
         check_live(base, reference)
+        check_live_speakers(base, reference)
         # Existing validators cover all five formats, standard SSE and opt-in diarization.
         env = dict(os.environ, TEST_AUDIO=str(audio), FLUID_MODELS_OVERRIDE=','.join(models))
         with (evidence / 'api-suite.log').open('w') as output:

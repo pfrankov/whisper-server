@@ -24,8 +24,27 @@ struct TinyASRSpeakers {
         }
     }
 
-    private final class Engine: @unchecked Sendable {
-        let pointer: OpaquePointer
+    final class Engine: @unchecked Sendable {
+        static func load(_ resources: TinyASRResources) async throws -> Engine {
+            async let segmentation = resources.data(TinyASRResources.segmentation)
+            async let embedding = resources.data(TinyASRResources.embedding)
+            return try await Engine(segmentation: segmentation, embedding: embedding)
+        }
+
+        func live(_ samples: [Float], finish: Bool) throws -> [Turn]? {
+            let result = samples.withUnsafeBufferPointer {
+                tinyasr_speakers_live(pointer, $0.baseAddress, $0.count, finish ? 1 : 0)
+            }
+            guard let result else { throw Failure.unavailable }
+            guard result.pointee != 0 else { return nil }
+            return try decode(result)
+        }
+
+        private func decode(_ result: UnsafePointer<CChar>) throws -> [Turn] {
+            try JSONDecoder().decode([Turn].self, from: Data(bytes: result, count: strlen(result)))
+        }
+
+        private let pointer: OpaquePointer
 
         init(segmentation: Data, embedding: Data) throws {
             let engine = segmentation.withUnsafeBytes { first in
@@ -58,7 +77,7 @@ struct TinyASRSpeakers {
                 if result == 1 { break }
             }
             guard let raw = tinyasr_speakers_finish(pointer) else { throw Failure.unavailable }
-            return try JSONDecoder().decode([Turn].self, from: Data(bytes: raw, count: strlen(raw)))
+            return try decode(raw)
         }
     }
 
@@ -72,9 +91,7 @@ struct TinyASRSpeakers {
             if let cached = idle, await resources.verified(.auto, speakers: true) {
                 engine = cached
             } else {
-                async let segmentation = resources.data(TinyASRResources.segmentation)
-                async let embedding = resources.data(TinyASRResources.embedding)
-                engine = try await Engine(segmentation: segmentation, embedding: embedding)
+                engine = try await Engine.load(resources)
             }
             expire?.cancel()
             idle = nil

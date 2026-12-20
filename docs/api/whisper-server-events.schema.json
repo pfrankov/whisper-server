@@ -547,6 +547,9 @@
         },
         "live_audio": {
           "type": "boolean"
+        },
+        "live_diarization": {
+          "type": "boolean"
         }
       },
       "required": [
@@ -557,7 +560,8 @@
         "stream_diarization_formats",
         "language_policy",
         "allows_prompt",
-        "live_audio"
+        "live_audio",
+        "live_diarization"
       ]
     },
     "ModelStatus": {
@@ -789,6 +793,34 @@
         "p"
       ]
     },
+    "LegacyLiveSpeakers": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "const": "speakers"
+        },
+        "from": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "segments": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/TranscriptionTextSegment"
+          }
+        },
+        "final": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "type",
+        "from",
+        "segments",
+        "final"
+      ]
+    },
     "LegacyLiveDelta": {
       "oneOf": [
         {
@@ -805,6 +837,9 @@
         },
         {
           "$ref": "#/$defs/LegacyLiveEOU"
+        },
+        {
+          "$ref": "#/$defs/LegacyLiveSpeakers"
         }
       ]
     },

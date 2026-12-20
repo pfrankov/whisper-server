@@ -2,7 +2,7 @@ import Foundation
 
 /// The OpenAI Audio API's file-transcription wire format. Live transport is separate.
 enum OpenAIAudioWire {
-    struct Segment: Encodable {
+    struct Segment: Encodable, Equatable, Sendable {
         let type = "transcript.text.segment"
         let id: String
         let start: Double

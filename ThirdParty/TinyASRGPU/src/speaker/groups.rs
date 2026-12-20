@@ -1,11 +1,11 @@
-//! Offline voice clustering adapted from TinyASR GPU's speaker-groups.js.
+//! File and live voice clustering adapted from TinyASR GPU's speaker-groups.js.
 //! Every recording has independent local tracks and centroids.
 use super::{
     DIM, FRAMES, SAMPLES,
     analysis::{Engine, HOP, Observations},
 };
 use pollster::block_on;
-use std::cmp::Reverse;
+use std::{cmp::Reverse, collections::BTreeMap};
 
 const MAX_ANCHORS: usize = 1280;
 const MAX_VOICES: usize = 32;
@@ -419,23 +419,106 @@ impl Meeting {
         if data.support.len() != self.starts.len() * 3 {
             return Err("Incomplete speaker observations".into());
         }
-        let vectors = data.vectors.as_chunks::<DIM>().0;
-        let means = centers(
-            vectors,
-            &data.support,
-            self.samples as f64 / 16000.,
-            self.step < MAX_STEP,
-        );
-        let ids = assign(vectors, &data.support, &means);
-        let names = match_known(&means, &self.references);
-        self.references.clear();
-        Ok(timeline(
-            &data.activity,
+        let references = std::mem::take(&mut self.references);
+        Ok(group(
+            &data,
             self.samples,
+            self.step,
             &self.starts,
-            &ids,
-            &names,
+            &references,
         ))
+    }
+}
+
+fn group(
+    data: &Observations,
+    samples: usize,
+    step: usize,
+    starts: &[usize],
+    references: &[Voice],
+) -> Vec<Turn> {
+    let vectors = data.vectors.as_chunks::<DIM>().0;
+    let means = centers(
+        vectors,
+        &data.support,
+        samples as f64 / 16000.,
+        step < MAX_STEP,
+    );
+    let ids = assign(vectors, &data.support, &means);
+    let names = match_known(&means, references);
+    timeline(&data.activity, samples, starts, &ids, &names)
+}
+
+/// The same lattice as voice-batches.js. Only a ten-second overlap and the
+/// feature vectors of completed windows survive between microphone packets.
+#[derive(Default)]
+pub struct Live {
+    received: usize,
+    first: usize,
+    audio: Vec<f32>,
+    saved: BTreeMap<usize, Observations>,
+}
+
+impl Live {
+    fn advance(&mut self) {
+        // Above the 32-window limit every third dense window is sufficient.
+        let hop = if self.first < 31 * MAX_STEP {
+            MIN_STEP
+        } else {
+            MAX_STEP
+        };
+        self.first += hop;
+        self.audio.drain(..hop * HOP);
+    }
+
+    pub fn push(
+        &mut self,
+        meeting: &mut Meeting,
+        pcm: &[f32],
+        finish: bool,
+    ) -> Result<Option<Vec<Turn>>, String> {
+        if pcm.len() > 4096 || self.received + pcm.len() > 600 * 16000 {
+            return Err("Invalid live speaker packet".into());
+        }
+        let old = self.received;
+        self.received += pcm.len();
+        self.audio.extend_from_slice(pcm);
+        let mut until = 0;
+        if self.audio.len() >= SAMPLES {
+            let data = block_on(meeting.engine.analyze(&self.audio[..SAMPLES], SAMPLES))?;
+            until = self.first * HOP + SAMPLES;
+            self.saved.insert(self.first, data);
+            self.advance();
+        }
+        if finish || (old < 64000 && self.received >= 64000) {
+            until = self.received;
+        }
+        if until == 0 {
+            return Ok(None);
+        }
+
+        // A short early preview or the final incomplete window is zero padded.
+        // Intermediate previews never cause a full window to be encoded twice.
+        let (step, starts) = grid(until);
+        let mut data = Observations::default();
+        for &start in &starts {
+            let last;
+            let part = if let Some(saved) = self.saved.get(&start) {
+                saved
+            } else {
+                if start != self.first || self.audio.is_empty() || self.audio.len() >= SAMPLES {
+                    return Err("Incomplete live speaker grid".into());
+                }
+                let mut padded = vec![0.; SAMPLES];
+                padded[..self.audio.len()].copy_from_slice(&self.audio);
+                last = block_on(meeting.engine.analyze(&padded, self.audio.len()))?;
+                &last
+            };
+            data.activity.extend_from_slice(&part.activity);
+            data.support.extend_from_slice(&part.support);
+            data.vectors.extend_from_slice(&part.vectors);
+        }
+        Ok(Some(group(&data, until, step, &starts, &[])))
     }
 }
 
@@ -446,6 +529,26 @@ mod tests {
         let mut v = [0.; DIM];
         v[id] = 1.;
         v
+    }
+
+    #[test]
+    fn microphone_retains_every_window_needed_by_the_file_grid() {
+        let mut live = Live::default();
+        for seconds in 1..=600 {
+            let samples = seconds * 16000;
+            live.audio.resize(samples - live.first * HOP, 0.);
+            if live.audio.len() >= SAMPLES {
+                live.saved.insert(live.first, Observations::default());
+                live.advance();
+            }
+            assert!(live.audio.len() < SAMPLES);
+            for n in [samples - 1, samples] {
+                for x in grid(n).1 {
+                    assert!(live.saved.contains_key(&x) || x == live.first, "{n}, {x}");
+                }
+            }
+        }
+        assert!(live.saved.len() < 150);
     }
 
     #[test]

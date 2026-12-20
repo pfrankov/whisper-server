@@ -84,7 +84,9 @@ enum HeadlessServer {
                   mode != .live || model.capabilities.liveAudio else {
                 throw Abort(.badRequest, reason: "Model not available for this mode")
             }
-            if options.diarize == true && (mode == .live || model.capabilities.diarizationFormats.isEmpty) {
+            let supportsSpeakers = mode == .live ? model.capabilities.liveDiarization
+                : !model.capabilities.diarizationFormats.isEmpty
+            if options.diarize == true && !supportsSpeakers {
                 throw Abort(.badRequest, reason: "Diarization is not supported for this model and mode")
             }
             do { try model.validate(language: ASRLanguage.normalize(options.language)) }
@@ -100,7 +102,11 @@ enum HeadlessServer {
             return .init(model: model.rawValue, mode: mode, availability: local ? .local : .missing,
                          resident: local && backend != nil, device: backend?.device, backend: backend?.rawValue)
         }
-        let catalog = LiveModelCatalog(defaultModelID: id) { model, language in
+        let catalog = LiveModelCatalog(defaultModelID: id) { model, language, diarize in
+            let model = model?.trimmingCharacters(in: .whitespacesAndNewlines)
+            if diarize, let model, !model.isEmpty, !TinyASRService.matches(model) {
+                throw Abort(.badRequest, reason: "Live speaker labels require TinyASR")
+            }
             if let name = model, let choice = FileModel(id: name), choice.usesWorker, choice.capabilities.liveAudio {
                 let code = ASRLanguage.normalize(language)
                 do { try choice.validate(language: code) }
@@ -123,9 +129,12 @@ enum HeadlessServer {
             }
             let parsed = try resolve(model: model, language: language)
             return LiveModel(
-                id: id, heavy: parsed.pack?.bundled == false, downloadsMissingAssets: !engine.offline,
-                checkAvailability: { decoder.resources.available(parsed) },
-                createSession: { TinyASRLiveSession(try await decoder.liveSession(language: parsed)) }
+                id: id, heavy: diarize || parsed.pack?.bundled == false, downloadsMissingAssets: !engine.offline,
+                checkAvailability: { decoder.resources.available(parsed, speakers: diarize) },
+                createSession: {
+                    try await TinyASRLiveSession(decoder.liveSession(language: parsed),
+                                                 speakers: diarize ? decoder.resources : nil)
+                }
             )
         }
         let sessions = LiveSessionLimit()
