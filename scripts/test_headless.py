@@ -289,11 +289,21 @@ def main():
         assert run("--version").startswith("WhisperServer ")
         help_text = run("--help")
         assert "serve" in help_text and "transcribe" in help_text, help_text
+        assert "Metal" in help_text and "Vulkan" in help_text and "without Python" in help_text, help_text
+        assert "--diarize" in help_text and "TinyASR uses the CPU." not in help_text
         # Exercise adjacent model discovery when testing the staged distribution.
         model_options = [] if models == binary.parent / "TinyASRModels" else ["--models", models]
         transcript = run("transcribe", FIXTURE, "--language", "en", *model_options)
         check_text(transcript)
         print(f"CLI transcript: {transcript}", flush=True)
+        local_env = {k: v for k, v in env.items() if k != "WHISPER_RUNTIME_DIR"}
+        speaker_args = [binary, "transcribe", FIXTURE, "--language", "en", "--diarize", *model_options]
+        labeled = json.loads(subprocess.check_output(speaker_args, cwd=work, env=local_env, timeout=300))
+        assert labeled["text"] == transcript and {s["speaker"] for s in labeled["segments"]} == {"A"}
+        invalid = subprocess.run([*speaker_args, "--format", "text"], cwd=work, env=local_env, text=True,
+                                 capture_output=True, timeout=15)
+        assert invalid.returncode == 1 and "diarized_json" in invalid.stderr and "runtime" not in invalid.stderr
+        print("TinyASR CLI speaker labels without a Python worker passed.", flush=True)
         offline = [binary, "transcribe", FIXTURE, "--models", work, "--model", WHISPER, "--offline"]
         missing = subprocess.run(offline, cwd=work, env=env, text=True, capture_output=True, timeout=15)
         assert missing.returncode == 1 and "offline mode" in missing.stderr, missing
