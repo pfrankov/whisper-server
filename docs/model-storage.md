@@ -27,7 +27,7 @@ Imported Whisper models do not report a built-in estimate.
 
 ## Upgrading Whisper Large v3 Turbo
 
-Install WhisperServer 3.1.1 or newer and keep the same model directory. The app and `serve` inspect the built-in `ggml-large-v3-turbo-q5_0.bin` on startup even when another model is selected. The CLI also checks the model on first use. A new installation downloads Turbo only when requested.
+Keep the same model directory when installing WhisperServer. The app and `serve` inspect the built-in `ggml-large-v3-turbo-q5_0.bin` on startup even when another model is selected. The CLI also checks the model on first use. A new installation downloads Turbo only when requested.
 
 | File | Bytes | SHA-256 |
 | --- | ---: | --- |
@@ -36,4 +36,4 @@ Install WhisperServer 3.1.1 or newer and keep the same model directory. The app 
 
 Only a match for the former stock digest triggers replacement. The new file is staged, checked for size and SHA-256, then atomically renamed in the same directory. Failure or cancellation preserves the original. An online request or a subsequent launch can retry. The [existing Core ML encoder](https://huggingface.co/pfrankov/whisper-server/blob/31d1c4b0e987b1d11f8b748b0f22034b2a3d0e7b/ggml-large-v3-turbo-encoder.mlmodelc.zip) is reused. Imported models under `Models/User` are separate, including files with the same name.
 
-For offline hosts, install the verified new file in advance. `--offline` never initiates an update and reports an outdated model on use. An unknown file is left untouched. Move it aside before requesting a fresh stock download. A 3.1.0 CLI will reject the new digest, so give older binaries a separate directory if you still use them.
+For offline hosts, install the verified new file in advance. `--offline` never initiates an update and reports an outdated model on use. An unknown file is left untouched. Move it aside before requesting a fresh stock download.

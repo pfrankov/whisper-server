@@ -1,63 +1,54 @@
-# TinyASR file quality in WhisperServer 3.2.0
+# TinyASR file quality and local HTTP time
 
-[All Mac runs and hashes](tinyasr-quality.csv) · [RTX 4090](tinyasr-4090.md) · [File recognition](tinyasr.md#how-files-run)
-
-We ran the same PCM16 files on one Apple M4 Pro. Both versions used the same bundled
-checkpoint, an explicit language and no supplied names, prompts or keywords. Each
-recording started with a fresh dictionary. The reference text was only read by
-the scorer after recognition.
+[Individual HTTP requests](tinyasr-http.csv) · [CLI runs and hashes](tinyasr-quality.csv) · [CUDA and Vulkan](tinyasr-4090.md)
 
 ## Two one-hour files
 
-| Recording | Reference words | 3.1.1 edits | 3.2.0 edits | WER before → after | CLI elapsed before → after |
-|---|---:|---:|---:|---:|---:|
-| Russian · *An Ordinary Story* | 7,603 | 334 | 318 | 4.39% → 4.18% | 9.19 → 15.64 s |
-| English · *White Nights* | 9,315 | 410 | 381 | 4.40% → 4.09% | 8.71 → 14.83 s |
+Both machines received the same 16 kHz mono PCM16 files and the same language
+code. No prompts, reference words or personal vocabulary were supplied. Each
+file built its own dictionary. The scorer read the reference after recognition.
 
-The new decoder made **45 fewer word errors** across the two files. It took
-about 70% longer on this Mac. The review now cuts the recording independently,
-so it sometimes needs new acoustic context. We reuse the encoder output on
-identical windows with unchanged gain. This covered 39.9% of the Russian audio
-and 43.5% of the English audio. No additional acoustic model is required.
+| Recording | Edits / words | WER | Metal · M4 Pro | CUDA · RTX 4090 |
+|---|---:|---:|---:|---:|
+| Russian · *An Ordinary Story* | 318 / 7,603 | 4.18% | 15.62 s | 2.71 s |
+| English · *White Nights* | 381 / 9,315 | 4.09% | 14.80 s | 2.48 s |
 
-The Mac timings are medians of three fresh invocations of `transcribe` for each
-version and language, including startup, file I/O, model loading and formatting.
-We alternated run order. We used the downloaded 3.1.1 console and a local 3.2.0
-release build on macOS 27.2 with automatic device selection. Compare these times
-only within this column. The separate Windows benchmark times a warmed native engine.
+Each time is the median of three local HTTP requests after a full warm-up
+on the same file. We timed from sending the prepared multipart body through
+receiving the complete JSON response, including the 115 MB upload. The client
+ran on the server machine. We selected the backend explicitly and checked
+`/v1/audio/transcriptions/status` after each request. The Mac used the macOS
+console. The PC ran the Linux console under WSL2 with Ubuntu 26.04 runtime
+libraries. The [CSV](tinyasr-http.csv) also records the first request for each
+language and one SSE request separately.
 
-The UTF-8 text of both files matched the [native TinyASR GPU review](https://github.com/pfrankov/tinyasr-gpu/blob/df7487e63df9a671b07ed475ed96ba054b1ee32f/docs/demo-native.md).
-The Mac app, CLI, plain file SSE and speaker-labeled output agreed on both recordings.
-The Russian recording produced one voice, the English recording two. We checked
-that all 16,759 reported word intervals were in order and inside their recordings.
-We did not measure alignment against human word timestamps.
+The CLI, HTTP response, streamed text and speaker-labeled transcripts matched on
+these recordings. The Russian recording yielded one speaker, the English recording
+two. All 16,759 word intervals were ordered and inside their files. Human word
+alignment was not evaluated.
 
-The clip in the [release demo](https://github.com/pfrankov/whisper-server/releases/tag/3.2.0)
-comes from 12:40 in *White Nights*. The whole hour was transcribed in each case.
-The two results read “I heard Saab after Saab” and “I heard sob after sob”.
-The Mac menu supplied the default for the new local HTTP request. The video
-uses edited captures of the running menu, the actual command and an excerpt
-of the returned text. The processing wait is shortened.
+The independent CLI benchmark starts a new process with automatic device
+selection on the M4 Pro. Its median times were 15.64 s and 14.83 s, respectively.
+They include startup, reading the WAV, loading the model and formatting the output.
+See the [separate engine benchmark](tinyasr-4090.md) for native timing with PCM in memory.
 
 ## Checks on other recordings
 
-| Input | Files | Reference words | 3.1.1 edits | 3.2.0 edits | WER before → after |
-|---|---:|---:|---:|---:|---:|
-| FLEURS Russian test, 775 clips | 3 | 15,105 | 901 | 846 | 5.96% → 5.60% |
-| FLEURS English test, 647 clips | 2 | 14,573 | 1,353 | 1,243 | 9.28% → 8.53% |
-| Four other Russian audiobook hours | 4 | 31,940 | 4,032 | 3,857 | 12.62% → 12.08% |
-| All nine files | 9 | 61,618 | 6,286 | 5,946 | 10.20% → 9.65% |
+| Input | Files | Edits / words | WER |
+|---|---:|---:|---:|
+| FLEURS Russian test, 775 clips | 3 | 846 / 15,105 | 5.60% |
+| FLEURS English test, 647 clips | 2 | 1,243 / 14,573 | 8.53% |
+| Four other Russian audiobook hours | 4 | 3,857 / 31,940 | 12.08% |
+| All nine files | 9 | 5,946 / 61,618 | 9.65% |
 
-We ran each additional file once per version. Each had fewer errors in this
-comparison. The table weights recordings by reference word count. WER is
-the total substitutions, deletions and insertions divided by the total
-reference words. Text is normalized with NFKC and lowercased, Russian ё is
-mapped to е, and punctuation is ignored.
+We ran each additional file once on the Mac. WER is the total substitutions,
+deletions and insertions divided by the number of reference words. We normalize
+with NFKC, lowercase, map Russian ё to е and ignore punctuation.
 
 We used the [pinned FLEURS test sets](https://github.com/pfrankov/tinyasr-gpu/blob/df7487e63df9a671b07ed475ed96ba054b1ee32f/docs/optimization/inputs.csv)
 in filename order, with no inserted pauses. We closed each file at the first
 clip end at or after 3,400 seconds to stay within the server's 128 MiB limit.
-The additional book inputs are `hunter`, `belkin`, `nest` and the older Russian
+The additional book inputs are `hunter`, `belkin`, `nest` and the Russian
 *White Nights* sample from the [window study](https://github.com/pfrankov/tinyasr-gpu/blob/df7487e63df9a671b07ed475ed96ba054b1ee32f/docs/file-windows.md).
 These benchmarks cover read speech in two languages. Other recording styles and
 languages may behave differently. The [pack smoke test](tinyasr.md#verify-the-catalog)
@@ -84,7 +75,7 @@ shasum -a 256 wav/*-16.wav
 Both WAVs contain 57,600,000 mono samples at 16 kHz. Compare the hashes with
 [the measurements](tinyasr-quality.csv). Point `CLI` to the extracted executable.
 Keep its model directory beside it. Time only the command and save the result
-before reading the reference. Repeat for each build and language.
+before reading the reference. Repeat for each language.
 
 ```sh
 export LANG_CODE=en

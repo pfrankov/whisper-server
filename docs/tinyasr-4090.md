@@ -1,6 +1,6 @@
 # TinyASR on one RTX 4090
 
-[All runs and hashes](tinyasr-4090.csv) · [Mac and word error results](tinyasr-quality.md) · [Previous engine](https://github.com/pfrankov/whisper-server/blob/ffa9527300e7c4c618888e1d6a0b21cc381e222e/docs/tinyasr-4090.md)
+[All runs and hashes](tinyasr-4090.csv) · [Mac and word error results](tinyasr-quality.md)
 
 ## Native engine on Windows
 

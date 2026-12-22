@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# Stream one file through the server selected in the Mac menu or started by the CLI.
+set -euo pipefail
+if [[ $# != 1 || ! -f "$1" || ! -r "$1" ]]; then
+    echo 'Usage: ./examples/transcribe AUDIO_FILE' >&2
+    exit 2
+fi
+if ! command -v jq >/dev/null; then
+    echo 'Install jq to read the transcription stream.' >&2
+    exit 2
+fi
+
+host=localhost:12017
+request=(curl -qfsS --noproxy '*' --connect-timeout 5)
+if [[ -t 1 ]]; then
+    model=$("${request[@]}" --max-time 10 "http://$host/v1/models" |
+        jq -er '.defaults.file_stream as $id | .data[] | select(.id == $id) | .name')
+    printf '\033[1;36m%s\033[0m  ·  %s\n\n' "$model" "$host" >&2
+fi
+
+# Read only this file, even if its name contains curl form delimiters.
+file=${1//\\/\\\\}
+file=${file//\"/\\\"}
+"${request[@]}" -N "http://$host/v1/audio/transcriptions" \
+    -F "file=@\"$file\"" -F stream=true |
+    jq -Rnj --unbuffered '
+      foreach ((inputs | select(startswith("data:")) | .[5:] | fromjson), null) as $event (
+        {partial: false, done: false};
+        if $event == null then
+          if .done then . else error("Transcription interrupted") end
+        elif .done then error("Unexpected event after completion")
+        elif $event.type == "error" then error($event.error.message)
+        elif $event.type == "transcript.text.delta" then .partial = true
+        elif $event.type == "transcript.text.done" then .done = true
+        else . end;
+        if $event.type == "transcript.text.delta" then $event.delta
+        elif $event.type == "transcript.text.done" then
+          if .partial then "\n" else $event.text + "\n" end
+        else empty end
+      )'
