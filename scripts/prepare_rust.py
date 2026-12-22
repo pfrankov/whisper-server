@@ -73,6 +73,20 @@ def prepare():
                    check=True, cwd=ROOT, timeout=600)
 
 
+def is_crate_notice(path):
+    if path.is_symlink() or not path.is_file():
+        return False
+    if path.name.upper().startswith(("LICENSE", "LICENCE", "NOTICE", "COPYING", "COPYRIGHT")):
+        return True
+    # r-efi ships its full MIT notice and copyright list in AUTHORS.
+    # A list of names alone cannot satisfy the distribution check.
+    if path.name == "AUTHORS":
+        contents = path.read_bytes()
+        return (contents.startswith(b"LICENSE:") and b"AUTHORS-MIT:" in contents
+                and b"Permission is hereby granted" in contents and b"Copyright (C)" in contents)
+    return False
+
+
 def stage_dependencies(notices):
     """Copy notices from the same archives Cargo verified, including target-specific crates."""
     import tomllib
@@ -96,9 +110,7 @@ def stage_dependencies(notices):
         summary.append({key: package.get(key) for key in ("name", "version", "license", "repository", "authors")})
         copied = 0
         for path in sorted(crate.rglob("*")):
-            if not path.name.upper().startswith(("LICENSE", "LICENCE", "NOTICE", "COPYING", "COPYRIGHT")):
-                continue
-            if path.is_file() and not path.is_symlink():
+            if is_crate_notice(path):
                 dest = folder / name / path.relative_to(crate)
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(path, dest)
