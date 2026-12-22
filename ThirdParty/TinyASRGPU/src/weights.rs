@@ -1,8 +1,8 @@
-use crate::{audio::WINDOW, decoder::Decoder, tzf::Reader};
+use crate::{audio::MAX_WINDOW, decoder::Decoder, tzf::Reader};
 use half::f16;
 use std::collections::BTreeMap;
 
-pub const MAX_TIME: usize = WINDOW / 320;
+pub const MAX_TIME: usize = MAX_WINDOW / 320;
 pub const POS_CENTER: usize = MAX_TIME - 1;
 
 #[derive(Clone, Copy)]

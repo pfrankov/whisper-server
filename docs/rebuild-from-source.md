@@ -36,7 +36,7 @@ project source tarball. For the public release itself use its supplied
 
 ## Rebuild the console program
 
-Follow the [platform prerequisites](https://github.com/pfrankov/whisper-server/blob/3.1.1/docs/portability.md)
+Follow the [platform prerequisites](https://github.com/pfrankov/whisper-server/blob/3.2.0/docs/portability.md)
 on macOS or Linux. Use Python 3.12 or newer for archive extraction. Extract
 `rebuild-whisperserver.py` as shown above, then run
 

@@ -19,7 +19,9 @@ wide = "1"
 pollster = "0.4"
 serde_json = "1"
 unicode-normalization = "0.1"
-unicode-segmentation = "1.12"
+icu_casemap = "2.4"
+icu_locale_core = "2.4"
+icu_segmenter = { version = "2.4", default-features = false, features = ["compiled_data"] }
 
 [build-dependencies]
 serde_json = "1"

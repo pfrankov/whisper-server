@@ -46,7 +46,8 @@ def check():
     listener = subprocess.run(["lsof", "-nP", f"-iTCP:{port}", "-sTCP:LISTEN", "-t"], capture_output=True)
     assert listener.returncode == 1 and not listener.stdout, "Port occupied before offline launch"
     with (root / "evidence/offline-launch.log").open("w") as log:
-        proc = subprocess.Popen([executable], stdout=log, stderr=subprocess.STDOUT)
+        # Exercise a real Cocoa launch override. Vapor must still start its HTTP server.
+        proc = subprocess.Popen([executable, "-selectedProvider", "tinyasr"], stdout=log, stderr=subprocess.STDOUT)
         try:
             for _ in range(120):
                 assert proc.poll() is None, f"Application exited during offline launch ({proc.returncode})"

@@ -396,6 +396,7 @@ final class MenuBarService: NSObject, ObservableObject, NSMenuDelegate {
         modelSelectionSubmenu.delegate = self
         populateModelSelectionSubmenu(modelSelectionSubmenu)
 
+        modelSelectionMenuItem.subtitle = resolveModelName(from: nil)
         modelSelectionMenuItem.submenu = modelSelectionSubmenu
         parentMenu.addItem(modelSelectionMenuItem)
     }
@@ -488,6 +489,13 @@ final class MenuBarService: NSObject, ObservableObject, NSMenuDelegate {
 
         for (group, title) in [(true, "Streaming"), (false, "Batch · Core ML")] {
             submenu.addItem(.sectionHeader(title: title))
+            if group {
+                let tinyASRItem = NSMenuItem(title: TinyASRService.name, action: #selector(selectTinyASR), keyEquivalent: "")
+                tinyASRItem.target = self
+                tinyASRItem.representedObject = TinyASRService.id
+                tinyASRItem.state = modelManager.selectedProvider == .tinyasr ? .on : .off
+                submenu.addItem(tinyASRItem)
+            }
             for descriptor in FluidTranscriptionService.availableModels
                 where (descriptor.supportsLiveStreaming && descriptor.cohereModel == nil) == group {
                 let item = NSMenuItem(
@@ -505,13 +513,6 @@ final class MenuBarService: NSObject, ObservableObject, NSMenuDelegate {
             if group { submenu.addItem(makeGigaAMMenuItem()) }
             submenu.addItem(.separator())
         }
-        let tinyASRItem = NSMenuItem(title: TinyASRService.name, action: #selector(selectTinyASR), keyEquivalent: "")
-        tinyASRItem.target = self
-        tinyASRItem.representedObject = TinyASRService.id
-        tinyASRItem.state = modelManager.selectedProvider == .tinyasr ? .on : .off
-        submenu.addItem(tinyASRItem)
-        submenu.addItem(NSMenuItem.separator())
-
         submenu.addItem(.sectionHeader(title: "Whisper"))
         if modelManager.availableModels.isEmpty {
             let noModelsItem = NSMenuItem(title: "No models available", action: nil, keyEquivalent: "")
@@ -848,6 +849,7 @@ final class MenuBarService: NSObject, ObservableObject, NSMenuDelegate {
         
         for item in menu.items {
             guard item.title == "Select Model", let submenu = item.submenu else { continue }
+            item.subtitle = resolveModelName(from: nil)
             populateModelSelectionSubmenu(submenu)
             break
         }

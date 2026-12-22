@@ -3,7 +3,13 @@
 #![allow(unsafe_code)]
 mod search;
 use super::{Batch, KERNELS, Plan, Weights};
-use crate::fbank;
+use crate::{
+    decoder::{
+        Beam, MAX_FRAMES,
+        tables::{ID_BITS, beam_bytes, token_stride},
+    },
+    fbank,
+};
 use cudarc::{
     cublas::{self, CudaBlas, Gemm, GemmConfig, sys::cublasOperation_t::CUBLAS_OP_N},
     driver::{self, CudaContext, CudaFunction, CudaSlice, CudaStream, LaunchConfig, PushKernelArg},
@@ -14,9 +20,9 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-// Up to twelve encoder groups per readback. Beam search owns one CTA
+// Bound the queue by the available device memory. Search owns one CTA
 // per window, so a full queue keeps large GPUs busy without padding audio.
-pub(crate) const WINDOWS: usize = 144;
+pub(crate) const WINDOWS: usize = 256;
 const GROUP: usize = super::batch::LANES;
 const WIDTH: usize = 512;
 
@@ -45,7 +51,18 @@ fn program(major: i32) -> Result<nvrtc::Ptx, String> {
         } else {
             "compute_75"
         }),
-        options: vec![format!("-DASR_HINTS={}", search::CONTEXT)],
+        options: vec![
+            format!("-DASR_HINTS={}", search::CONTEXT),
+            format!("-DASR_MAX_TIME={}", crate::weights::MAX_TIME),
+            format!("-DASR_FRAMES={MAX_FRAMES}"),
+            format!("-DASR_ID_BITS={ID_BITS}"),
+            format!("-DASR_PATHS={}", Beam::Five.width()),
+            format!("-DASR_GAP={:.1}f", Beam::GAP),
+            format!("-DASR_SCALE={:.1}f", Beam::RANK_SCALE),
+            format!("-DASR_BEAM_BYTES={}", beam_bytes(Beam::Five)),
+            format!("-DASR_GREEDY={}", token_stride(MAX_FRAMES, false)),
+            format!("-DASR_BEAM={}", token_stride(MAX_FRAMES, true)),
+        ],
         name: Some("tinyasr.cu".into()),
         ..Default::default()
     };
@@ -56,6 +73,7 @@ fn program(major: i32) -> Result<nvrtc::Ptx, String> {
 
 pub(crate) struct Cuda {
     pub name: String,
+    lanes: usize,
     search: Option<search::Search>,
     stream: Arc<CudaStream>,
     blas: CudaBlas,
@@ -107,6 +125,7 @@ impl Cuda {
         let scratch = stream.alloc_zeros(1).map_err(error)?;
         let projections = stream.alloc_zeros(1).map_err(error)?;
         Ok(Self {
+            lanes: 1,
             search: None,
             name,
             stream,
@@ -205,7 +224,7 @@ impl Cuda {
         let mut offsets = vec![[0u32; 2]; features.len()];
         let mut groups = Vec::new();
         let mut size = 0;
-        for lanes in indices.chunks(GROUP) {
+        for lanes in indices.chunks(self.lanes) {
             let plans: Vec<_> = lanes
                 .iter()
                 .map(|&i| template.window(features[i].len() / fbank::BINS))
@@ -217,12 +236,12 @@ impl Cuda {
         if self.scratch.len() < size {
             self.scratch = self.stream.alloc_zeros(size).map_err(error)?;
         }
-        let capacity = features.len() * WIDTH * crate::decoder::tables::MAX_FRAMES;
+        let capacity = features.len() * WIDTH * MAX_FRAMES;
         if self.projections.len() < capacity {
             self.projections = self.stream.alloc_zeros(capacity).map_err(error)?;
         }
         let mut base = 0;
-        for (batch, lanes) in groups.iter().zip(indices.chunks(GROUP)) {
+        for (batch, lanes) in groups.iter().zip(indices.chunks(self.lanes)) {
             let inputs: Vec<_> = lanes.iter().map(|&i| features[i]).collect();
             let mut offset = base;
             for (&i, &(_, len)) in lanes.iter().zip(&batch.outputs) {

@@ -115,8 +115,7 @@ extension TinyASRDecoder {
         static let uk = Self(rawValue: "uk")
 
         var unspaced: Bool {
-            let base = rawValue.prefix { $0 != "-" }
-            return ["ja", "zh", "yue", "th", "km", "lo", "my"].contains(String(base))
+            rawValue.withCString { tinyasr_unspaced($0) == 1 }
         }
 
         var pack: TinyASRResources.Pack? {

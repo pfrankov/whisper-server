@@ -133,6 +133,24 @@ def recording(repeats=1, silent=False):
     return output.getvalue()
 
 
+def check_tinyasr_cuts(port):
+    # Cross several acoustic cuts and the first irreversible stream commit.
+    fields = dict(audio=recording(repeats=5), model="tinyasr", language="en")
+    verbose = request(port, ENDPOINT, response_format="verbose_json",
+                      **fields, **{"timestamp_granularities[]": "word"})
+    words = verbose["words"]
+    assert words[0]["start"] >= 0 and words[-1]["end"] > 50
+    assert all(0 <= w["start"] <= w["end"] <= verbose["duration"] for w in words)
+    assert all(a["end"] <= b["start"] + 0.0001 for a, b in zip(words, words[1:]))
+    stream = request(port, ENDPOINT, response_format="json", stream="true", mime="text/event-stream", **fields)
+    events = assert_transcript(stream, check_text, minimum_deltas=5)
+    assert events[-1]["text"] == verbose["text"]
+    assert verbose["text"].casefold().count("country") == 10
+    status = request(port, ENDPOINT + "/status?model=tinyasr")
+    assert status["backend"] in {"metal", "vulkan", "cpu"} and status["resident"], status
+    assert status["device"] == ("cpu" if status["backend"] == "cpu" else "gpu"), status
+
+
 def check_concurrency(port):
     # A long request owns the single upload slot. Control requests must complete
     # during native inference, including when a second upload is rejected.
@@ -228,7 +246,8 @@ def check_server(process, port, transcript):
     status = request(port, ENDPOINT + "/status?model=tinyasr")
     assert status["model"] == MODEL and status["mode"] == "batch" and status["availability"] == "local", status
     check_files(port, transcript)
-    check_backend(port, MODEL)
+    check_backend(port, MODEL)  # The short JFK recording must run on CPU.
+    check_tinyasr_cuts(port)
     check_native_models(port)
     base = f"http://{HOST}:{port}"
     check_live(base, FIXTURE)

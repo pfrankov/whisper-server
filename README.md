@@ -1,18 +1,28 @@
 # WhisperServer
 
-Run the OpenAI-compatible transcription API as a macOS menu bar app or as a
-[command-line program on Linux and macOS](#command-line-server-on-linux-and-macos).
-The console build runs without a desktop session and can also transcribe an audio file directly.
+Transcribe audio locally through an OpenAI-compatible API. Run WhisperServer in the
+Mac menu bar, start a [headless server](#command-line-server-on-linux-and-macos) on macOS or Linux,
+or transcribe files directly from the command line.
 
-![WhisperServer 3.0.0: stream transcription events and export timed SRT subtitles](docs/media/file-transcription.gif)
+[Download the Mac app](https://github.com/pfrankov/whisper-server/releases/download/3.2.0/WhisperServer.zip) ·
+[Console builds](#command-line-server-on-linux-and-macos) ·
+[Watch the 24-second demo with audio](https://github.com/pfrankov/whisper-server/releases/tag/3.2.0)
 
-The menu bar shows the server status and lets you choose a default transcription model.
-See the [latest release](https://github.com/pfrankov/whisper-server/releases/latest) for a video walkthrough of what changed.
+<a href="https://github.com/pfrankov/whisper-server/releases/tag/3.2.0"><img src="docs/media/file-transcription.gif" width="640" height="272" alt="Switch from Parakeet to TinyASR in the Mac menu bar, send White Nights to localhost and compare the same sentence in WhisperServer 3.1.1 and 3.2.0."></a>
+
+On macOS, open the waveform menu and choose **Select Model → TinyASR**.
+The menu shows the active model and file progress. English, Russian and Ukrainian
+are included. With TinyASR selected, a request can omit the model name.
+
+```sh
+curl -fsS localhost:12017/v1/audio/transcriptions \
+  -F file=@recording.wav -F language=en -F response_format=text
+```
 
 ## Command-line server on Linux and macOS
 
-Download the [macOS arm64](https://github.com/pfrankov/whisper-server/releases/download/3.1.1/whisper-server-macos-arm64.tar.gz)
-or [Ubuntu 26.04 x86-64](https://github.com/pfrankov/whisper-server/releases/download/3.1.1/whisper-server-linux-x86_64.tar.gz)
+Download the [macOS arm64](https://github.com/pfrankov/whisper-server/releases/download/3.2.0/whisper-server-macos-arm64.tar.gz)
+or [Ubuntu 26.04 x86-64](https://github.com/pfrankov/whisper-server/releases/download/3.2.0/whisper-server-linux-x86_64.tar.gz)
 archive. Follow the [installation guide](docs/cli-install.md) for runtime requirements.
 After extracting the archive, try `./whisper-server transcribe jfk.wav --offline --language en`
 or `./whisper-server serve` in its directory.
@@ -40,7 +50,7 @@ Use Ctrl-C or SIGTERM to stop. If the menu bar app is running, choose another po
 The console runs TinyASR, three Whisper variants and Parakeet TDT v2/v3.
 Both commands [select acceleration automatically](docs/portability.md#automatic-gpu-selection)
 for supported engines. TinyASR automatically uses Metal or Vulkan for long files on compatible GPUs.
-Linux builds from this source also support [TinyASR on NVIDIA CUDA](docs/tinyasr.md#choose-a-file-backend)
+The Linux archive also supports [TinyASR on NVIDIA CUDA](docs/tinyasr.md#choose-a-file-backend)
 with `--tinyasr-backend cuda`. The console accepts
 WAV, MP3, M4A, AAC, FLAC, OGG and WebM files. TinyASR handles both live protocols.
 Optional local components add
@@ -143,11 +153,22 @@ An optional local [GigaAM v4 RNN-T setup](docs/gigaam.md) adds Russian/English O
 
 #### TinyASR files and speaker labels
 
-On an Apple M4 Pro, the local server transcribed a one-hour Russian audiobook in **9.19 seconds** with Metal, down from 40.19 seconds in 3.1.0. Word error rate fell from 4.62% to 4.39%. [Test conditions and short-file results](docs/tinyasr.md#measurements-on-apple-m4-pro)
+TinyASR in **3.2.0** checks uncertain words at audio boundaries and uses repeated
+names and earlier phrases from the same recording. On the two one-hour demos,
+it matched the text from the native TinyASR GPU quality run. The accuracy gain
+costs about six more seconds per hour on the tested M4 Pro.
 
-On one Windows RTX 4090, the [native TinyASR engine](docs/tinyasr-4090.md) processed the same hour in **1.31 s with CUDA** and **2.82 s with Vulkan** after warm-up. Both produced the same text and timestamps with **4.39% WER**. The comparison includes both decoding passes, the dynamic dictionary and ranking. HTTP timings are reported separately.
+| One-hour recording | Word error rate, 3.1.1 → 3.2.0 | M4 Pro CLI, 3.1.1 → 3.2.0 | RTX 4090 CUDA, 3.2.0 |
+|---|---:|---:|---:|
+| Russian · *An Ordinary Story* | 4.39% → **4.18%** | 9.19 → 15.64 s | 2.15 s |
+| English · *White Nights* | 4.40% → **4.09%** | 8.71 → 14.83 s | 1.94 s |
 
-Use `model=tinyasr` for local recognition. English, Russian and Ukrainian are bundled. Specify another `language` to download just its verified pack. File recognition automatically runs beam 4, checks for missed speech and ranks spellings using the current recording. Use `prompt` or `keywords[]` for names and technical terms.
+The Mac figures include starting the CLI. The RTX 4090 figures time a warmed
+Windows engine. See [quality, independent recordings and timing](docs/tinyasr-quality.md)
+and the [matched CUDA and Vulkan runs](docs/tinyasr-4090.md).
+
+Use `model=tinyasr` to override another default. An additional language downloads
+only its verified pack. Use `prompt` or `keywords[]` for names and technical terms.
 
 ```sh
 curl -fsS http://localhost:12017/v1/audio/transcriptions \
@@ -159,7 +180,7 @@ The first speaker request downloads 29.8 MB of verified weights. All analysis ru
 
 #### Whisper Large v3 Turbo update
 
-Version 3.1.1 uses the [original OpenAI large-v3-turbo weights in Q5_0](https://huggingface.co/ggerganov/whisper.cpp/blob/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-large-v3-turbo-q5_0.bin). The desktop app and `serve` update a previously downloaded stock file in the background. `transcribe` checks it when you request Turbo. Allow one online run and about 574 MB of temporary disk space. The existing Core ML encoder, model selection and user imports stay in place. [Update checks and offline use](docs/model-storage.md#upgrading-whisper-large-v3-turbo).
+Since 3.1.1, WhisperServer uses the [original OpenAI large-v3-turbo weights in Q5_0](https://huggingface.co/ggerganov/whisper.cpp/blob/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-large-v3-turbo-q5_0.bin). The desktop app and `serve` update a previously downloaded stock file in the background. `transcribe` checks it when you request Turbo. Allow one online run and about 574 MB of temporary disk space. The existing Core ML encoder, model selection and user imports stay in place. [Update checks and offline use](docs/model-storage.md#upgrading-whisper-large-v3-turbo).
 
 Both [Cohere Transcribe 2 models](https://github.com/FluidInference/FluidAudio/releases/tag/v0.18.6)
 are optional and download on first selection or request, then run locally. Send a file up to 10

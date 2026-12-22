@@ -70,11 +70,12 @@ pub const SAMPLE_RATE: u32 = 16_000;
 /// Beam width of the full-context pass unless the host sets one ([`Options::beam`], [`Transcription::new`]); 1 is greedy.
 pub const DEFAULT_BEAM: usize = 4;
 
-/// Version of the library (its API and the model files it reads: 9 adds Zapformer `arch=1` + 2-layer causal gated
+/// ABI 10 adds timed file delivery with cancellation and progress. No checkpoint changes.
+/// Version 9 added Zapformer `arch=1` + 2-layer causal gated
 /// Conv1d `dec_conv2_k` decoder support on top of v8's optional `tinypar` TPAR4 paragraph / line-break formatting,
-/// plus TZF7/6/5/4/3/2/1 and Silero VAD v5/v6); C: `tinyasr_version()`.
+/// plus TZF7/6/5/4/3/2/1 and Silero VAD v5/v6. C: `tinyasr_version()`.
 pub fn version() -> u32 {
-    9
+    10
 }
 
 /// The languages a recognition may use, as the host allows them (codes, any case: BCP 47 tags are case-insensitive;

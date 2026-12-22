@@ -72,7 +72,9 @@ final class VaporServer {
     func start() {
         guard !isRunning else { return }
         do {
-            let env = try Environment.detect()
+            // Cocoa defaults and Launch Services flags belong to the menu bar app.
+            // Forwarding them to Vapor can turn a normal launch into an unknown command.
+            let env = try Environment.detect(arguments: [ProcessInfo.processInfo.processName])
             let app = Application(env)
             self.app = app
 
@@ -142,6 +144,12 @@ final class VaporServer {
             )
         }
         
+        func update(_ value: Double) {
+            WhisperTranscriptionService.reportTranscriptionProgress(
+                progress: value, isProcessing: true, modelName: modelName
+            )
+        }
+
         func markComplete() {
             finalProgress = 1.0
         }
@@ -433,7 +441,8 @@ final class VaporServer {
                         defer { progress.markComplete() }
                         async let decoder = TinyASRService.bundledDecoder()
                         let samples = try await TinyASRService.convertAudio(at: upload)
-                        try await decoder.decode(samples, language: parsed, prompt: input.prompt, streaming: true, emit: emit)
+                        try await decoder.decode(samples, language: parsed, prompt: input.prompt, streaming: true,
+                                                 progress: progress.update, emit: emit)
                         return Double(samples.count) / AudioFileLimits.targetRate
                     }
                 }
@@ -441,7 +450,7 @@ final class VaporServer {
                 async let pcm = TinyASRService.convertAudio(at: upload)
                 do {
                     return try await input.tinyResponse(req, lease: lease, samples: pcm, decoder: decoder,
-                                                       finished: { progress.markComplete() }) { reference in
+                                                       progress: progress.update, finished: { progress.markComplete() }) { reference in
                         let path = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
                             .appendingPathExtension(reference.ext)
                         defer { try? FileManager.default.removeItem(at: path) }

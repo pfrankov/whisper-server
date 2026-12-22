@@ -32,14 +32,14 @@ pub struct Fbank {
     tw: Vec<(f32, f32)>,
 }
 
-#[cfg(test)]
+#[cfg(any(target_arch = "wasm32", test))]
 #[derive(Default)]
 pub(crate) struct FrameCache {
     pcm: Vec<f32>,
     frames: Vec<f32>,
 }
 
-#[cfg(test)]
+#[cfg(any(target_arch = "wasm32", test))]
 impl FrameCache {
     pub fn update(&mut self, bank: &Fbank, pcm: Vec<f32>) -> &[f32] {
         let common = pcm
@@ -177,6 +177,49 @@ impl Fbank {
         {
             self.four_frames(x, keep + group * 4, rows);
         }
+    }
+
+    // Reuse only complete frames shared with the first pass. The first
+    // frame and the last two can reflect samples around a cut, so always
+    // compute them against the new window. The final hop may be partial.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn recut(&self, pcm: &[f32], start: usize, saved: &[(usize, Vec<f32>)]) -> Vec<f32> {
+        if saved.is_empty() || !start.is_multiple_of(SHIFT) {
+            return self.features(pcm);
+        }
+        let count = Self::num_frames(pcm.len());
+        let mut out = vec![0.; count * BINS];
+        let rows = out.as_chunks_mut::<BINS>().0;
+        let fill = |rows: &mut [[f32; BINS]], begin: usize, end: usize| {
+            for (i, chunk) in rows[begin..end].chunks_mut(4).enumerate() {
+                self.four_frames(pcm, begin + i * 4, chunk);
+            }
+        };
+        let from = start / SHIFT;
+        let first = saved
+            .partition_point(|(at, _)| *at <= start)
+            .saturating_sub(1);
+        let mut cursor = 0;
+        for (at, data) in &saved[first..] {
+            if *at >= start + pcm.len() {
+                break;
+            }
+            if !at.is_multiple_of(SHIFT) {
+                continue;
+            }
+            let base = at / SHIFT;
+            let src = data.as_chunks::<BINS>().0;
+            let left = (base + 1).max(from + 1);
+            let right = (base + src.len()).min(from + count).saturating_sub(2);
+            if right <= left {
+                continue;
+            }
+            fill(rows, cursor, left - from);
+            rows[left - from..right - from].copy_from_slice(&src[left - base..right - base]);
+            cursor = right - from;
+        }
+        fill(rows, cursor, count);
+        out
     }
 
     // Only bins 0 through Nyquist have consumers. Combining the first

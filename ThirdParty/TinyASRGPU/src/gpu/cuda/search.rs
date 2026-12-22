@@ -1,8 +1,8 @@
 use super::{Cuda, WIDTH, WINDOWS, error};
 use crate::decoder::{
-    Decoded, Decoder,
+    Beam, Decoded, Decoder, MAX_FRAMES,
     context::MAX_TABLE,
-    tables::{BEAM_BYTES, MAX_FRAMES, token_stride},
+    tables::{beam_bytes, token_stride},
 };
 use cudarc::driver::{CudaSlice, LaunchConfig, PushKernelArg};
 
@@ -10,7 +10,6 @@ const GREEDY: usize = token_stride(MAX_FRAMES, false);
 const BEAM: usize = token_stride(MAX_FRAMES, true);
 pub(super) const CONTEXT: usize = 2 * WINDOWS;
 const STATE: usize = 12 + 3 * WIDTH;
-const _: () = assert!(GREEDY == 2001 && BEAM == 2401 && BEAM_BYTES == 1124536);
 
 pub(super) struct Search {
     model: CudaSlice<u32>,
@@ -20,19 +19,17 @@ pub(super) struct Search {
     tokens: CudaSlice<u32>,
     states: CudaSlice<u32>,
     duration: bool,
+    windows: usize,
 }
 
 impl Cuda {
-    pub fn prepare(&mut self, decoder: &mut Decoder) -> Result<(), String> {
-        if self.search.is_some() {
-            return Ok(());
+    pub fn prepare(&mut self, decoder: &Decoder, template: &super::Plan) -> Result<usize, String> {
+        if let Some(search) = &self.search {
+            return Ok(search.windows);
         }
-        let refined = decoder.refine;
-        decoder.refine = true;
         let tables = decoder.tables();
-        decoder.refine = refined;
         let stream = &self.stream;
-        let vocab = tables.offsets[0] as usize;
+        let vocab = tables.vocab()?;
         let kind = tables.offsets[15];
         let model = stream.clone_htod(&tables.data).map_err(error)?;
         let layout = stream.clone_htod(&tables.offsets).map_err(error)?;
@@ -52,30 +49,53 @@ impl Cuda {
             }
             .map_err(error)?;
         }
+        let spans = stream.alloc_zeros(CONTEXT + MAX_TABLE).map_err(error)?;
+        let tokens = stream.alloc_zeros(WINDOWS * BEAM).map_err(error)?;
+        // Measure after the checkpoint, decoder and gates have been placed.
+        // Leave space for overlapping old and new allocations during growth.
+        let (free, _) = stream.context().mem_get_info().map_err(error)?;
+        let budget = free / 4;
+        let bytes = beam_bytes(Beam::Five) + MAX_FRAMES * WIDTH * size_of::<f32>();
+        let windows = (budget / bytes).min(WINDOWS);
+        self.lanes = super::Batch::capacity(template, budget as u64);
+        if windows == 0 || super::Batch::new(std::slice::from_ref(template)).size > budget / 4 {
+            return Err("Not enough free CUDA memory for a speech window".into());
+        }
         self.search = Some(Search {
             model,
             layout,
             gates,
-            spans: stream.alloc_zeros(CONTEXT + MAX_TABLE).map_err(error)?,
-            tokens: stream
-                .alloc_zeros(WINDOWS * (GREEDY + BEAM))
-                .map_err(error)?,
+            spans,
+            tokens,
+            windows,
             states: stream.alloc_zeros(1).map_err(error)?,
             duration: kind != 0,
         });
-        Ok(())
+        Ok(windows)
     }
 
-    pub fn recognize(
+    pub(crate) fn project_batch(
         &mut self,
         template: &super::Plan,
-        decoder: &mut Decoder,
         features: &[&[f32]],
-    ) -> Result<Vec<(Decoded, Option<Decoded>)>, String> {
-        if features.is_empty() || features.len() > WINDOWS {
+    ) -> Result<Vec<[u32; 2]>, String> {
+        if features.is_empty()
+            || self
+                .search
+                .as_ref()
+                .is_none_or(|state| features.len() > state.windows)
+        {
             return Err("Invalid CUDA window count".into());
         }
-        let mut ranges = self.project(template, features)?;
+        self.project(template, features)
+    }
+
+    pub(crate) fn search_batch(
+        &mut self,
+        decoder: &Decoder,
+        spans: &[[u32; 2]],
+    ) -> Result<Vec<Decoded>, String> {
+        let mut ranges = spans.to_vec();
         let s = self.search.as_mut().ok_or("CUDA search not initialized")?;
         let stream = &self.stream;
         let n = ranges.len();
@@ -85,7 +105,13 @@ impl Cuda {
             .map(|x| x[1] as usize)
             .max()
             .ok_or("Missing CUDA frames")?;
-        if longest > MAX_FRAMES || n > WINDOWS || hints.len() > MAX_TABLE {
+        if longest > MAX_FRAMES
+            || n > s.windows
+            || hints.len() > MAX_TABLE
+            || ranges.iter().any(|&[base, frames]| {
+                frames == 0 || base as usize + frames as usize * WIDTH > self.projections.len()
+            })
+        {
             return Err("Invalid CUDA search size".into());
         }
         if !hints.is_empty() {
@@ -103,72 +129,49 @@ impl Cuda {
         stream
             .memcpy_htod(offsets, &mut s.spans.slice_mut(..offsets.len()))
             .map_err(error)?;
-        let refined = decoder.refine;
-        let total = n * (GREEDY + if refined { BEAM } else { 0 });
-        let capacity = n * if refined { BEAM_BYTES / 4 } else { STATE };
+        let (name, stride, state_words, steps) = match decoder.beam {
+            Beam::Greedy => ("greedy", GREEDY, STATE, if s.duration { 5 } else { 3 }),
+            Beam::Five => (
+                "refine",
+                BEAM,
+                beam_bytes(Beam::Five) / 4,
+                Beam::Five.width() * if s.duration { 6 } else { 1 },
+            ),
+            Beam::Four => return Err("Expected greedy or five paths for CUDA".into()),
+        };
+        let total = n * stride;
+        let capacity = n * state_words;
         if s.states.len() < capacity {
             s.states = stream.alloc_zeros(capacity).map_err(error)?;
         }
-        stream
-            .memset_zeros(&mut s.tokens.slice_mut(..total))
-            .map_err(error)?;
-        for beam in [false, true] {
-            if beam && !refined {
-                break;
-            }
-            let (name, states, output, steps) = if beam {
-                (
-                    "refine",
-                    n * BEAM_BYTES / 4,
-                    n * GREEDY..total,
-                    if s.duration { 24 } else { 4 },
-                )
-            } else {
-                (
-                    "greedy",
-                    n * STATE,
-                    0..n * GREEDY,
-                    if s.duration { 5 } else { 3 },
-                )
-            };
-            let mut state = s.states.slice_mut(..states);
-            stream.memset_zeros(&mut state).map_err(error)?;
-            let mut tokens = s.tokens.slice_mut(output);
-            let cfg = LaunchConfig {
-                grid_dim: (n as u32, 1, 1),
-                block_dim: (256, 1, 1),
-                shared_mem_bytes: 0,
-            };
-            for _ in 0..(steps * longest + usize::from(beam)).div_ceil(96) {
-                let mut args = stream.launch_builder(&self.functions[name]);
-                args.arg(&s.model)
-                    .arg(&s.layout)
-                    .arg(&s.gates)
-                    .arg(&self.projections)
-                    .arg(&s.spans)
-                    .arg(&mut tokens)
-                    .arg(&mut state);
-                // SAFETY: one private state and output span per window.
-                // Each invocation advances at most 96 search steps.
-                unsafe { args.launch(cfg) }.map_err(error)?;
-            }
+        let mut state = s.states.slice_mut(..capacity);
+        let mut tokens = s.tokens.slice_mut(..total);
+        stream.memset_zeros(&mut state).map_err(error)?;
+        stream.memset_zeros(&mut tokens).map_err(error)?;
+        let cfg = LaunchConfig {
+            grid_dim: (n as u32, 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        for _ in 0..(steps * longest + usize::from(decoder.beam.refines())).div_ceil(96) {
+            let mut args = stream.launch_builder(&self.functions[name]);
+            args.arg(&s.model)
+                .arg(&s.layout)
+                .arg(&s.gates)
+                .arg(&self.projections)
+                .arg(&s.spans)
+                .arg(&mut tokens)
+                .arg(&mut state);
+            // SAFETY: one private state and output span per checked window.
+            // The compiled layout is verified against the decoder's strides.
+            unsafe { args.launch(cfg) }.map_err(error)?;
         }
         let output = stream.clone_dtoh(&s.tokens.slice(..total)).map_err(error)?;
         stream.synchronize().map_err(error)?;
-        let (drafts, beams) = output.split_at(n * GREEDY);
-        let mut result = Vec::with_capacity(n);
-        for (i, range) in ranges.iter().enumerate() {
-            let frames = (range[1] & 0xffff) as usize;
-            decoder.refine = false;
-            let draft = decoder.render(&drafts[i * GREEDY..(i + 1) * GREEDY], frames);
-            decoder.refine = refined;
-            let second = if refined {
-                Some(decoder.render(&beams[i * BEAM..(i + 1) * BEAM], frames)?)
-            } else {
-                None
-            };
-            result.push((draft?, second));
-        }
-        Ok(result)
+        output
+            .chunks_exact(stride)
+            .zip(ranges)
+            .map(|(records, range)| decoder.render(records, (range[1] & 0xffff) as usize))
+            .collect()
     }
 }
