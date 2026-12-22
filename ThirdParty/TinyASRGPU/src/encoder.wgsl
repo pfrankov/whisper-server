@@ -231,7 +231,7 @@ fn bypass(@builtin(global_invocation_id) id: vec3u) {
     store(p, i, x + (y - x)*weight(p.a + c));
 }
 
-var<workgroup> scores: array<f32, 800>;
+var<workgroup> scores: array<f32, MAX_TIME>;
 // One workgroup per query and head, including the learned positional term.
 @compute @workgroup_size(64)
 fn attention(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) lane: u32) {

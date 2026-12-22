@@ -17,7 +17,8 @@ typedef struct tinyasr_models tinyasr_models;
 typedef struct tinyasr_session tinyasr_session;
 typedef struct tinyasr_file tinyasr_file;
 
-/* Version of the library (its API and the model files it reads): 8. Adds optional paragraph / line-break formatting
+/* ABI 10 updates the file recognition entry points. Version 9 added Zapformer
+ * and causal convolutional decoders. Version 8 added optional paragraph / line-break formatting
  * via tinyasr_set_para (TPAR4 int4 model files). Reads Silero VAD v5 or v6 and TZF7 model files (which may set
  * per-model VAD thresholds "vad_on" / "vad_off"), TZF6 files (whose languages carry their writing rules: timed units
  * per character for Chinese, its own sentence ends 。？！), TZF5 files (which may give the first token block to the
@@ -140,18 +141,25 @@ void tinyasr_file_free(tinyasr_file *f);
 
 /* WhisperServer file extensions. Each engine is used serially. begin starts a private
  * recording, next borrows PCM only for this call, and clear releases the vocabulary.
+ * Pass the same PCM and total length on each file stream call. "consumed" is
+ * the absolute end of committed audio. In mixed mode pass only the unprocessed
+ * suffix, which is the time origin for that language probe. The synchronous
+ * callback receives completed samples summed over both grids. Nonzero cancels.
  * A batch result contains timed UTF-8 segments. Its storage belongs to the engine. */
 typedef struct tinyasr_batch tinyasr_batch;
+typedef enum { TINYASR_FILE, TINYASR_STREAM, TINYASR_LANGUAGE } tinyasr_delivery;
+int32_t tinyasr_unspaced(const char *language);
 const char *tinyasr_catalog(void);
 int32_t tinyasr_accepts_vocabulary(const char *terms);
 const char *tinyasr_probe_language(const tinyasr_models *m, const float *pcm, size_t n);
 int32_t tinyasr_unpack(const uint8_t *gzip, size_t bytes, uint8_t *out, size_t expected);
 tinyasr_batch *tinyasr_batch_new(const uint8_t *asr, size_t asr_len, const char *language, const char *backend,
                                  char *error, size_t capacity);
-const char *tinyasr_batch_begin(tinyasr_batch *batch, const char *terms, uint32_t beam);
+const char *tinyasr_batch_begin(tinyasr_batch *batch, const char *terms);
 const char *tinyasr_batch_backend(const tinyasr_batch *batch);
 const char *tinyasr_batch_next(tinyasr_batch *batch, const tinyasr_models *native, const float *pcm, size_t n,
-                               size_t windows, size_t *consumed);
+                               tinyasr_delivery delivery, void *context, int32_t (*control)(void *, size_t),
+                               size_t *consumed);
 void tinyasr_batch_clear(tinyasr_batch *batch);
 void tinyasr_batch_free(tinyasr_batch *batch);
 

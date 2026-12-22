@@ -1,5 +1,9 @@
-// One block owns a complete utterance. Both searches consume the same
-// acoustic projection. The layouts match decoder/tables.rs and decoder.wgsl.
+// One block per utterance. Host bounds are shared with the WGSL decoder.
+constexpr u32 ID_MASK = (1u << ASR_ID_BITS) - 1u;
+constexpr u32 PATHS = ASR_PATHS;
+constexpr u32 CAPACITY = 4 * 6 * PATHS * PATHS;
+constexpr u32 NODE_LIMIT = ASR_FRAMES * 6 * PATHS * PATHS;
+constexpr u32 INITIAL = 5 * 6 * PATHS;
 struct Layout {
     u32 vocab, logits, duration, recurrent;
     u32 projection, decoder, logits_bias, duration_bias;
@@ -27,37 +31,37 @@ struct Path {
 };
 struct Bucket {
     u32 count;
-    Path paths[384];
+    Path paths[CAPACITY];
 };
 struct Node {
     u32 parent, token;
 };
 struct Beam {
     u32 stage, frame, round, nodes;
-    Path live[4];
+    Path live[PATHS];
     u32 count, which;
     Bucket buckets[6];
-    Node history[38401];
-    Prediction pred[121];
+    Node history[NODE_LIMIT + 1];
+    Prediction pred[INITIAL + 1];
 };
-static_assert(sizeof(Layout) == 96 && sizeof(Sequence) == 6192 && sizeof(Beam) == 1124536, "Decoder layout");
+static_assert(sizeof(Layout) == 96 && sizeof(Sequence) == 6192 && sizeof(Beam) == ASR_BEAM_BYTES, "Decoder layout");
 
 constexpr u32 NO_TOKEN = 0xffffffffu;
 constexpr float NEG = -1.e30f;
 
 struct Rank {
-    float score[4];
-    u32 id[4];
+    float score[PATHS];
+    u32 id[PATHS];
     DEVICE void reset() {
 #pragma unroll
-        for (int n = 0; n < 4; n++) {
+        for (int n = 0; n < ASR_PATHS; n++) {
             score[n] = NEG;
             id[n] = NO_TOKEN;
         }
     }
     DEVICE void insert(float s, u32 k) {
 #pragma unroll
-        for (int n = 0; n < 4; n++) {
+        for (int n = 0; n < ASR_PATHS; n++) {
             bool keep = s > score[n] || (s == score[n] && k < id[n]);
             float old = score[n];
             u32 i = id[n];
@@ -292,7 +296,7 @@ DEVICE void joiner(const u32 *m, const Layout &p, Work &s, const float *features
                 Rank &a = s.ranks[lane];
                 const Rank b = s.ranks[lane + stride];
 #pragma unroll
-                for (int j = 0; j < 4; j++)
+                for (int j = 0; j < ASR_PATHS; j++)
                     a.insert(b.score[j], b.id[j]);
             }
         }
@@ -318,7 +322,7 @@ extern "C" __global__ void asr_greedy(const u32 *m, const Layout *layout, const 
     const Layout &p = *layout;
     u32 n = spans[2 * id + 1] & 65535;
     const u32 *rules = spans[2 * id + 1] > 65535 ? spans + ASR_HINTS : nullptr;
-    u32 *output = tokens + id * 2001;
+    u32 *output = tokens + id * ASR_GREEDY;
     features += spans[2 * id];
     if (state.position >= n)
         return;
@@ -350,9 +354,9 @@ extern "C" __global__ void asr_greedy(const u32 *m, const Layout *layout, const 
                 state.prefix = edge.next;
                 u32 score = token == raw.first ? margin(raw.best, raw.other, s.blank) : 0;
                 u32 j = state.emitted++;
-                output[j + 1] = (score << 25) | (s.frame << 16) | token;
-                if (j < 1000)
-                    output[2000 - j] = (token == raw.first && edge.bonus == 0) ? raw.second : 0;
+                output[j + 1] = (score << 25) | (s.frame << ASR_ID_BITS) | token;
+                if (j < ASR_GREEDY / 2)
+                    output[ASR_GREEDY - 1 - j] = (token == raw.first && edge.bonus == 0) ? raw.second : 0;
                 for (int k = 0; k < 5; k++)
                     state.ctx.token[k] = state.ctx.token[k + 1];
                 state.ctx.token[5] = token;

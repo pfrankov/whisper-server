@@ -1,9 +1,9 @@
 //! The on-device ranker from TinyASR GPU's web/rerank.js. Its history is
 //! request-local and observes only high-margin acoustic readings.
+use super::words::{Casing, units};
 use crate::decoder::Decoded;
 use std::collections::{HashMap, HashSet, VecDeque};
 use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
-use unicode_segmentation::UnicodeSegmentation;
 
 #[derive(Clone)]
 pub struct Word {
@@ -12,19 +12,15 @@ pub struct Word {
     pub start: f64,
     pub end: f64,
     pub margin: f32,
-    key: String,
+    pub(super) corrected: bool,
+    pub(super) weak: (usize, usize),
+    pub(super) key: String,
 }
 
+#[derive(Clone, Default)]
 pub struct Reading {
     pub text: String,
     pub words: Vec<Word>,
-}
-
-fn fold(s: &str) -> String {
-    s.nfkc()
-        .flat_map(char::to_lowercase)
-        .map(|c| if c == 'ς' { 'σ' } else { c })
-        .collect()
 }
 
 // A gap of exactly eight frames is 320 ms regardless of the batch offset.
@@ -35,13 +31,17 @@ fn within(start: f64, end: f64, seconds: f64) -> bool {
 }
 
 impl Reading {
+    #[cfg(test)]
     fn new(decoded: &Decoded, start: f64, end: f64) -> Self {
+        Self::timed(decoded, start, end, Casing::default())
+    }
+    fn timed(decoded: &Decoded, start: f64, end: f64, casing: Casing) -> Self {
         let at = |frame: usize| end.min(start + frame.saturating_sub(8) as f64 * 0.04);
         let text = &decoded.text;
         let mut words = Vec::<Word>::new();
         let mut offset = 0;
         let mut code_unit = 0;
-        for (from, s) in text.unicode_word_indices() {
+        for (from, s) in units(text) {
             let to = from + s.len();
             code_unit += text[offset..from].encode_utf16().count();
             let limit = code_unit + s.encode_utf16().count();
@@ -53,14 +53,19 @@ impl Reading {
             {
                 last.end = onset;
             }
-            let margin = *decoded.margins[code_unit..limit].iter().min().unwrap_or(&0) as f32 / 8.;
+            let scores = &decoded.margins[code_unit..limit];
+            let (weakest, &min) = scores.iter().enumerate().min_by_key(|p| *p.1).unwrap();
+            let weak_end = weakest + scores[weakest..].iter().take_while(|&&v| v == min).count();
+            let margin = f32::from(min) / 8.;
             words.push(Word {
                 from,
                 to,
                 start: onset,
                 end: tail,
                 margin,
-                key: fold(s),
+                corrected: false,
+                weak: (weakest, weak_end),
+                key: casing.key(s),
             });
             offset = to;
             code_unit = limit;
@@ -85,7 +90,8 @@ impl Reading {
             while j < next.words.len() && !within(next.words[j].end, word.start, 0.16) {
                 j += 1;
             }
-            if j < next.words.len() && within(word.end, next.words[j].start, 0.16) {
+            if word.corrected || j < next.words.len() && within(word.end, next.words[j].start, 0.16)
+            {
                 missing = None;
                 continue;
             }
@@ -100,19 +106,19 @@ impl Reading {
     }
 }
 
-fn table(lang: &str) -> &'static [u8] {
+pub(super) fn table(lang: &str) -> &'static [u8] {
     let b: &[u8] = match lang {
-        "en" => include_bytes!("../../../.build/tinyasr-rank/en.bin"),
-        "ru" => include_bytes!("../../../.build/tinyasr-rank/ru.bin"),
-        "uk" => include_bytes!("../../../.build/tinyasr-rank/uk.bin"),
-        "fr" => include_bytes!("../../../.build/tinyasr-rank/fr.bin"),
-        "de" => include_bytes!("../../../.build/tinyasr-rank/de.bin"),
+        "en" => include_bytes!("../../../../.build/tinyasr-rank/en.bin"),
+        "ru" => include_bytes!("../../../../.build/tinyasr-rank/ru.bin"),
+        "uk" => include_bytes!("../../../../.build/tinyasr-rank/uk.bin"),
+        "fr" => include_bytes!("../../../../.build/tinyasr-rank/fr.bin"),
+        "de" => include_bytes!("../../../../.build/tinyasr-rank/de.bin"),
         _ => return &[],
     };
     &b[512..]
 }
 
-fn attested(bits: &[u8], word: &str) -> bool {
+pub(super) fn attested(bits: &[u8], word: &str) -> bool {
     if bits.is_empty() {
         return false;
     }
@@ -137,7 +143,7 @@ fn letters(word: &str) -> bool {
             .all(|c| c.is_alphabetic() || is_combining_mark(c))
 }
 
-fn distance(a: &str, b: &str) -> usize {
+pub(super) fn distance(a: &str, b: &str) -> usize {
     let b: Vec<_> = b.chars().collect();
     let mut row: Vec<_> = (0..=b.len()).collect();
     for (i, c) in a.chars().enumerate() {
@@ -151,7 +157,7 @@ fn distance(a: &str, b: &str) -> usize {
     row[b.len()]
 }
 
-fn comparable(a: &str, b: &str) -> bool {
+pub(super) fn comparable(a: &str, b: &str) -> bool {
     let bare = |w: &str| {
         w.nfd()
             .filter(|&ch| !is_combining_mark(ch))
@@ -193,17 +199,22 @@ impl Memory {
 
 #[derive(Default)]
 pub struct Ranker {
+    pub(super) casing: Casing,
     bits: &'static [u8],
     terms: Memory,
     pairs: Memory,
-    protected: HashSet<String>,
+    pub(super) protected: HashSet<String>,
     prefixes: HashSet<String>,
     index: usize,
 }
 
 impl Ranker {
     pub fn new(language: &str, terms: &str) -> Self {
-        let protected: HashSet<_> = terms.unicode_words().map(fold).collect();
+        let casing = Casing::new(language);
+        let protected: HashSet<_> = units(terms)
+            .into_iter()
+            .map(|(_, s)| casing.key(s))
+            .collect();
         let prefixes = protected
             .iter()
             .filter(|s| s.chars().count() >= 5)
@@ -211,12 +222,13 @@ impl Ranker {
             .collect();
         Self {
             bits: table(language),
+            casing,
             protected,
             prefixes,
             ..Self::default()
         }
     }
-    fn reserved(&self, s: &str) -> bool {
+    pub(super) fn reserved(&self, s: &str) -> bool {
         self.protected.contains(s)
             || (s.chars().count() >= 5
                 && !self.prefixes.is_empty()
@@ -306,7 +318,7 @@ impl Ranker {
 
     pub fn select(&mut self, mut decoded: Decoded, start: f64, end: f64) -> Reading {
         self.index += 1;
-        let main = Reading::new(&decoded, start, end);
+        let main = Reading::timed(&decoded, start, end, self.casing);
         let mut best = 0.2;
         let mut winner = None;
         let mut changed = None;
@@ -353,7 +365,7 @@ impl Ranker {
             }
         };
         for (gap, rival) in std::mem::take(&mut decoded.rivals) {
-            compare(Reading::new(&rival, start, end), gap, false);
+            compare(Reading::timed(&rival, start, end, self.casing), gap, false);
         }
         let mut edits = decoded.substitutions.as_slice();
         if !edits.is_empty() {
@@ -385,7 +397,7 @@ impl Ranker {
                     ..Decoded::default()
                 };
                 compare(
-                    Reading::new(&candidate, start, end),
+                    Reading::timed(&candidate, start, end, self.casing),
                     decoded.margins[a] as f32 / 8.,
                     true,
                 );

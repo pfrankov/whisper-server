@@ -4,7 +4,7 @@ The SwiftPM executable runs in the foreground on Linux and macOS without a windo
 Keychain, an application bundle or a logged-in desktop user. The macOS GUI remains an Xcode target.
 Windows is not a tested target.
 
-For prebuilt release archives, see [CLI installation](https://github.com/pfrankov/whisper-server/blob/3.1.1/docs/cli-install.md).
+For prebuilt release archives, see [CLI installation](https://github.com/pfrankov/whisper-server/blob/3.2.0/docs/cli-install.md).
 
 ## Run from source
 
@@ -49,8 +49,9 @@ A service manager can run the same foreground command and stop it with SIGTERM.
 
 ## Automatic GPU selection
 
-`serve` and `transcribe` select the device when loading each model. There is no
-device flag. The selected model, file formats and API remain the same on CPU.
+`serve` and `transcribe` select a device automatically when loading each model.
+For TinyASR files, `--tinyasr-backend` can request a specific device. The selected
+model, file formats and API remain the same on CPU.
 The default model is TinyASR. It chooses native CPU processing for short clips and live audio, and can batch longer recordings on a GPU.
 
 | Recognition engine | macOS | Linux |
@@ -61,7 +62,7 @@ The default model is TinyASR. It chooses native CPU processing for short clips a
 | TinyASR speaker estimation | Metal | Vulkan |
 | TinyASR live and short clips in Auto, Nemotron English, Nemotron Multilingual and GigaAM | CPU | CPU |
 
-TinyASR shares acoustic projections between greedy and beam-4 decoding. It uses the CPU for preprocessing and context ranking. The optional sherpa-onnx speaker worker for other models uses the CPU. A host without a usable hardware adapter can run TinyASR on CPU. Inspect the file backend after recognition in `/v1/audio/transcriptions/status`.
+TinyASR reuses acoustic projections when its draft and five-path review receive the same samples and gain. It uses the CPU for preprocessing and context ranking. The optional sherpa-onnx speaker worker for other models uses the CPU. A host without a usable hardware adapter can run TinyASR on CPU. Inspect the file backend after recognition in `/v1/audio/transcriptions/status`.
 
 The TinyASR CUDA path loads the driver, [NVRTC](https://docs.nvidia.com/cuda/nvrtc/index.html) and [cuBLAS](https://docs.nvidia.com/cuda/cublas/index.html) at runtime. You can compile it without a CUDA SDK. The new flag selects only TinyASR file recognition. [RTX 4090 measurements and commands](tinyasr-4090.md)
 

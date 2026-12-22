@@ -76,7 +76,7 @@ impl Batch {
         (template.front_end - 1) * count + (template.steps.len() - template.front_end)
     }
 
-    // Size the queue from an entire 16 s window, regardless of the first file.
+    // Bound the queue by the longest plan admitted to this group.
     pub fn capacity(template: &Plan, bytes: u64) -> usize {
         let mut input = 0;
         let lane = Lane::new(template, &mut input, None);

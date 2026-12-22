@@ -6,7 +6,7 @@ use std::{
     io::{self, Read},
     time::Instant,
 };
-use tinyasr_gpu::server::Engine;
+use tinyasr_gpu::quality::{Delivery, Engine, unspaced};
 
 const WAV_LIMIT: usize = 44 + 7200 * 32000;
 
@@ -75,7 +75,7 @@ fn run() -> Result<(), String> {
         Ok(raw) => raw
             .parse::<usize>()
             .ok()
-            .filter(|n| *n > 0 && *n <= 144)
+            .filter(|n| *n > 0 && *n <= 256)
             .ok_or("Invalid window limit")?,
         Err(_) => usize::MAX,
     };
@@ -90,7 +90,7 @@ fn run() -> Result<(), String> {
     println!(
         "{}",
         json!({"kind":"input","os":env::consts::OS,"wav_sha256":sha(&bytes),
-        "weights_sha256":sha(&model),"language":args[3],"samples":pcm.len(),"beam":4,
+        "weights_sha256":sha(&model),"language":args[3],"samples":pcm.len(),"beam":5,"draft_seconds":20,"review_seconds":24,
         "runs":runs,"external_terms":terms.lines().count(),"window_limit":(limit!=usize::MAX).then_some(limit)})
     );
     drop(bytes);
@@ -119,16 +119,11 @@ fn run() -> Result<(), String> {
             let backend = backends[index];
             let engine = &mut engines[index];
             let started = Instant::now();
-            engine.begin(&terms, 4)?;
-            let mut offset = 0;
-            let mut segments = Vec::new();
-            while offset < pcm.len() {
-                let (n, block) = engine.next(&pcm[offset..], limit)?;
-                if n == 0 || n > pcm.len() - offset {
-                    return Err("Invalid window length".into());
-                }
-                segments.push((offset, block));
-                offset += n;
+            engine.begin(&terms)?;
+            let (consumed, segments) =
+                engine.next_with(&pcm, Delivery::File, limit, |_| None, |_| false)?;
+            if consumed != pcm.len() {
+                return Err("Incomplete recording".into());
             }
             let elapsed = started.elapsed().as_secs_f64();
             engine.clear();
@@ -136,35 +131,36 @@ fn run() -> Result<(), String> {
                 return Err("Backend changed during the run".into());
             }
             let mut parts = Vec::new();
-            let calls = segments.len();
             let mut word_times = Vec::new();
             let mut timeline = Vec::new();
-            for (base, batch) in segments {
-                let at = base as f64 / 16000.;
-                for segment in batch {
-                    if !segment.text.is_empty() {
-                        let sample = |x: f64| ((at + x) * 16000.).round() as u64;
-                        timeline.push((
-                            sample(segment.start),
-                            sample(segment.end),
-                            segment.words.len(),
-                            segment.text.len(),
-                        ));
-                        parts.push(segment.text)
+            let sample = |x: f64| (x * 16000.).round() as u64;
+            for segment in segments {
+                timeline.push((
+                    sample(segment.start),
+                    sample(segment.end),
+                    segment.words.len(),
+                    segment.text.len(),
+                ));
+                let mut last_byte = 0;
+                for word in segment.words {
+                    if !(0. <= word.start
+                        && word.start <= word.end
+                        && word.end <= pcm.len() as f64 / 16000. + 0.0001
+                        && word_times
+                            .last()
+                            .is_none_or(|&end| end <= sample(word.start))
+                        && last_byte <= word.from
+                        && word.from < word.to
+                        && segment.text.get(word.from..word.to).is_some())
+                    {
+                        return Err("Invalid word span or time in result".into());
                     }
-                    for word in segment.words {
-                        if !(0. <= word.start
-                            && word.start <= word.end
-                            && word.end + at <= pcm.len() as f64 / 16000. + 0.0001)
-                        {
-                            return Err("Invalid time in result".into());
-                        }
-                        word_times.push(((at + word.start) * 16000.).round() as u64);
-                        word_times.push(((at + word.end) * 16000.).round() as u64);
-                    }
+                    last_byte = word.to;
+                    word_times.extend([sample(word.start), sample(word.end)]);
                 }
+                parts.push(segment.text);
             }
-            let text = parts.join(" ");
+            let text = parts.join(if unspaced(&args[3]) { "" } else { " " });
             let digest = sha(text.as_bytes());
             let times =
                 sha(&serde_json::to_vec(&(timeline, &word_times)).map_err(|e| e.to_string())?);
@@ -183,7 +179,7 @@ fn run() -> Result<(), String> {
                 "{}",
                 json!({"kind":if pass==0{"warmup"}else{"measurement"},"backend":backend,
                 "device":engine.backend(),"pass":pass,"seconds":elapsed,"realtime":pcm.len() as f64/16000./elapsed,
-                "batches":calls,"segments":parts.len(),"words":word_times.len()/2,"text_sha256":digest,"timing_sha256":times})
+                "segments":parts.len(),"words":word_times.len()/2,"text_sha256":digest,"timing_sha256":times})
             );
         }
     }

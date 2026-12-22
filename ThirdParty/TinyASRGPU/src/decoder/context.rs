@@ -80,7 +80,8 @@ pub fn accepts_vocabulary(lines: &str) -> bool {
     }
     let mut total = 0;
     for line in lines.lines() {
-        let size = normalize(line).trim().chars().count();
+        let key = crate::quality::words::Casing::default().key(line);
+        let size = normalize(&key).trim().chars().count();
         total += size;
         if size > 128 || total > 16_384 {
             return false;
@@ -94,7 +95,7 @@ impl Context {
         pieces: &[String],
         ids: &[usize],
         lines: &str,
-        _locale: &str,
+        locale: &str,
     ) -> Result<Self, &'static str> {
         if !accepts_vocabulary(lines) || ids.len() > 65535 {
             return Err("Dictionary too large");
@@ -102,25 +103,10 @@ impl Context {
         if lines.trim().is_empty() {
             return Ok(Self::default());
         }
-        // Retain the user's casing separately from the matching key. Fold
-        // the whole vocabulary with the browser's Unicode rules in one call.
+        // Keep the user spelling for the bonus but compare locale-aware keys.
         let spellings = lines.lines();
-        #[cfg(target_arch = "wasm32")]
-        let (pieces, lines) = {
-            let fold = |s: &str| {
-                String::from(
-                    js_sys::JsString::from(s)
-                        .normalize("NFKC")
-                        .to_locale_lower_case(Some(_locale)),
-                )
-            };
-            let folded = fold(&pieces.join("\0"));
-            let words = folded.split('\0').map(String::from).collect::<Vec<_>>();
-            if words.len() != pieces.len() {
-                return Err("Invalid token boundaries");
-            }
-            (words, fold(lines))
-        };
+        let casing = crate::quality::words::Casing::new(locale);
+        let lines = casing.key(lines);
         let mut nodes = vec![Node::default(), Node::default()];
         let mut tokens: BTreeMap<String, Vec<usize>> = BTreeMap::new();
         let mut shapes = Vec::with_capacity(ids.len());
@@ -129,7 +115,7 @@ impl Context {
                 shapes.push((String::new(), HOLD));
                 continue;
             }
-            let piece = normalize(&pieces[id]);
+            let piece = normalize(&casing.key(&pieces[id]));
             let start = piece.starts_with(' ') || piece.chars().next().is_some_and(unspaced);
             tokens.entry(piece.clone()).or_default().push(index);
             shapes.push((piece, if start { BOUNDARY } else { 0 }));
@@ -274,6 +260,9 @@ mod tests {
         assert!(accepts_vocabulary(&row.repeat(128)));
         assert!(!accepts_vocabulary(&(row.repeat(128) + "x")));
         assert!(!accepts_vocabulary(&"a".repeat(129)));
+        // NFKC expands the ligature into three letters before token matching.
+        assert!(accepts_vocabulary(&"ﬃ".repeat(42)));
+        assert!(!accepts_vocabulary(&"ﬃ".repeat(43)));
         assert!(!accepts_vocabulary(&" ".repeat(65_537)));
     }
 

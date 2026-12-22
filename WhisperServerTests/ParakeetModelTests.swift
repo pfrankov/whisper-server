@@ -144,7 +144,16 @@ final class ParakeetModelTests: XCTestCase {
             XCTAssertEqual(restored.selectedFluidModelDescriptor.id, id)
             XCTAssertEqual(FluidTranscriptionService.modelDescriptor(for: "default")?.id, v3)
             XCTAssertEqual(FluidTranscriptionService.modelDescriptor(for: "fluid-default")?.id, v3)
+            XCTAssertEqual(service.statusItem?.menu?.item(withTitle: "Select Model")?.subtitle,
+                           manager.selectedFluidModelDescriptor.displayName)
         }
+
+        let models = try submenu()
+        let tiny = try item(TinyASRService.id)
+        XCTAssertLessThan(models.index(of: tiny), models.indexOfItem(withTitle: "Batch · Core ML"))
+        models.performActionForItem(at: models.index(of: tiny))
+        XCTAssertEqual(try item(TinyASRService.id).state, .on)
+        XCTAssertEqual(service.statusItem?.menu?.item(withTitle: "Select Model")?.subtitle, "TinyASR")
     }
 
     /// Opt-in hosted macOS test; ordinary unit tests never download model weights.

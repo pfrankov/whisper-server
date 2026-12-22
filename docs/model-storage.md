@@ -27,7 +27,7 @@ Imported Whisper models do not report a built-in estimate.
 
 ## Upgrading Whisper Large v3 Turbo
 
-Install WhisperServer 3.1.1 and keep the same model directory. The app and `serve` inspect the built-in `ggml-large-v3-turbo-q5_0.bin` on startup even when another model is selected. The CLI also checks the model on first use. A new installation downloads Turbo only when requested.
+Install WhisperServer 3.1.1 or newer and keep the same model directory. The app and `serve` inspect the built-in `ggml-large-v3-turbo-q5_0.bin` on startup even when another model is selected. The CLI also checks the model on first use. A new installation downloads Turbo only when requested.
 
 | File | Bytes | SHA-256 |
 | --- | ---: | --- |

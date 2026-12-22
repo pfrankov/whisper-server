@@ -1,10 +1,13 @@
 //! ABI for the native TinyASR GPU port. PCM, dictionaries and checkpoints
 //! are borrowed for the duration of a single call, never retained from Swift.
 use super::{Models, bytes, put, samples, text};
-use core::{ffi::c_char, ptr};
+use core::{
+    ffi::{c_char, c_void},
+    ptr,
+};
 use flate2::read::GzDecoder;
 use std::io::Read;
-use tinyasr_gpu::server::Engine;
+use tinyasr_gpu::quality::{self, Delivery, Engine};
 
 pub struct Batch {
     engine: Engine,
@@ -72,6 +75,13 @@ pub unsafe extern "C" fn tinyasr_batch_new(
 }
 
 /// # Safety
+/// The language is null or a NUL-terminated UTF-8 language tag.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tinyasr_unspaced(language: *const c_char) -> i32 {
+    i32::from(quality::unspaced(unsafe { text(language) }))
+}
+
+/// # Safety
 /// The text is null or a NUL-terminated UTF-8 dictionary.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tinyasr_accepts_vocabulary(terms: *const c_char) -> i32 {
@@ -84,13 +94,11 @@ pub unsafe extern "C" fn tinyasr_accepts_vocabulary(terms: *const c_char) -> i32
 pub unsafe extern "C" fn tinyasr_batch_begin(
     batch: *mut Batch,
     terms: *const c_char,
-    beam: u32,
 ) -> *const c_char {
     let Some(batch) = (unsafe { batch.as_mut() }) else {
         return c"Missing model".as_ptr();
     };
-    batch.engine.clear();
-    match batch.engine.begin(unsafe { text(terms) }, beam) {
+    match batch.engine.begin(unsafe { text(terms) }) {
         Ok(()) => ptr::null(),
         Err(error) => put(&mut batch.buffer, &error),
     }
@@ -113,13 +121,16 @@ pub unsafe extern "C" fn tinyasr_batch_backend(batch: *const Batch) -> *const c_
 
 /// # Safety
 /// Live engine (exclusive), matching native model, n readable samples, and one writable size_t.
+/// The optional control callback must accept context on this thread for the duration of the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tinyasr_batch_next(
     batch: *mut Batch,
     model: *const Models,
     pcm: *const f32,
     n: usize,
-    limit: usize,
+    delivery: u32,
+    context: *mut c_void,
+    control: Option<extern "C" fn(*mut c_void, usize) -> i32>,
     consumed: *mut usize,
 ) -> *const c_char {
     let (Some(batch), Some(model), Some(consumed)) =
@@ -132,9 +143,19 @@ pub unsafe extern "C" fn tinyasr_batch_next(
         return put(&mut batch.buffer, "Unsupported language");
     };
     let samples = unsafe { samples(pcm, n) };
-    let result = batch.engine.next_with(samples, limit, |x| {
-        Some(model.with_threads(|| model.asr.projection(x, lang)))
-    });
+    let mode = match delivery {
+        0 => Delivery::File,
+        1 => Delivery::Stream,
+        2 => Delivery::Language,
+        _ => return put(&mut batch.buffer, "Invalid delivery mode"),
+    };
+    let result = batch.engine.next_with(
+        samples,
+        mode,
+        usize::MAX,
+        |x| Some(model.with_threads(|| model.asr.projection(x, lang))),
+        |processed| control.is_some_and(|check| check(context, processed) != 0),
+    );
     match result {
         Err(error) => put(&mut batch.buffer, &error),
         Ok((n, segments)) => {

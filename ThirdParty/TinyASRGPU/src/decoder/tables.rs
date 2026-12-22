@@ -3,12 +3,16 @@
 //! GPU lanes then read neighbouring output rows. Checkpoint matrices are
 //! already rounded to binary16 by the loader. Only the gated projection
 //! has been rescaled since then and must stay in f32.
-use super::{D, Decoded, Decoder};
+use super::{Beam, D, Decoded, Decoder, MAX_FRAMES};
 use half::f16;
 
-pub(crate) const MAX_FRAMES: usize = crate::weights::MAX_TIME / 2;
-const _: () = assert!(MAX_FRAMES <= 512);
-// Beam 4 can exhaust five zero-duration rounds and emit once again
+// A single u32 per emitted token. The ID addresses the selected rows,
+// not the full multilingual embedding table. Margins keep all seven bits.
+pub(crate) const ID_BITS: u32 = 15;
+const ID_MASK: u32 = (1 << ID_BITS) - 1;
+const FRAME_MASK: u32 = (1 << (25 - ID_BITS)) - 1;
+const _: () = assert!(MAX_FRAMES <= FRAME_MASK as usize + 1);
+// Beam search can exhaust five zero-duration rounds and emit once again
 // before it is forced to advance to the next frame.
 pub(crate) const fn token_stride(frames: usize, refine: bool) -> usize {
     let per_frame = if refine { 6 } else { 5 };
@@ -16,7 +20,13 @@ pub(crate) const fn token_stride(frames: usize, refine: bool) -> usize {
 }
 // Exact layout of one BeamState in beam.wgsl. A shader test checks this
 // stride against Naga. Only an explicit refinement allocates this arena.
-pub(crate) const BEAM_BYTES: usize = 152 + 6 * (4 + 384 * 32) + (38400 + 1) * 8 + 121 * 3 * D * 4;
+pub(crate) const fn beam_bytes(beam: Beam) -> usize {
+    let n = beam.width();
+    let bucket = 4 + 4 * 6 * n * n * 32;
+    let history = (MAX_FRAMES * 6 * n * n + 1) * 8;
+    let predictors = (5 * 6 * n + 1) * 3 * D * 4;
+    24 + 32 * n + 6 * bucket + history + predictors
+}
 
 #[derive(Default)]
 pub(crate) struct Tables {
@@ -25,6 +35,14 @@ pub(crate) struct Tables {
 }
 
 impl Tables {
+    pub(crate) fn vocab(&self) -> Result<usize, String> {
+        let size = self.offsets[0] as usize;
+        if !(1..=1 << ID_BITS).contains(&size) {
+            return Err("GPU search vocabulary exceeds the token layout".into());
+        }
+        Ok(size)
+    }
+
     fn vector(&mut self, values: &[f32]) -> u32 {
         let start = self.data.len();
         self.data.extend_from_slice(bytemuck::cast_slice(values));
@@ -100,15 +118,15 @@ impl Decoder {
             offsets[22] = table.vector(&[conv.gate]);
         }
         debug_assert_eq!(self.durations.is_some(), offsets[15] != 0);
-        if self.refine {
-            offsets[23] = table.data.len() as u32;
-            for &k in &self.ids {
-                table.data.push(u32::from(
-                    k != 12 && self.pieces[k].chars().any(char::is_alphanumeric),
-                ));
-            }
-            table.data.resize(table.data.len().next_multiple_of(4), 0);
+        // Both token searches use this immutable table, including the speech
+        // flags needed only by the five-path decoder.
+        offsets[23] = table.data.len() as u32;
+        for &k in &self.ids {
+            table.data.push(u32::from(
+                k != 12 && self.pieces[k].chars().any(char::is_alphanumeric),
+            ));
         }
+        table.data.resize(table.data.len().next_multiple_of(4), 0);
         table.offsets = offsets;
         table
     }
@@ -116,7 +134,7 @@ impl Decoder {
     pub(crate) fn render(&self, records: &[u32], frames: usize) -> Result<Decoded, String> {
         let header = *records.first().ok_or("Missing GPU search header")?;
         let count = header >> 16;
-        if count > 3 || (count > 0 && !self.refine) {
+        if count as usize >= self.beam.width() {
             return Err("Invalid GPU alternative count".into());
         }
         let mut used = (header & 0xffff) as usize;
@@ -147,17 +165,17 @@ impl Decoder {
         let mut previous = 0;
         // A zero sentinel means the GPU did not finish. An empty, completely
         // processed recording has a one and emits no tokens.
-        if used == 0 || used > records.len() || used > token_stride(frames, self.refine) {
+        if used == 0 || used > records.len() || used > token_stride(frames, self.beam.refines()) {
             return Err("Incomplete GPU token search".into());
         }
         // Only a complete greedy readback contains mirrored runner IDs.
         // Ignore the whole tail if the primary path grew into it.
-        let greedy = !self.refine
+        let greedy = !self.beam.refines()
             && records.len() == token_stride(MAX_FRAMES, false)
             && used <= records.len().div_ceil(2);
         for (i, &packed) in records[1..used].iter().enumerate() {
-            let k = (packed & 0xffff) as usize;
-            let t = ((packed >> 16) & 511) as usize;
+            let k = (packed & ID_MASK) as usize;
+            let t = ((packed >> ID_BITS) & FRAME_MASK) as usize;
             if k == 0 || k >= self.ids.len() || t >= frames || t < previous {
                 return Err("Invalid GPU token or time".into());
             }
@@ -181,6 +199,16 @@ impl Decoder {
 mod tests {
     use super::*;
     use crate::decoder::{Lstm, Matrix, tests::model};
+
+    #[test]
+    fn reject_a_vocabulary_that_can_overwrite_frame_bits() {
+        let mut t = Tables::default();
+        assert!(t.vocab().is_err());
+        t.offsets[0] = 1 << ID_BITS;
+        assert_eq!(t.vocab(), Ok(1 << ID_BITS));
+        t.offsets[0] += 1;
+        assert!(t.vocab().is_err());
+    }
 
     #[test]
     fn tables_keep_selected_embedding_ids_and_dot_product_order() {
@@ -256,11 +284,12 @@ mod tests {
         );
         data[stride - 1] = u32::MAX;
         assert!(d.render(&data, 1).is_err());
-        data[0] = 1002;
-        data[1..1002].fill(1);
+        let crowded = stride.div_ceil(2) + 1;
+        data[0] = crowded as u32;
+        data[1..crowded].fill(1);
         let dense = d.render(&data, MAX_FRAMES).unwrap();
         assert!(dense.substitutions.is_empty());
-        assert_eq!(dense.text.split_whitespace().count(), 1001);
+        assert_eq!(dense.text.split_whitespace().count(), crowded - 1);
     }
 
     #[test]
@@ -271,7 +300,7 @@ mod tests {
             1,
             0.625f32.to_bits(),
             2,
-            (15 << 25) | (2 << 16) | 2,
+            (15 << 25) | (2 << ID_BITS) | 2,
             0xffff_ffff,
         ];
         assert!(d.render(&records, 3).is_err());
@@ -291,7 +320,7 @@ mod tests {
             (2, (-1f32).to_bits()),
             (3, 0),
             (3, 99),
-            (4, 3 << 16 | 1),
+            (4, 3 << ID_BITS | 1),
         ] {
             let mut broken = records;
             broken[at] = v;
@@ -301,23 +330,49 @@ mod tests {
     }
 
     #[test]
+    fn fourth_rival_is_valid_only_in_the_five_path_layout() {
+        let mut d = model();
+        let mut records = vec![(4 << 16) | 2, 1];
+        for n in 1..=4 {
+            records.extend([(n as f32).to_bits(), n + 1]);
+            records.extend(std::iter::repeat_n(2, n as usize));
+        }
+        d.configure("", 4).unwrap();
+        assert!(d.render(&records, 2).is_err());
+        d.configure("", 5).unwrap();
+        let result = d.render(&records, 2).unwrap();
+        assert_eq!(result.rivals.len(), 4);
+        assert_eq!(result.rivals[3].1.text, "🌙🌙🌙🌙");
+        assert!(d.render(&records[..records.len() - 1], 2).is_err());
+        records[0] = (5 << 16) | 2;
+        assert!(d.render(&records, 2).is_err());
+    }
+
+    #[test]
     fn last_frame_and_token_margin_share_one_readback_word() {
         let d = model();
+        let last = (MAX_FRAMES - 1) as u32;
         let s = d
             .render(
-                &[3, (12 << 25) | (1 << 16) | 1, (127 << 25) | (399 << 16) | 2],
+                &[
+                    3,
+                    (12 << 25) | (1 << ID_BITS) | 1,
+                    (127 << 25) | (last << ID_BITS) | 2,
+                ],
                 MAX_FRAMES,
             )
             .unwrap();
         assert_eq!(s.text, "тест🌙");
-        assert_eq!(s.frames, [1, 1, 1, 1, 399, 399]);
+        assert_eq!(s.frames, [1, 1, 1, 1, last as u16, last as u16]);
         assert_eq!(s.margins, [12, 12, 12, 12, 127, 127]);
     }
 
     #[test]
     fn token_readback_enforces_bounds_and_preserves_utf16_frames() {
         let d = model();
-        let s = d.render(&[4, 1, (3 << 16) | 3, (4 << 16) | 2], 5).unwrap();
+        let s = d
+            .render(&[4, 1, (3 << ID_BITS) | 3, (4 << ID_BITS) | 2], 5)
+            .unwrap();
         assert_eq!(s.text, "тест🌙");
         assert_eq!(s.frames, [0, 0, 0, 0, 4, 4]);
         assert_eq!(d.render(&[1, 100], 1).unwrap().text, "");
@@ -328,7 +383,7 @@ mod tests {
         assert!(d.render(&[3, 1], 4).is_err());
         assert!(d.render(&[2, 0], 4).is_err());
         assert!(d.render(&[2, 4], 4).is_err());
-        assert!(d.render(&[2, (4 << 16) | 2], 4).is_err());
-        assert!(d.render(&[3, (2 << 16) | 1, 2], 4).is_err());
+        assert!(d.render(&[2, (4 << ID_BITS) | 2], 4).is_err());
+        assert!(d.render(&[3, (2 << ID_BITS) | 1, 2], 4).is_err());
     }
 }

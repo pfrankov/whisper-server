@@ -1,60 +1,60 @@
 # TinyASR on one RTX 4090
 
-On December 20, 2026, CUDA processed an hour of Russian speech **2.16× as fast as Vulkan** with the normal queues. With both queues limited to 48 windows, the speedup was **1.49×**. The first call was slightly faster on Vulkan once device initialization was included.
+[All runs and hashes](tinyasr-4090.csv) · [Mac and word error results](tinyasr-quality.md) · [Previous engine](https://github.com/pfrankov/whisper-server/blob/ffa9527300e7c4c618888e1d6a0b21cc381e222e/docs/tinyasr-4090.md)
 
 ## Native engine on Windows
 
-The [comparison executable](https://github.com/pfrankov/whisper-server/blob/main/ThirdParty/TinyASRGPU/examples/compare.rs) runs both backends in one Windows process. It calls the same Rust file engine as the Swift console. The PC had a GeForce RTX 4090 (24,564 MiB), an Intel Core i7-11700KF and NVIDIA driver 581.29. The CUDA libraries came from Toolkit 12.1. The measurement starts at `Engine::begin` with decoded mono audio in memory and ends after the last ranked, timed result. It includes window selection, audio processing, encoder, greedy search, beam 4, local vocabulary updates, ranking and missing-speech checks. File reads, setup, hashing and scoring are outside the timer.
+We tested the 3.2.0 [Rust file engine](https://github.com/pfrankov/whisper-server/blob/3.2.0/ThirdParty/TinyASRGPU/examples/compare.rs)
+on a Windows desktop with one NVIDIA GeForce RTX 4090 and driver 581.29.
+Each file contains 3,600 seconds of mono speech. Both backends produced identical
+text, word times and segment boundaries in every run. The Russian file had
+318 word errors (4.18%). The English file had 381 (4.09%).
 
-| Queue | Backend | Batches | Median | Range | Real time |
-|---|---|---:|---:|---:|---:|
-| Device default | CUDA | 2 | 1.310 s | 1.297–1.321 s | 2,748× |
-| Device default | Vulkan | 6 | 2.825 s | 2.811–2.836 s | 1,274× |
-| 48 windows | CUDA | 6 | 1.888 s | 1.877–1.906 s | 1,907× |
-| 48 windows | Vulkan | 6 | 2.823 s | 2.807–2.833 s | 1,275× |
+| Recording | Window limit | Backend | Runs | Median | Range | Real time |
+|---|---:|---|---:|---:|---:|---:|
+| Russian | default | CUDA | 5 | 2.150 s | 2.144–2.153 s | 1,675× |
+| Russian | default | Vulkan | 5 | 5.849 s | 5.840–5.870 s | 615× |
+| Russian | 48 | CUDA | 3 | 3.075 s | 3.072–3.075 s | 1,171× |
+| Russian | 48 | Vulkan | 3 | 5.858 s | 5.849–5.859 s | 615× |
+| English | default | CUDA | 5 | 1.936 s | 1.929–1.945 s | 1,859× |
+| English | default | Vulkan | 5 | 5.361 s | 5.348–5.371 s | 672× |
+| English | 48 | CUDA | 3 | 2.867 s | 2.865–2.873 s | 1,256× |
+| English | 48 | Vulkan | 3 | 5.376 s | 5.361–5.377 s | 670× |
 
-Each comparison warmed both devices once on the entire file and then measured eight rounds per backend, reversing the order on alternate rounds. CUDA can process up to 144 windows per readback. Vulkan uses up to 48 for beam search. Both process the same 275 windows in recording order. CUDA setup took 2.043 s and its first recognition took 1.330 s. Vulkan took 0.307 s and 2.879 s respectively. These are first calls in a new process with the driver cache available. [All timings](tinyasr-4090.csv) include initialization and warm-ups in separate rows.
+The default queue was fastest on CUDA. Limiting each submission to 48 windows
+lets the reader compare smaller batches. The two acoustic grids, ranking,
+review and selective seam checks stay the same. We warmed each device with
+one full run, then alternated execution order. Each timed run includes feature
+extraction through the final timed segments, with fresh context and no supplied
+vocabulary. The timer excludes file I/O, setup, warm-up, serialization and
+hashing. These measurements do not include Swift or HTTP.
 
-All 32 measured transcripts matched byte for byte. They had identical segment boundaries and 7,580 timed words after rounding to the 16 kHz sample grid. **334 edits / 7,603 reference words = 4.393% WER.** Each call started with an empty prompt and learned its own vocabulary. A separate diagnostic run saw the ranker choose alternatives in 22 draft windows and seven beam windows on each backend. These counts are decisions in the two passes. Some leave WER unchanged. The book was only used to score completed output.
+We separately repeated the English run on each backend and queue setting
+with three unrelated hints (`TinyASR`, `PostgreSQL`, `SwiftUI`). Those rows
+have `terms=3` in the CSV and do not contribute to the table. The hashes were
+unchanged. The shipped desktop app targets macOS, and the Linux console can
+[select CUDA explicitly](tinyasr.md#choose-a-file-backend).
 
 | Object | SHA-256 |
 |---|---|
-| 3,600 s PCM16 WAV | `3dcadcf3a7077c74f4111c9563910b77de3559477e1753e78e595167e483d5fc` |
 | en-ru-uk.tzf | `78ab8bfdf294829dcc804ec9403283bb9ce4e69483ea59812c49ea5934b7ee69` |
-| UTF-8 transcript | `2d56c20ee8ac22864403b973201e2ebeb004b428615db9bd2e4ebc1d4a5b13b7` |
-| Segment and word timeline | `64d5ee50a824fa5cd9b029307dd3bc0faf43ce79c4f980de709e0f3522fd981b` |
+| Russian PCM16 WAV | `3dcadcf3a7077c74f4111c9563910b77de3559477e1753e78e595167e483d5fc` |
+| Russian UTF-8 text | `d63e483e616ec75ac1c031daa6c4c11b9b3bd58c6c3418a55d41cc8eece15260` |
+| Russian word and segment times | `0cc3af830a286c0505b8af284a924b8deb1c7030e1cfc1b994fa52d8d476db77` |
+| English PCM16 WAV | `1108df092dd0d89c14a95407c07c010fd386d67b0717c20529a6b87fe8efe9c7` |
+| English UTF-8 text | `ddf3a82198f6b6ce9d4b947a9e129ee5eb6b312cf1b5d17b5845ce8eed74d8aa` |
+| English word and segment times | `778626fe0035db940bea2ea6f574b8f9332f35b9dc3bdb4a19bbe6e2435fd7ef` |
 
-## Console and HTTP on Linux
+The timeline digest covers segment start and end, number of words, text byte
+length and word start and end times rounded to the 16 kHz sample grid.
 
-The Linux Swift console ran separately in Ubuntu 24.04 on WSL2 with CUDA 12.8 libraries on that PC. The first loopback HTTP request took **4.158 s**. Three more requests took **1.981, 1.985 and 2.030 s**. These times include the 115 MB multipart upload, audio reader and JSON response. The text matched the direct engine and the improved browser demo. The status endpoint and model list reported CUDA. English file streaming and word timings also passed. WSL exposed only a software Vulkan adapter, so the two-backend comparison above used native Windows. There is no HTTP Vulkan time in this table.
+## Reproduce
 
-## Reproduce the comparison
-
-Use the same Windows machine for both backends. Install the NVIDIA driver, make CUDA 12 cuBLAS and NVRTC DLLs available on `PATH`, and install the Rust MSVC toolchain and Python 3. The Windows target here is the engine benchmark. The [full console](portability.md) builds on Linux and macOS.
-
-To obtain the identical WAV, build [TinyASR GPU at this revision](https://github.com/pfrankov/tinyasr-gpu/tree/538d2f5a259f41d1b1853dcf3cb66a11259fb2d3) with `npm ci` and `npm run build`. Run this from that checkout in a POSIX shell with Node 24.16.0. The WASM decoder and player quantization reproduce the WAV used for the [Mac measurement](tinyasr.md#measurements-on-apple-m4-pro).
-
-```sh
-node --experimental-wasm-jspi --input-type=module <<'JS'
-import { readFile, writeFile } from 'node:fs/promises';
-import { createHash } from 'node:crypto';
-import init, { AudioFile } from './dist/tinyasr.js';
-import { playbackPart, playbackWave } from './dist/soundtrack.js';
-await init({module_or_path: await readFile('dist/tinyasr_bg.wasm')});
-const bytes = new Uint8Array(await readFile('web/example.opus'));
-const file = await AudioFile.open({read: async (a,b) => bytes.subarray(a,b)}, bytes.length, 'ru', 1);
-const parts = [];
-try {
-  for (let x; (x = await file.next_pcm()); ) parts.push(playbackPart(x));
-} finally { file.free(); }
-const wav = new Uint8Array(await playbackWave(parts).arrayBuffer());
-const sha = createHash('sha256').update(wav).digest('hex');
-if (sha !== '3dcadcf3a7077c74f4111c9563910b77de3559477e1753e78e595167e483d5fc') throw Error(sha);
-await writeFile('hour.wav', wav, {flag:'wx'});
-JS
-```
-
-Copy the WAV to the WhisperServer checkout. From that checkout run the following in PowerShell. Downloading weights and building happen before the benchmark. The report includes one transcript per device. Use a public file if you plan to share it.
+Prepare the [two WAVs](tinyasr-quality.md#reproduce-the-one-hour-comparison)
+and place them in `wav` in the WhisperServer checkout. On Windows install the
+NVIDIA driver, CUDA 12 cuBLAS and NVRTC DLLs on `PATH`, Rust and Python 3.
+In PowerShell run the following from the repository root. Redirect with
+`cmd.exe` to preserve UTF-8 JSON lines on Windows PowerShell.
 
 ```powershell
 python scripts/prepare_rust.py
@@ -62,33 +62,24 @@ python scripts/prepare_tinyasr_assets.py .build/models
 cargo build --locked --release --manifest-path ThirdParty/TinyASRGPU/Cargo.toml --example compare
 $exe = ".\ThirdParty\target\release\examples\compare.exe"
 $model = ".\.build\models\en-ru-uk.tzf"
-cmd.exe /d /c "$exe vulkan,cuda $model hour.wav ru 8 > default.jsonl"
-if ($LASTEXITCODE) { throw "The default comparison failed" }
-$env:TINYASR_COMPARE_WINDOWS = "48"
-try {
-    cmd.exe /d /c "$exe cuda,vulkan $model hour.wav ru 8 > matched.jsonl"
-    if ($LASTEXITCODE) { throw "The matched comparison failed" }
-} finally {
-    Remove-Item Env:TINYASR_COMPARE_WINDOWS
+foreach ($lang in "ru", "en") {
+    cmd.exe /d /c "$exe cuda,vulkan $model wav\$lang-16.wav $lang 5 > default-$lang.jsonl"
+    if ($LASTEXITCODE) { throw "The default comparison failed" }
+    $env:TINYASR_COMPARE_WINDOWS = "48"
+    try {
+        cmd.exe /d /c "$exe cuda,vulkan $model wav\$lang-16.wav $lang 3 > limit-$lang.jsonl"
+        if ($LASTEXITCODE) { throw "The matched comparison failed" }
+    } finally {
+        Remove-Item Env:TINYASR_COMPARE_WINDOWS
+    }
 }
 ```
 
-The runner accepts a standard 44-byte header, mono 16 kHz signed PCM16 and up to two hours of audio. An optional last argument supplies a UTF-8 terms file for a separate dictionary check. It refuses to time a different backend from the one requested and rejects inconsistent output across runs.
+The benchmark accepts a standard 44-byte WAV header and up to two hours
+of 16 kHz mono PCM16. For a separate vocabulary check, append the path to a
+UTF-8 file with one term per line. The executable rejects changes of backend,
+invalid word spans and inconsistent text or timestamps across repeats. The
+JSONL includes the transcript. Use public audio if you intend to share it.
 
-Score each saved transcript independently from the TinyASR GPU checkout. Set `REPORT` to a JSONL path and run the following with its Python environment. Repeat for the other report.
-
-```python
-import json, os
-from pathlib import Path
-import sys
-sys.path.insert(0, 'native')
-from tinyasr_cuda.score import distance, norm
-
-r = json.loads(Path('web/example.wer.json').read_text(encoding='utf-8'))
-words = [r['vocabulary'][i] for i in r['words']]
-for line in Path(os.environ['REPORT']).read_text(encoding='utf-8').splitlines():
-    row = json.loads(line)
-    if row['kind'] == 'transcript':
-        edits = distance(words, norm(row['text']))
-        print(row['backend'], edits, len(words), f'{edits / len(words):.3%}')
-```
+To measure WER, extract the `text` of each `transcript` row to
+`transcript.txt` and use the [same scorer](tinyasr-quality.md#reproduce-the-one-hour-comparison).

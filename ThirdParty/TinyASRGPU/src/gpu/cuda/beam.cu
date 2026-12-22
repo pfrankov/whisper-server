@@ -1,4 +1,4 @@
-// Beam four with token durations 0..4. Buckets 0..4 form a frame ring.
+// Beam search with token durations 0..4. Buckets 0..4 form a frame ring.
 // Bucket 5 holds the next zero-duration round. The owner thread merges paths.
 DEVICE float add_mass(float a, float b) {
     return fmaxf(a, b) + log1pf(expf(-fabsf(a - b)));
@@ -9,7 +9,7 @@ DEVICE bool equal_text(const Beam &state, const Path &a, const Path &b) {
     u32 left = a.head, right = b.head;
     while (left != right) {
         Node x = state.history[left], y = state.history[right];
-        if ((x.token & 65535) != (y.token & 65535))
+        if ((x.token & ID_MASK) != (y.token & ID_MASK))
             return false;
         left = x.parent;
         right = y.parent;
@@ -29,7 +29,7 @@ DEVICE void stage(Beam &state, u32 bucket, const Path &path, bool merge) {
                 return;
             }
         }
-    if (b.count >= 384) {
+    if (b.count >= CAPACITY) {
         state.stage = 3;
         return;
     }
@@ -39,15 +39,26 @@ DEVICE void choose(Beam &state, u32 bucket, bool rnnt) {
     Bucket &b = state.buckets[bucket];
     Rank rank;
     rank.reset();
-    for (u32 i = 0; i < b.count; i++)
-        rank.insert(b.paths[i].score, i);
+    // Rank duration paths on the same grid as beam.wgsl. In a tie the
+    // most recent entry wins. Path mass and the pruning threshold stay exact.
+    for (u32 i = 0; i < b.count; i++) {
+        float score = b.paths[i].score;
+        rank.insert(rnnt ? score : nearbyintf(score * ASR_SCALE), rnnt ? i : b.count - 1 - i);
+    }
+    float cutoff = NEG;
     u32 count = 0;
-    for (u32 i = 0; i < min(4u, b.count); i++) {
+    for (u32 i = 0; i < min(PATHS, b.count); i++) {
         if (rank.id[i] == NO_TOKEN) {
             state.stage = 3;
             return;
         }
-        Path p = b.paths[rank.id[i]];
+        Path p = b.paths[rnnt ? rank.id[i] : b.count - 1 - rank.id[i]];
+        if (!rnnt) {
+            if (i == 0)
+                cutoff = p.score - ASR_GAP;
+            else if (p.score < cutoff)
+                continue;
+        }
         bool merged = false;
         if (rnnt)
             for (u32 j = 0; j < count; j++) {
@@ -100,18 +111,18 @@ DEVICE void publish(Beam &state, u32 n, u32 *output, bool rnnt) {
         }
     }
     const Path &winner = paths[best[mass[1] > mass[0]]];
-    if (winner.length > 2400) {
+    if (winner.length >= ASR_BEAM) {
         state.stage = 3;
         return;
     }
     write_path(state, winner, output);
     if (winner.spoken) {
         u32 used = winner.length + 1;
-        for (u32 i = 1; i < 4; i++) {
+        for (u32 i = 1; i < PATHS; i++) {
             if (spoken.id[i] == NO_TOKEN)
                 break;
             const Path &p = paths[spoken.id[i]];
-            if (used + 2 + p.length > 2401)
+            if (used + 2 + p.length > ASR_BEAM)
                 break;
             output[used] = __float_as_uint(winner.score - p.score);
             write_path(state, p, output + used + 1);
@@ -126,7 +137,7 @@ DEVICE void next_task(Beam &state, Work &s, u32 n, u32 *output, bool rnnt) {
     if (!state.stage) {
         state.stage = 1;
         state.count = 1;
-        state.live[0] = {0, 0, 0, 120, 0.f, 0, 0, 1};
+        state.live[0] = {0, 0, 0, INITIAL, 0.f, 0, 0, 1};
     }
     if (state.stage != 1)
         return;
@@ -147,7 +158,7 @@ DEVICE void next_task(Beam &state, Work &s, u32 n, u32 *output, bool rnnt) {
             return;
     }
     const Path &h = state.live[state.which];
-    s.slot = (state.frame % 5) * 24 + state.round * 4 + state.which;
+    s.slot = ((state.frame % 5) * 6 + state.round) * PATHS + state.which;
     s.frame = state.frame;
     s.pending = h.pending;
     s.source = h.prior;
@@ -155,7 +166,7 @@ DEVICE void next_task(Beam &state, Work &s, u32 n, u32 *output, bool rnnt) {
     u32 head = h.head;
     for (int i = 5; i >= 0; i--) {
         const Node e = state.history[head];
-        s.ctx.token[i] = e.token & 65535;
+        s.ctx.token[i] = e.token & ID_MASK;
         head = e.parent;
     }
 }
@@ -170,19 +181,19 @@ DEVICE void expand(Beam &state, Work &s, const Layout &layout, u32 n, const u32 
         for (int j = 0; j < 5; j++)
             sum += expf(fminf(80.f, fmaxf(-80.f, s.durations[j])));
         float normal = logf(sum);
-        for (u32 i = 0; i < 4; i++)
+        for (u32 i = 0; i < PATHS; i++)
             for (u32 j = (top.id[i] == 0); j < 5; j++) {
                 paths.insert(base + top.score[i] + s.durations[j] - normal, (i << 4) | j);
             }
     } else {
-        for (u32 i = 0; i < 4; i++) {
+        for (u32 i = 0; i < PATHS; i++) {
             paths.score[i] = top.score[i] + base;
             paths.id[i] = (i << 4) | 1;
         }
     }
-    for (u32 z = 0; z < 4; z++) {
+    for (u32 z = 0; z < PATHS; z++) {
         const u32 i = paths.id[z] >> 4;
-        if (i >= 4 || top.id[i] >= layout.vocab) {
+        if (i >= PATHS || top.id[i] >= layout.vocab) {
             state.stage = 3;
             return;
         }
@@ -199,12 +210,12 @@ DEVICE void expand(Beam &state, Work &s, const Layout &layout, u32 n, const u32 
             child.length++;
             const float second = rules ? s.raw[0].other : top.score[top.id[1] == 0 ? 2 : 1];
             const u32 score = i == 0 ? margin(top.score[0] - e.bonus, second, s.blank) : 0;
-            if (state.nodes >= 38400) {
+            if (state.nodes >= NODE_LIMIT) {
                 state.stage = 3;
                 return;
             }
             child.head = ++state.nodes;
-            state.history[child.head] = {h.head, (score << 25) | (s.frame << 16) | id};
+            state.history[child.head] = {h.head, (score << 25) | (s.frame << ASR_ID_BITS) | id};
         }
         if (!jump && state.round < 5)
             stage(state, 5, child, layout.kind != 0);
@@ -228,7 +239,7 @@ extern "C" __global__ void __launch_bounds__(256, 3)
     const Layout &p = *layout;
     u32 n = spans[2 * id + 1] & 65535;
     const u32 *rules = spans[2 * id + 1] > 65535 ? spans + ASR_HINTS : nullptr;
-    u32 *output = tokens + id * 2401;
+    u32 *output = tokens + id * ASR_BEAM;
     features += spans[2 * id];
     if (!lane)
         s.frame = state.stage;

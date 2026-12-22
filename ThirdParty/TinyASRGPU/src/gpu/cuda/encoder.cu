@@ -162,7 +162,7 @@ OP(bypass) {
 
 OP(attention) {
     ROW;
-    __shared__ float scores[800];
+    __shared__ float scores[ASR_MAX_TIME];
     const u32 h = t / p.src_rows, row = t % p.src_rows;
     const float *q = a + p.x + row * p.k + h * p.d, *pq = a + p.x + row * p.k + p.b * 2 * p.d + h * 4;
     float high = -1.e30f;

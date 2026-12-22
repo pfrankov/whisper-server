@@ -38,7 +38,8 @@ struct VoiceReference: Sendable {
 extension FileTranscriptionRequest {
     func tinyResponse(
         _ request: Request, lease: FileTranscriptionSlot.Lease, samples: [Float], decoder: TinyASRDecoder,
-        finished: @escaping () -> Void = {}, decodeReference: (VoiceReference) async throws -> [Float]
+        progress: ((Double) -> Void)? = nil, finished: @escaping () -> Void = {},
+        decodeReference: (VoiceReference) async throws -> [Float]
     ) async throws -> Response {
         let code = try tinyASRLanguage()
         guard !samples.isEmpty else { throw Abort(.badRequest, reason: "Expected valid audio") }
@@ -48,7 +49,8 @@ extension FileTranscriptionRequest {
         if !diarize {
             return try await fileResponse(request, lease: lease) { emit in
                 defer { finished() }
-                try await decoder.decode(samples, language: code, prompt: prompt, streaming: streaming, emit: emit)
+                try await decoder.decode(samples, language: code, prompt: prompt, streaming: streaming,
+                                         progress: progress, emit: emit)
                 return Double(samples.count) / AudioFileLimits.targetRate
             }
         }
@@ -68,7 +70,7 @@ extension FileTranscriptionRequest {
             defer { finished() }
             do {
                 return try await TinyASRSpeakers.transcribe(
-                    samples, decoder: decoder, language: code, prompt: prompt, references: enrolled
+                    samples, decoder: decoder, language: code, prompt: prompt, references: enrolled, progress: progress
                 )
             } catch TinyASRSpeakers.Failure.noSpeech {
                 throw Abort(.badRequest, reason: "Expected clear speech in the speaker reference")

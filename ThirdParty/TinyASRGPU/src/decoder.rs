@@ -3,6 +3,7 @@
 #[cfg(target_os = "macos")]
 mod accelerate;
 mod beam;
+pub(crate) use beam::Beam;
 pub(crate) mod context;
 #[cfg(feature = "gpu")]
 pub(crate) mod tables;
@@ -11,6 +12,10 @@ use std::collections::BTreeMap;
 use wide::f32x4;
 
 pub(crate) const D: usize = 512;
+/// One transducer frame per 40 ms. Share the output budget between the
+/// two search implementations, including CPU-only WebAssembly builds.
+pub(crate) const MAX_FRAMES: usize = crate::weights::MAX_TIME / 2;
+pub(crate) const BEAM_TOKENS: usize = MAX_FRAMES * 6;
 type Row = [f32; D];
 type Tensors = BTreeMap<String, Vec<f32>>;
 
@@ -65,7 +70,7 @@ fn load4(x: &[f32]) -> f32x4 {
 
 // Reuse each 16-value input block across two outputs. Four independent
 // accumulators per row preserve the reduction order of the single-row path.
-#[cfg(any(test, not(target_os="macos")))]
+#[cfg(any(test, not(target_os = "macos")))]
 #[inline]
 fn dot2<const K: usize>(a: &[f32; K], b: &[f32; K], x: &[f32; K]) -> [f32; 2] {
     let mut s = [[f32x4::ZERO; 4]; 2];
@@ -86,7 +91,7 @@ fn dot2<const K: usize>(a: &[f32; K], b: &[f32; K], x: &[f32; K]) -> [f32; 2] {
     s.map(|q| ((q[0] + q[1]) + (q[2] + q[3])).reduce_add())
 }
 
-#[cfg(any(test, not(target_os="macos")))]
+#[cfg(any(test, not(target_os = "macos")))]
 #[inline]
 fn dot<const K: usize>(w: &[f32; K], x: &[f32; K]) -> f32 {
     dot2(w, w, x)[0]
@@ -238,7 +243,7 @@ impl Conv2 {
 pub struct Decoder {
     hint_locale: &'static str,
     pub(crate) hints: context::Context,
-    pub(crate) refine: bool,
+    pub(crate) beam: Beam,
     pieces: Vec<String>,
     ids: Vec<usize>,
     embedding: Vec<f32>,
@@ -267,8 +272,7 @@ pub(crate) struct History(Vec<State>);
 #[derive(Default)]
 pub(crate) struct Decoded {
     pub text: String,
-    // JS and Intl.Segmenter index UTF-16 code units. A 16 s window has at
-    // most 400 emission frames. Native text-only builds need no timing buffer.
+    // A single frame and confidence map for both native and JS word spans.
     pub frames: Vec<u16>,
     pub margins: Vec<u8>,
     pub rivals: Vec<(f32, Decoded)>,
@@ -357,7 +361,7 @@ impl Decoder {
         Self {
             hint_locale,
             hints: context::Context::default(),
-            refine: false,
+            beam: Beam::Greedy,
             pieces,
             ids,
             language,
@@ -374,11 +378,9 @@ impl Decoder {
     }
 
     pub(crate) fn configure(&mut self, terms: &str, beam: u32) -> Result<(), &'static str> {
-        if !matches!(beam, 1 | 4) {
-            return Err("Expected beam 1 or 4");
-        }
+        let beam = Beam::try_from(beam)?;
         self.hints = context::Context::compile(&self.pieces, &self.ids, terms, self.hint_locale)?;
-        self.refine = beam == 4;
+        self.beam = beam;
         Ok(())
     }
 
@@ -451,8 +453,8 @@ impl Decoder {
         ep: &[f32],
         mut saved: Option<&mut History>,
     ) -> Result<Decoded, &'static str> {
-        if self.refine {
-            return self.beam_four(ep, saved.as_deref());
+        if self.beam.refines() {
+            return self.refine(ep);
         }
         if ep.is_empty() || !ep.len().is_multiple_of(D) || !ep.iter().all(|v| v.is_finite()) {
             return Err("Invalid encoder output");
@@ -573,7 +575,7 @@ mod tests {
         Decoder {
             hint_locale: "ru",
             hints: Default::default(),
-            refine: false,
+            beam: Beam::Greedy,
             pieces,
             ids: vec![0, 4, 8, 12],
             embedding: (0..13 * D).map(|i| i as f32).collect(),
@@ -639,7 +641,7 @@ mod tests {
         assert_eq!(x.frames.len(), x.text.encode_utf16().count());
         d.configure("", 1).unwrap();
         assert!(d.hints.data.is_empty());
-        assert!(!d.refine);
+        assert_eq!(d.beam, Beam::Greedy);
     }
 
     #[test]

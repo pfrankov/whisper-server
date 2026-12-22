@@ -1,7 +1,7 @@
 //! The same WGSL program executes in the browser and on native adapters.
 //! Each encoder batch costs one submission. A complete token search has one readback.
 mod batch;
-#[cfg(any(target_os = "linux", target_os = "windows"))]
+#[cfg(all(feature = "gpu", any(target_os = "windows", target_os = "linux")))]
 pub(crate) mod cuda;
 mod search;
 mod speaker;
@@ -205,7 +205,6 @@ pub struct Gpu {
     pub name: String,
     capacity: usize,
     search: Option<search::Search>,
-    refinement: Option<search::Search>,
     grouped_voices: Option<bool>,
     device: w::Device,
     queue: w::Queue,
@@ -321,7 +320,7 @@ impl Program {
             preference,
             w::Features::empty(),
             "TinyASR encoder",
-            include_str!("encoder.wgsl"),
+            &encoder_shader(),
             |_| {
                 let Some(template) = template else {
                     return KERNELS.into_iter().collect();
@@ -354,6 +353,7 @@ impl Program {
         };
         let descriptor = w::DeviceDescriptor {
             required_features: adapter.features() & optional,
+            #[cfg(target_arch = "wasm32")]
             required_limits: {
                 let limit = adapter.limits();
                 w::Limits {
@@ -493,7 +493,6 @@ impl Program {
             name,
             capacity,
             search: None,
-            refinement: None,
             grouped_voices: None,
             device,
             queue,
@@ -519,8 +518,12 @@ impl Gpu {
             Some(ready) => ready?,
             None => Program::speech(preference, Some(template)).await?,
         };
-        // The largest legal window bounds both reusable buffers.
-        let capacity = Batch::capacity(template, program.device.limits().max_storage_buffer_binding_size);
+        // Keep the usual queue width for the first pass. Longer review
+        // windows can use fewer lanes within the same binding limit.
+        let capacity = Batch::capacity(
+            &template.window(crate::fbank::Fbank::num_frames(crate::audio::FILE_WINDOW)),
+            program.device.limits().max_storage_buffer_binding_size,
+        );
         program
             .upload(
                 bytemuck::cast_slice(&model.packed),
@@ -726,9 +729,45 @@ impl Gpu {
     }
 }
 
+fn encoder_shader() -> String {
+    format!(
+        "const MAX_TIME={}u;\n{}",
+        crate::weights::MAX_TIME,
+        include_str!("encoder.wgsl")
+    )
+}
+
+// Array sizes in WGSL must be constants. Compile just the selected
+// decoder and keep the first pass independent of the beam program.
+// The checkpoint fixes the predictor for the lifetime of the pipeline.
+// FXC must see that choice before validating workgroup barriers.
+fn search_shader(beam: crate::decoder::Beam, kind: u32) -> String {
+    use crate::decoder::{
+        Beam, MAX_FRAMES,
+        tables::{ID_BITS, token_stride},
+    };
+    let decoder = format!(
+        "const PREDICTOR_KIND={kind}u; const ID_BITS={ID_BITS}u; const MAX_FRAMES={MAX_FRAMES}u; const GREEDY_STRIDE={}u; const BEAM_STRIDE={}u;\n{}",
+        token_stride(MAX_FRAMES, false),
+        token_stride(MAX_FRAMES, true),
+        include_str!("decoder.wgsl")
+    );
+    if !beam.refines() {
+        return decoder;
+    }
+    let search = include_str!("beam.wgsl");
+    format!(
+        "{decoder}\nconst PATHS={}u; const PRUNE_GAP={}f; const RANK_SCALE={}f;\n{search}",
+        beam.width(),
+        Beam::GAP,
+        Beam::RANK_SCALE
+    )
+}
+
 #[cfg(test)]
 mod tests {
-    use super::KERNELS;
+    use super::{KERNELS, search_shader};
+    use crate::decoder::{Beam, tables::beam_bytes};
     use naga::{
         ShaderStage,
         back::{hlsl, spv},
@@ -737,26 +776,32 @@ mod tests {
 
     #[test]
     fn all_compute_entry_points_translate_to_vulkan_and_direct3d() {
-        translate(include_str!("encoder.wgsl"), &KERNELS);
-        translate(
-            concat!(
-                include_str!("decoder.wgsl"),
-                "\n",
-                include_str!("beam.wgsl")
-            ),
-            &["prepare", "search", "refine"],
-        );
-        translate(include_str!("speaker.wgsl"), &super::speaker::KERNELS);
+        translate(&super::encoder_shader(), &KERNELS, None);
+        for kind in 0..=2 {
+            translate(
+                &search_shader(Beam::Greedy, kind),
+                &["prepare", "search"],
+                None,
+            );
+            for beam in [Beam::Four, Beam::Five] {
+                translate(
+                    &search_shader(beam, kind),
+                    &["prepare", "search", "refine"],
+                    Some(beam),
+                );
+            }
+        }
+        translate(include_str!("speaker.wgsl"), &super::speaker::KERNELS, None);
     }
 
-    fn translate(shader: &str, kernels: &[&str]) {
+    fn translate(shader: &str, kernels: &[&str], beam: Option<Beam>) {
         let module = naga::front::wgsl::parse_str(shader)
             .unwrap_or_else(|e| panic!("{}", e.emit_to_string(shader)));
         let info = Validator::new(ValidationFlags::all(), Capabilities::empty())
             .validate(&module)
             .unwrap_or_else(|e| panic!("{}", e.emit_to_string(shader)));
         assert_eq!(module.entry_points.len(), kernels.len());
-        if kernels.contains(&"refine") {
+        if let Some(beam) = beam {
             let state = module
                 .global_variables
                 .iter()
@@ -766,7 +811,29 @@ mod tests {
             let naga::TypeInner::Array { stride, .. } = module.types[state.ty].inner else {
                 panic!("Expected beam array")
             };
-            assert_eq!(stride as usize, crate::decoder::tables::BEAM_BYTES);
+            assert_eq!(stride as usize, beam_bytes(beam));
+            // Check the variables reachable from refine, not the disjoint
+            // workgroup storage used by the greedy entry point.
+            let entry = module
+                .entry_points
+                .iter()
+                .position(|p| p.name == "refine")
+                .unwrap();
+            let usage = info.get_entry_point(entry);
+            let mut layout = naga::proc::Layouter::default();
+            layout.update(module.to_ctx()).unwrap();
+            let scratch: u32 = module
+                .global_variables
+                .iter()
+                .filter(|(id, v)| {
+                    v.space == naga::AddressSpace::WorkGroup && !usage[*id].is_empty()
+                })
+                .map(|(_, v)| layout[v.ty].size.next_multiple_of(16))
+                .sum();
+            assert!(
+                scratch <= 16384,
+                "{beam:?} needs {scratch} bytes of shared storage"
+            );
         }
         for &name in kernels {
             let pipeline = spv::PipelineOptions {

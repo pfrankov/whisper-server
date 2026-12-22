@@ -170,7 +170,7 @@ final class TinyASRDecoder: @unchecked Sendable {
         self.vad = vad
         self.threads = threads
         self.resources = resources
-        guard tinyasr_version() == 9 else { throw Failure.unsupportedABI }
+        guard tinyasr_version() == 10 else { throw Failure.unsupportedABI }
         var error = [CChar](repeating: 0, count: 512)
         let loaded = asr.withUnsafeBytes { recognizer in
             vad.withUnsafeBytes { detector in
@@ -270,7 +270,7 @@ final class TinyASRDecoder: @unchecked Sendable {
     /// and explicit languages. Hints never cross request boundaries.
     func decode(
         _ samples: [Float], language: Language, prompt: String? = nil, streaming: Bool = false,
-        emit: (Piece) async throws -> Void
+        progress: ((Double) -> Void)? = nil, emit: (Piece) async throws -> Void
     ) async throws {
         try Task.checkCancellation()
         guard !samples.isEmpty else { throw Failure.invalidAudio }
@@ -282,7 +282,7 @@ final class TinyASRDecoder: @unchecked Sendable {
         let backend = fileBackend.forFile(accelerated: fixed != nil && length > 30 * 16_000)
         var active: (decoder: TinyASRDecoder, batch: TinyASRBatch)?
         var offset = 0
-        while offset < length {
+        while length - offset >= 2_560 {
             try Task.checkCancellation()
             let requested: Language?
             if let fixed { requested = fixed }
@@ -300,10 +300,10 @@ final class TinyASRDecoder: @unchecked Sendable {
                 active = (owner, current)
             }
             guard let active else { throw Failure.invalidResponse }
-            // Non-streamed files use the bounded queue of the selected device.
-            let limit = streaming ? (offset == 0 ? 1 : 8) : Int.max
+            let delivery = fixed == nil ? TINYASR_LANGUAGE : (streaming ? TINYASR_STREAM : TINYASR_FILE)
             let pieces = try active.batch.next(
-                samples, model: active.decoder.model, offset: &offset, length: length, limit: limit
+                samples, model: active.decoder.model, offset: &offset, length: length,
+                delivery: delivery, progress: progress
             )
             lastBackend.withLock { $0 = ActiveDevice(engine: active.batch, name: active.batch.backend) }
             for var piece in pieces {
