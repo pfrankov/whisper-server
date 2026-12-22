@@ -14,29 +14,29 @@ class TinyASRBenchmarkTests(unittest.TestCase):
         with (ROOT / "docs/tinyasr-runs.csv").open(encoding="utf-8") as source:
             rows = list(csv.DictReader(source))
         readme = (ROOT / "README.md").read_text(encoding="utf-8")
-        self.assertEqual(len(rows), 32)
+        # The CLI verifies the warm-up internally and exports exactly three measured calls.
+        self.assertEqual(len(rows), 24)
         profiles = ("tinyasr-fast", "tinyasr")
         devices = {"metal": "MacBook Pro · M4 Pro · Metal", "cuda": "RTX 4090 · CUDA"}
         groups = defaultdict(list)
         for row in rows:
             groups[(row["language"], row["backend"], row["model"])].append(row)
-            for field in ("wav_sha256", "reference_sha256", "transcript_sha256"):
+            for field in ("wav_sha256", "pcm_sha256", "reference_sha256", "transcript_sha256"):
                 self.assertTrue(re.fullmatch("[a-f0-9]{64}", row[field]))
             self.assertEqual(int(row["duration_s"]), 3600)
-            self.assertEqual(row["warmup"], str(row["run"] == "0").lower())
             self.assertEqual(row["wer"], f"{100 * int(row['edits']) / int(row['words']):.2f}")
-            self.assertAlmostEqual(float(row["realtime_x"]), 3_600_000 / float(row["ms"]), delta=0.1)
+            self.assertAlmostEqual(float(row["realtime_x"]), 3_600_000 / float(row["ms"]), delta=0.001)
         for lang in ("en", "ru"):
-            for field in ("words", "reference_sha256", "wav_sha256"):
+            for field in ("words", "reference_sha256", "wav_sha256", "pcm_sha256"):
                 self.assertEqual(len({r[field] for r in rows if r["language"] == lang}), 1)
             for backend, label in devices.items():
-                times = {m: median(float(r["ms"]) for r in groups[(lang, backend, m)] if r["run"] != "0")
+                times = {m: median(float(r["ms"]) for r in groups[(lang, backend, m)])
                          for m in profiles}
                 errors = {m: int(groups[(lang, backend, m)][0]["edits"]) for m in profiles}
                 cells = [label]
                 for model in profiles:
                     series = groups[(lang, backend, model)]
-                    self.assertEqual([r["run"] for r in series], ["0", "1", "2", "3"])
+                    self.assertEqual([r["run"] for r in series], ["1", "2", "3"])
                     self.assertEqual(len({(r["transcript_sha256"], r["edits"]) for r in series}), 1)
                     ms = times[model]
                     sec = ms / 1000

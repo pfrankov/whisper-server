@@ -144,9 +144,9 @@ done
 
 The CLI warms each model once and measures 1–9 complete transcriptions from decoded samples to text. It checks that every transcript and device match the warm-up. The JSON shows the median in seconds (`median_s`) and audio duration divided by that median (`realtime_x`). Model loading, container decoding, speaker analysis and writing output are outside the timer. CUDA also reports `encoder_s`, `greedy_s`, `beam_s` and their sum (`model_s`). Only `realtime_x` measures the whole recognizer.
 
-The demo uses [native engine measurements](tinyasr-runs.csv) from a MacBook Pro with an M4 Pro and a Windows PC with an RTX 4090. Each run used the same decoded mono 16 kHz samples. Run zero warms the engine. The median of the next three runs determines the displayed speed. WER counts substitutions, omissions and insertions relative to the original text. Lower is better.
+The demo uses [three timed CLI runs per profile](tinyasr-runs.csv) on a MacBook Pro with an M4 Pro (Metal) and an RTX 4090 PC (Linux CLI under WSL2, CUDA). Both received the same mono PCM16 WAV at 16 kHz. The table shows the median recognition time. WER counts substitutions, omissions and insertions relative to the original text. Lower is better.
 
-To reproduce the exact demo using the float WAVs, follow the [native measurement instructions](https://github.com/pfrankov/tinyasr-gpu/blob/main/docs/demo-native.md#reproduce-the-benchmark). The harness calls this repository’s Rust engine directly. It loads the reference books only during scoring.
+To reproduce the demo, [prepare the two recordings](https://github.com/pfrankov/tinyasr-gpu/blob/main/docs/demo-native.md#time-tinyasr-alone) and use `en-16.wav` or `ru-16.wav` with the matching language. The reference books are used only for scoring.
 
 ## Choose a file backend
 

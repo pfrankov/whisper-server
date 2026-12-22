@@ -13,11 +13,11 @@ Mac menu bar or run the [command-line server](#command-line-server-on-linux-and-
 
 | Device | TinyASR Fast | TinyASR Quality · default |
 |---|---:|---:|
-| MacBook Pro · M4 Pro · Metal | **3.405 s** · **1,057×** · 8.88% | 14.40 s · 250× · **4.09%** |
-| RTX 4090 · CUDA | **146 ms** · **24,723×** · 8.89% | 1.321 s · 2,725× · **4.09%** |
+| MacBook Pro · M4 Pro · Metal | **3.406 s** · **1,057×** · 8.88% | 14.41 s · 250× · **4.09%** |
+| RTX 4090 · CUDA | **146 ms** · **24,650×** · 8.91% | 1.326 s · 2,714× · **4.09%** |
 
 Each cell shows time, speed relative to real time and word error rate (WER).
-Both GPUs transcribed the same hour of *White Nights*. [Run the benchmark](docs/tinyasr.md#measure-your-recording) · [English and Russian results](docs/tinyasr-runs.csv)
+The WhisperServer CLI transcribed the same hour of *White Nights* on both GPUs. [Run the benchmark](docs/tinyasr.md#measure-your-recording) · [English and Russian results](docs/tinyasr-runs.csv)
 
 ### Try it in Terminal
 
