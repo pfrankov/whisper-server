@@ -916,7 +916,7 @@
         "model": {
           "type": "string",
           "minLength": 1,
-          "description": "Use a local ID returned by GET /v1/models. Omitting it uses the local model selection."
+          "description": "Use a local ID from GET /v1/models. Choose tinyasr for quality or tinyasr-fast for one-pass file recognition. Omit model to use the local selection."
         },
         "language": {
           "type": "string",

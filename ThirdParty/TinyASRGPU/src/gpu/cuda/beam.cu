@@ -132,7 +132,15 @@ DEVICE void publish(Beam &state, u32 n, u32 *output, bool rnnt) {
     }
     state.stage = 2;
 }
-DEVICE void next_task(Beam &state, Work &s, u32 n, u32 *output, bool rnnt) {
+// The predictor depends on the emitted tokens, not the acoustic frame or
+// accumulated path score. Different durations often revisit the same prefix.
+// Keep an index into the existing prediction ring for this block only.
+struct PrefixCache {
+    u32 recent[64];
+    Path owner[INITIAL];
+};
+
+DEVICE void next_task(Beam &state, Work &s, PrefixCache &cache, u32 n, u32 *output, bool rnnt) {
     s.frame = NO_TOKEN;
     if (!state.stage) {
         state.stage = 1;
@@ -163,6 +171,18 @@ DEVICE void next_task(Beam &state, Work &s, u32 n, u32 *output, bool rnnt) {
     s.pending = h.pending;
     s.source = h.prior;
     s.prefix = h.prefix;
+    const u32 key = (h.hash ^ (h.hash >> 16)) & 63u;
+    const u32 slot = cache.recent[key];
+    // A ring slot can be overwritten by another prefix, and hashes can
+    // collide. Always compare the actual token chain before reusing a state.
+    if (s.pending && slot < INITIAL && equal_text(state, h, cache.owner[slot])) {
+        s.source = slot;
+        s.pending = 0;
+    }
+    cache.recent[key] = s.slot;
+    cache.owner[s.slot] = h;
+    if (!s.pending)
+        return;
     u32 head = h.head;
     for (int i = 5; i >= 0; i--) {
         const Node e = state.history[head];
@@ -234,7 +254,10 @@ extern "C" __global__ void __launch_bounds__(256, 3)
     asr_refine(const u32 *m, const Layout *layout, const float *initial, const float *features,
                const u32 *spans, u32 *tokens, Beam *beams) {
     __shared__ Work s;
+    __shared__ PrefixCache cache;
     u32 id = blockIdx.x, lane = threadIdx.x;
+    if (lane < 64)
+        cache.recent[lane] = INITIAL;
     Beam &state = beams[id];
     const Layout &p = *layout;
     u32 n = spans[2 * id + 1] & 65535;
@@ -251,7 +274,7 @@ extern "C" __global__ void __launch_bounds__(256, 3)
     __syncthreads();
     for (int i = 0; i < 96; i++) {
         if (!lane)
-            next_task(state, s, n, output, p.kind == 0);
+            next_task(state, s, cache, n, output, p.kind == 0);
         __syncthreads();
         if (s.frame == NO_TOKEN)
             return;

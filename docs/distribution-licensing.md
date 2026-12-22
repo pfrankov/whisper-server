@@ -52,7 +52,7 @@ weights are not bundled in the app or the Corresponding Source archive.
 
 The native file decoder and speaker analysis use the [pinned TinyASR GPU sources](../ThirdParty/TinyASRGPU/UPSTREAM).
 They retain the [upstream notices](../ThirdParty/TinyASRGPU/NOTICE.md) and GPL-3.0-or-later license.
-The native CPU and streaming implementation uses [WhisperServer’s TinyASR ABI 10](../ThirdParty/TinyASR/UPSTREAM).
+The native CPU and streaming implementation uses [WhisperServer’s TinyASR ABI 11](../ThirdParty/TinyASR/UPSTREAM).
 The [language identification checkpoint](https://github.com/dkaraush/tinyasr/blob/fe093cb214523821999dc66caca0a5ba0d87c07e/models/tinylid.bin.gz)
 and word filters are verified at build time. The filters are separate CC BY-SA 4.0 adaptations of
 Robyn Speer's wordfreq 3.1.1. See [credits](../ThirdParty/TinyASRGPU/ranking/README.md) and the

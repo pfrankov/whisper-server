@@ -8,16 +8,20 @@ final class TinyASRBatch: @unchecked Sendable {
     private let pointer: OpaquePointer
     let language: TinyASRDecoder.Language
     let requested: TinyASRDecoder.FileBackend
+    let profile: TinyASRDecoder.Profile
 
-    init(asr: Data, language: TinyASRDecoder.Language, requested: TinyASRDecoder.FileBackend) throws {
+    init(asr: Data, language: TinyASRDecoder.Language, requested: TinyASRDecoder.FileBackend,
+         profile: TinyASRDecoder.Profile) throws {
         self.language = language
         self.requested = requested
+        self.profile = profile
         var error = [CChar](repeating: 0, count: 1024)
         let result = asr.withUnsafeBytes { bytes in
             language.rawValue.withCString { code in
                 error.withUnsafeMutableBufferPointer { message in
                     tinyasr_batch_new(bytes.bindMemory(to: UInt8.self).baseAddress, bytes.count, code,
-                                      requested.rawValue, message.baseAddress, message.count)
+                                      requested.rawValue, profile == .fast ? TINYASR_FAST : TINYASR_QUALITY,
+                                      message.baseAddress, message.count)
                 }
             }
         }
@@ -31,34 +35,15 @@ final class TinyASRBatch: @unchecked Sendable {
 
     deinit { tinyasr_batch_free(pointer) }
 
+    var timing: tinyasr_timing { tinyasr_batch_timing(pointer) }
+
     var backend: String {
         guard let name = tinyasr_batch_backend(pointer) else { return "cpu" }
         return String(cString: name)
     }
 
-    private struct Output: Decodable {
-        let text: String
-        let start: TimeInterval
-        let end: TimeInterval
-        let words: [Timing]
-    }
-
-    private struct Timing: Decodable {
-        let from: Int
-        let to: Int
-        let start: TimeInterval
-        let end: TimeInterval
-        init(from decoder: Decoder) throws {
-            var fields = try decoder.unkeyedContainer()
-            from = try fields.decode(Int.self)
-            to = try fields.decode(Int.self)
-            start = try fields.decode(Double.self)
-            end = try fields.decode(Double.self)
-        }
-    }
-
-    func begin(_ vocabulary: String) throws {
-        if let reason = vocabulary.withCString({ tinyasr_batch_begin(pointer, $0) }) {
+    func begin(_ vocabulary: String, measure: Bool) throws {
+        if let reason = vocabulary.withCString({ tinyasr_batch_begin(pointer, $0, measure ? 1 : 0) }) {
             let message = String(cString: reason)
             if message == "Dictionary too large" { throw Failure.invalidVocabulary }
             throw Failure.loading(message)
@@ -72,6 +57,29 @@ final class TinyASRBatch: @unchecked Sendable {
         let base: Int
         let total: Int
         var lastPercent: Int
+        var pieces: [Piece] = []
+        var latest = 0.0
+
+        // Both buffers expire on return. Only owned Swift values leave this scope.
+        mutating func append(_ row: tinyasr_text_row) -> Bool {
+            guard row.length > 0, let bytes = row.bytes, row.start >= 0, row.end >= row.start,
+                  row.count >= 0, row.count <= row.length, row.count == 0 || row.words != nil else { return false }
+            let contents = UnsafeBufferPointer(start: bytes, count: row.length)
+            guard let text = String(bytes: contents, encoding: .utf8) else { return false }
+            let start = Double(base) / 16_000
+            let timings = UnsafeBufferPointer(start: row.words, count: row.count)
+            var words: [Piece.Word] = []
+            words.reserveCapacity(row.count)
+            latest = max(latest, row.end)
+            for word in timings {
+                guard word.from >= (words.last?.to ?? 0), word.from < word.to, word.to <= row.length,
+                      word.start >= 0, word.end >= word.start else { return false }
+                latest = max(latest, word.end)
+                words.append(.init(from: word.from, to: word.to, start: start + word.start, end: start + word.end))
+            }
+            pieces.append(Piece(text: text, start: start + row.start, end: start + row.end, words: words))
+            return true
+        }
 
         mutating func update(_ completed: Int) {
             guard let report else { return }
@@ -91,7 +99,7 @@ final class TinyASRBatch: @unchecked Sendable {
         let base = delivery == TINYASR_LANGUAGE ? offset : 0
         var consumed = 0
         var control = Control(report: progress, base: base, total: length, lastPercent: offset * 100 / length)
-        let utf8 = pcm.withUnsafeBufferPointer { samples in
+        let error = pcm.withUnsafeBufferPointer { samples in
             withUnsafeMutablePointer(to: &control) { context in
                 tinyasr_batch_next(
                     pointer, model, samples.baseAddress?.advanced(by: base), length - base, delivery, context,
@@ -99,35 +107,21 @@ final class TinyASRBatch: @unchecked Sendable {
                         guard !Task.isCancelled else { return 1 }
                         raw?.assumingMemoryBound(to: Control.self).pointee.update(completed)
                         return 0
+                    }, { raw, row in
+                        guard let raw, let row, !Task.isCancelled else { return 1 }
+                        return raw.assumingMemoryBound(to: Control.self).pointee.append(row.pointee) ? 0 : 1
                     }, &consumed
                 )
             }
         }
         try Task.checkCancellation()
-        guard let utf8 else { throw Failure.invalidResponse }
-        guard consumed > offset - base && consumed <= length - base else {
-            throw Failure.loading(String(cString: utf8))
+        if let error { throw Failure.loading(String(cString: error)) }
+        guard consumed > offset - base, consumed <= length - base,
+              control.latest <= Double(consumed) / 16_000 + 0.0001 else {
+            throw Failure.invalidResponse
         }
-        let start = Double(base) / 16_000
-        let length = Double(consumed) / 16_000
         offset = base + consumed
-        let outputs = try JSONDecoder().decode([Output].self, from: Data(bytes: utf8, count: strlen(utf8)))
-        return try outputs.map { row in
-            guard row.start >= 0, row.end >= row.start, row.end <= length + 0.0001, !row.text.isEmpty else {
-                throw Failure.invalidResponse
-            }
-            let bytes = row.text.utf8
-            var previous = 0
-            let words = try row.words.map { entry -> Piece.Word in
-                guard entry.from >= previous, entry.from < entry.to, entry.to <= bytes.count,
-                      entry.start >= 0, entry.end >= entry.start, entry.end <= length + 0.0001 else {
-                    throw Failure.invalidResponse
-                }
-                previous = entry.to
-                return .init(from: entry.from, to: entry.to, start: start + entry.start, end: start + entry.end)
-            }
-            return Piece(text: row.text, start: start + row.start, end: start + row.end, words: words)
-        }
+        return control.pieces
     }
 }
 
@@ -136,12 +130,13 @@ actor TinyASRBatchCache {
     private var idle: TinyASRBatch?
     private var expire: Task<Void, Never>?
 
-    func take(asr: Data, language: TinyASRDecoder.Language, requested: TinyASRDecoder.FileBackend) throws -> TinyASRBatch {
+    func take(asr: Data, language: TinyASRDecoder.Language, requested: TinyASRDecoder.FileBackend,
+              profile: TinyASRDecoder.Profile) throws -> TinyASRBatch {
         expire?.cancel()
         let cached = idle
         idle = nil
-        if let cached, cached.language == language, cached.requested == requested { return cached }
-        return try TinyASRBatch(asr: asr, language: language, requested: requested)
+        if let cached, cached.language == language, cached.requested == requested, cached.profile == profile { return cached }
+        return try TinyASRBatch(asr: asr, language: language, requested: requested, profile: profile)
     }
 
     func put(_ engine: TinyASRBatch) {

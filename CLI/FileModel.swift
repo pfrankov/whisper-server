@@ -4,6 +4,7 @@ import Vapor
 
 enum FileModel: String, CaseIterable, Sendable {
     case tinyASR = "tinyasr-en-ru-uk"
+    case tinyASRFast = "tinyasr-fast"
     case whisperTiny = "tiny-q5_1"
     case whisperMedium = "medium-q5_0"
     case whisperTurbo = "large-v3-turbo-q5_0"
@@ -37,6 +38,8 @@ enum FileModel: String, CaseIterable, Sendable {
         isCohere || self == .gigaAM ? 600 : Int(AudioFileLimits.maximumDuration)
     }
 
+    var tinyProfile: TinyASRDecoder.Profile? { TinyASRService.fileProfile(rawValue) }
+
     var isCohere: Bool { self == .cohere || self == .cohereNano }
     var isNemotron: Bool { self == .nemotronEN || self == .nemotronMulti || self == .unified }
     var usesWorker: Bool { isNemotron || isCohere }
@@ -63,6 +66,7 @@ enum FileModel: String, CaseIterable, Sendable {
     var capabilities: ASRAPICapabilities {
         switch self {
         case .tinyASR: return .tiny
+        case .tinyASRFast: return .tinyFile(.fast)
         case .gigaAM: return .gigaam(live: true)
         case .cohere, .cohereNano, .parakeet, .parakeetV2, .nemotronEN, .nemotronMulti, .unified:
             return .speechModel(
@@ -76,7 +80,7 @@ enum FileModel: String, CaseIterable, Sendable {
     }
 
     func resource(selected: FileModel) -> APIModelResource {
-        if self == .tinyASR { return .tiny(isDefault: self == selected) }
+        if let tinyProfile { return .tiny(isDefault: self == selected, profile: tinyProfile) }
         if self == .gigaAM {
             return APIModelResource(
                 id: rawValue, object: "model", ownedBy: "ai-sage", created: 0,
@@ -119,12 +123,12 @@ enum FileModel: String, CaseIterable, Sendable {
         if let prompt, !prompt.isEmpty, !capabilities.allowsPrompt || prompt.utf8.contains(0) {
             throw Command.Invalid("Invalid or unsupported prompt for this model.")
         }
-        if self == .tinyASR, !TinyASRDecoder.acceptsVocabulary(prompt) {
+        if tinyProfile != nil, !TinyASRDecoder.acceptsVocabulary(prompt) {
             throw TinyASRDecoder.Failure.invalidVocabulary
         }
         guard let language, language != "auto" else { return }
         switch self {
-        case .tinyASR:
+        case .tinyASR, .tinyASRFast:
             guard TinyASRDecoder.Language.parse(language) != nil else {
                 throw Command.Invalid("Unsupported TinyASR language.")
             }
@@ -162,7 +166,7 @@ enum FileModel: String, CaseIterable, Sendable {
 
     private var assetDefinition: ModelAsset? {
         switch self {
-        case .tinyASR, .gigaAM, .nemotronEN, .nemotronMulti, .unified, .cohere, .cohereNano: return nil
+        case .tinyASR, .tinyASRFast, .gigaAM, .nemotronEN, .nemotronMulti, .unified, .cohere, .cohereNano: return nil
         case .whisperTiny:
             return ModelAsset(filename: "ggml-\(rawValue).bin", bytes: 32_152_673,
                          sha: "818710568da3ca15689e31a743197b520007872ff9576237bda97bd1b469c3d7")

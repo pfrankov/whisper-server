@@ -7,7 +7,7 @@ use core::{
 };
 use flate2::read::GzDecoder;
 use std::io::Read;
-use tinyasr_gpu::quality::{self, Delivery, Engine};
+use tinyasr_gpu::quality::{self, Delivery, Engine, Profile};
 
 pub struct Batch {
     engine: Engine,
@@ -50,12 +50,20 @@ pub unsafe extern "C" fn tinyasr_batch_new(
     asr_len: usize,
     language: *const c_char,
     backend: *const c_char,
+    profile: u32,
     error: *mut c_char,
     capacity: usize,
 ) -> *mut Batch {
     let (source, language, backend) =
         unsafe { (bytes(asr, asr_len), text(language), text(backend)) };
-    match Engine::new(source.unwrap_or_default(), language, backend) {
+    let selected = match profile {
+        0 => Ok(Profile::Quality),
+        1 => Ok(Profile::Fast),
+        _ => Err("Unknown TinyASR profile".to_owned()),
+    };
+    match selected
+        .and_then(|p| Engine::with_profile(source.unwrap_or_default(), language, backend, p))
+    {
         Ok(engine) => Box::into_raw(Box::new(Batch {
             engine,
             language: language.into(),
@@ -72,6 +80,28 @@ pub unsafe extern "C" fn tinyasr_batch_new(
             ptr::null_mut()
         }
     }
+}
+
+#[repr(C)]
+#[derive(Default)]
+pub struct Timing {
+    encoder: f64,
+    greedy: f64,
+    review: f64,
+}
+
+/// # Safety
+/// Batch is null or a live engine with no concurrent writer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tinyasr_batch_timing(batch: *const Batch) -> Timing {
+    unsafe { batch.as_ref() }
+        .and_then(|b| b.engine.device_time())
+        .map(|t| Timing {
+            encoder: t.encoder,
+            greedy: t.greedy,
+            review: t.review,
+        })
+        .unwrap_or_default()
 }
 
 /// # Safety
@@ -94,11 +124,12 @@ pub unsafe extern "C" fn tinyasr_accepts_vocabulary(terms: *const c_char) -> i32
 pub unsafe extern "C" fn tinyasr_batch_begin(
     batch: *mut Batch,
     terms: *const c_char,
+    measure: i32,
 ) -> *const c_char {
     let Some(batch) = (unsafe { batch.as_mut() }) else {
         return c"Missing model".as_ptr();
     };
-    match batch.engine.begin(unsafe { text(terms) }) {
+    match batch.engine.start(unsafe { text(terms) }, measure != 0) {
         Ok(()) => ptr::null(),
         Err(error) => put(&mut batch.buffer, &error),
     }
@@ -119,9 +150,28 @@ pub unsafe extern "C" fn tinyasr_batch_backend(batch: *const Batch) -> *const c_
     }
 }
 
+#[repr(C)]
+pub struct WordTiming {
+    from: usize,
+    to: usize,
+    start: f64,
+    end: f64,
+}
+
+#[repr(C)]
+pub struct TextRow {
+    bytes: *const u8,
+    length: usize,
+    start: f64,
+    end: f64,
+    words: *const WordTiming,
+    count: usize,
+}
+
 /// # Safety
-/// Live engine (exclusive), matching native model, n readable samples, and one writable size_t.
-/// The optional control callback must accept context on this thread for the duration of the call.
+/// Live engine (exclusive), matching native model, n readable samples and one writable size_t.
+/// Callbacks run synchronously on this thread. They must not re-enter the engine or
+/// retain borrowed text or word slices past the return of the row callback.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tinyasr_batch_next(
     batch: *mut Batch,
@@ -131,14 +181,19 @@ pub unsafe extern "C" fn tinyasr_batch_next(
     delivery: u32,
     context: *mut c_void,
     control: Option<extern "C" fn(*mut c_void, usize) -> i32>,
+    emit: Option<extern "C" fn(*mut c_void, *const TextRow) -> i32>,
     consumed: *mut usize,
 ) -> *const c_char {
-    let (Some(batch), Some(model), Some(consumed)) =
-        (unsafe { (batch.as_mut(), model.as_ref(), consumed.as_mut()) })
-    else {
-        return ptr::null();
+    let Some(consumed) = (unsafe { consumed.as_mut() }) else {
+        return c"Missing progress destination".as_ptr();
     };
     *consumed = 0;
+    let (Some(batch), Some(model)) = (unsafe { (batch.as_mut(), model.as_ref()) }) else {
+        return c"Missing model".as_ptr();
+    };
+    let Some(emit) = emit else {
+        return c"Missing text receiver".as_ptr();
+    };
     let Some(lang) = model.asr.lang_index(&batch.language) else {
         return put(&mut batch.buffer, "Unsupported language");
     };
@@ -157,24 +212,38 @@ pub unsafe extern "C" fn tinyasr_batch_next(
         |processed| control.is_some_and(|check| check(context, processed) != 0),
     );
     match result {
-        Err(error) => put(&mut batch.buffer, &error),
+        Err(error) => {
+            batch.engine.clear();
+            put(&mut batch.buffer, &error)
+        }
         Ok((n, segments)) => {
-            *consumed = n;
-            let mut rows = Vec::with_capacity(segments.len());
-            for s in segments {
-                let words: Vec<_> = s
-                    .words
-                    .iter()
-                    .map(|w| serde_json::json!([w.from, w.to, w.start, w.end]))
-                    .collect();
-                rows.push(
-                    serde_json::json!({"text":s.text,"start":s.start,"end":s.end,"words":words}),
-                );
+            // The recognizer already produced validated UTF-8 and
+            // timings. Transfer one row at a time, without a JSON round trip.
+            let mut words = Vec::new();
+            for segment in segments {
+                words.clear();
+                words.extend(segment.words.iter().map(|w| WordTiming {
+                    from: w.from,
+                    to: w.to,
+                    start: w.start,
+                    end: w.end,
+                }));
+                let row = TextRow {
+                    bytes: segment.text.as_ptr(),
+                    length: segment.text.len(),
+                    start: segment.start,
+                    end: segment.end,
+                    words: words.as_ptr(),
+                    count: words.len(),
+                };
+                if emit(context, &row) != 0 {
+                    // Do not let a failed receiver resume past a dropped row.
+                    batch.engine.clear();
+                    return c"Text receiver stopped".as_ptr();
+                }
             }
-            put(
-                &mut batch.buffer,
-                &serde_json::Value::Array(rows).to_string(),
-            )
+            *consumed = n;
+            ptr::null()
         }
     }
 }
@@ -225,4 +294,30 @@ pub unsafe extern "C" fn tinyasr_probe_language(
         return ptr::null();
     };
     super::lang_str(m, m.code(code))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_batch_is_an_error_and_consumes_no_samples() {
+        let mut consumed = 87;
+        // SAFETY: The entry point permits null arguments on error paths.
+        let error = unsafe {
+            tinyasr_batch_next(
+                ptr::null_mut(),
+                ptr::null(),
+                ptr::null(),
+                0,
+                0,
+                ptr::null_mut(),
+                None,
+                None,
+                &mut consumed,
+            )
+        };
+        assert!(!error.is_null());
+        assert_eq!(consumed, 0);
+    }
 }

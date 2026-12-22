@@ -109,7 +109,7 @@ fn check_only_disputed_cuts_and_bound_the_queue() {
         })
         .collect();
     let pcm = vec![0.; grid.last().unwrap().to];
-    let source = Audio::from_samples(&pcm);
+    let source = Audio::from_samples(&pcm).unwrap();
     let draft = vec![reading("no change", 0.); 12];
     let check = |rows: &[Reading]| {
         boundary::clips(
@@ -232,7 +232,8 @@ fn weak_gain_and_invalid_input_must_not_reuse_other_frames() {
     pcm[RATE / 3..RATE / 2].fill(0.003);
     let cached = vec![(0, bank.features(&pcm))];
     let frames = Audio::from_samples(&pcm)
-        .features(&bank, &[Span { from: 0, to: RATE }], true, &cached)
+        .unwrap()
+        .features(&bank, &[Span { from: 0, to: RATE }], Mode::Review, &cached)
         .unwrap();
     audio::lift_quiet_speech(&mut pcm);
     assert_ne!(cached[0].1, frames[0]);
@@ -240,11 +241,13 @@ fn weak_gain_and_invalid_input_must_not_reuse_other_frames() {
     pcm[0] = f32::NAN;
     assert!(
         Audio::from_samples(&pcm)
+            .unwrap()
             .windows(Boundary::STANDARD, usize::MAX)
             .is_err()
     );
     assert!(
         Audio::from_samples(&[])
+            .unwrap()
             .windows(Boundary::STANDARD, usize::MAX)
             .is_err()
     );
@@ -255,7 +258,7 @@ fn share_only_identical_windows_without_review_gain() {
     let mut samples = vec![0.25; RATE * 4];
     samples[RATE..RATE * 2].fill(0.001);
     samples[RATE..RATE + RATE / 3].fill(0.);
-    let audio = Audio::from_samples(&samples);
+    let audio = Audio::from_samples(&samples).unwrap();
     let normal = Span { from: 0, to: RATE };
     let quiet = Span {
         from: RATE,
@@ -326,11 +329,15 @@ fn streaming_commits_keep_the_file_cut_and_cover_the_tail() {
     let samples = vec![0.; 73 * RATE];
     let cut = Boundary::for_language("ru").file();
     let grid = Audio::from_samples(&samples)
+        .unwrap()
         .windows(cut, usize::MAX)
         .unwrap();
     let mut at = 0;
     for span in grid {
-        let group = Audio::from_samples(&samples[at..]).windows(cut, 1).unwrap();
+        let group = Audio::from_samples(&samples[at..])
+            .unwrap()
+            .windows(cut, 1)
+            .unwrap();
         assert_eq!(group.len(), 1);
         assert_eq!(span.from, at);
         at += group[0].to;
@@ -383,23 +390,23 @@ fn no_space_inserted_between_adjacent_unspaced_review_rows() {
 #[test]
 fn mixed_mode_does_not_take_speech_after_the_language_probe() {
     let pcm = vec![0.1; 19 * RATE];
-    let mixed = Timeline::new(&pcm, "en", Delivery::Language).unwrap();
+    let mixed = Timeline::new(&pcm, "en", Delivery::Language, Profile::Quality).unwrap();
     assert_eq!(mixed.first.len(), 1);
     assert!(mixed.first[0].to <= audio::WINDOW);
-    let fixed = Timeline::new(&pcm, "en", Delivery::File).unwrap();
+    let fixed = Timeline::new(&pcm, "en", Delivery::File, Profile::Quality).unwrap();
     assert_eq!(fixed.first[0].to, pcm.len());
 }
 
 #[test]
 fn streaming_uses_both_file_grids_and_keeps_lookahead_across_commits() {
     let pcm = vec![0.; 1150 * RATE];
-    let file = Timeline::new(&pcm, "en", Delivery::File).unwrap();
-    let mut stream = Timeline::new(&pcm, "en", Delivery::Stream).unwrap();
+    let file = Timeline::new(&pcm, "en", Delivery::File, Profile::Quality).unwrap();
+    let mut stream = Timeline::new(&pcm, "en", Delivery::Stream, Profile::Quality).unwrap();
     assert_eq!(stream.first, file.first);
     assert_eq!(stream.review, file.review);
     let mut previous = (0, 0);
     while stream.committed < stream.first.len() {
-        let step = stream.step(Delivery::Stream);
+        let step = stream.step(Delivery::Stream, false);
         assert!(
             step.stop > stream.committed && step.first >= previous.0 && step.review >= previous.1
         );
@@ -410,6 +417,24 @@ fn streaming_uses_both_file_grids_and_keeps_lookahead_across_commits() {
         previous = (step.first, step.review);
     }
     assert_eq!(previous, (file.first.len(), file.review.len()));
+}
+
+#[test]
+fn fast_cuda_stream_commits_complete_file_batches() {
+    let pcm = vec![0.1; RATE * 20];
+    let mut stream = Timeline::new(&pcm, "ru", Delivery::Stream, Profile::Fast).unwrap();
+    assert!(stream.review.is_empty());
+    stream.first.resize(CUDA_BATCH * 2 + 5, stream.first[0]);
+    assert_eq!(stream.step(Delivery::File, true).stop, stream.first.len());
+    assert_eq!(stream.step(Delivery::Stream, false).stop, 1);
+    for expected in [CUDA_BATCH, CUDA_BATCH * 2, CUDA_BATCH * 2 + 5] {
+        let step = stream.step(Delivery::Stream, true);
+        assert_eq!(
+            (step.stop, step.first, step.review),
+            (expected, expected, 0)
+        );
+        stream.committed = step.stop;
+    }
 }
 
 #[test]
@@ -425,7 +450,7 @@ fn late_evidence_never_rewrites_a_committed_name_or_reopens_its_seam() {
     assert_eq!(rows[0].text, "visit Stonebridge first");
 
     let audio = vec![0.; 8 * RATE];
-    let pcm = Audio::from_samples(&audio);
+    let pcm = Audio::from_samples(&audio).unwrap();
     let grid = (0..4)
         .map(|i| Span {
             from: i * RATE * 2,
@@ -446,4 +471,74 @@ fn late_evidence_never_rewrites_a_committed_name_or_reopens_its_seam() {
     };
     assert_eq!(jobs(0..1), [0]);
     assert!(!jobs(1..4).contains(&0));
+}
+
+#[test]
+fn compact_frames_cover_the_entire_window_and_preserve_silence() {
+    let bank = Fbank::new();
+    for n in [audio::MIN_SAMPLES, 2561, 5441, RATE + 1, audio::FILE_WINDOW] {
+        let pcm = vec![0.; n];
+        let audio = Audio::from_samples(&pcm).unwrap();
+        let rows = audio
+            .features(&bank, &[Span { from: 0, to: n }], Mode::Compact, &[])
+            .unwrap();
+        let frames = Fbank::compact_frames(n);
+        assert_eq!(frames, n.div_ceil(320).max(16));
+        assert_eq!(rows[0].len(), frames * 80);
+        assert!(rows[0].iter().all(|&x| x == f32::EPSILON.ln()));
+        for sample in [0, n - 1] {
+            let mut active = pcm.clone();
+            active[sample] = 1.;
+            let features = bank.compact(&active);
+            assert!(features.iter().all(|v| v.is_finite()));
+            assert!(features.iter().any(|&v| v > f32::EPSILON.ln()));
+        }
+    }
+}
+
+#[test]
+fn fast_stream_progress_counts_only_committed_rows() {
+    let audio = vec![0.; 42 * RATE];
+    let mut stream = Timeline::new(&audio, "en", Delivery::Stream, Profile::Fast).unwrap();
+    assert_eq!(stream.processed(), 0);
+    stream.committed = stream.step(Delivery::Stream, false).stop;
+    assert_eq!(stream.processed(), 2 * stream.first[0].to);
+    assert_eq!(
+        stream.step(Delivery::Stream, false).stop,
+        stream.first.len()
+    );
+    assert!(stream.draft_rows.is_empty());
+}
+
+#[test]
+fn parallel_energy_matches_each_original_block_including_the_last_short_group() {
+    let pcm: Vec<_> = (0..120 * RATE + audio::BLOCK * 11 + 33)
+        .map(|x| ((x % 97) as f32 - 37.) * 0.001)
+        .collect();
+    let parallel = Audio::from_samples(&pcm).unwrap();
+    assert_eq!(
+        &*parallel.power,
+        audio::block_power(pcm.as_chunks::<{ audio::BLOCK }>().0)
+    );
+}
+
+#[cfg(all(feature = "gpu", any(target_os = "windows", target_os = "linux")))]
+#[test]
+#[ignore = "requires CUDA and TINYASR_CHECKPOINT pointing to en-ru-uk.tzf"]
+fn cuda_fast_completes_constant_and_nonconstant_silence() {
+    let weights = std::fs::read(std::env::var_os("TINYASR_CHECKPOINT").unwrap()).unwrap();
+    let mut engine = Engine::with_profile(&weights, "ru", "cuda", Profile::Fast).unwrap();
+    for pcm in [
+        vec![0.; RATE],
+        vec![0.25; RATE],
+        [-1e-9, 1e-9].repeat(RATE * 12 + 1),
+    ] {
+        engine.begin("").unwrap();
+        let (n, rows) = engine
+            .next_with(&pcm, Delivery::File, usize::MAX, |_| None, |_| false)
+            .unwrap();
+        assert_eq!(n, pcm.len());
+        assert!(rows.is_empty());
+        assert!(engine.device_time().is_none());
+    }
 }

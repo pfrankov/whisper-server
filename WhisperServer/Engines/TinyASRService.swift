@@ -8,12 +8,18 @@ import Foundation
 enum TinyASRService {
     static let id = "tinyasr-en-ru-uk"
     static let alias = "tinyasr"
+    static let fastID = "tinyasr-fast"
     static let transcriptionAlias = "gpt-transcribe"
     static let diarizationAlias = "gpt-4o-transcribe-diarize"
     static let name = "TinyASR"
 
     static func matches(_ id: String) -> Bool {
         id.caseInsensitiveCompare(Self.id) == .orderedSame || id.caseInsensitiveCompare(alias) == .orderedSame
+    }
+
+    static func fileProfile(_ id: String) -> TinyASRDecoder.Profile? {
+        if id.caseInsensitiveCompare(fastID) == .orderedSame { return .fast }
+        return matches(id) ? .quality : nil
     }
 
     private enum AssetError: LocalizedError {

@@ -41,13 +41,14 @@ struct APIModelResource: Content {
         case device, backend
     }
 
-    static func tiny(isDefault: Bool) -> Self {
+    static func tiny(isDefault: Bool, profile: TinyASRDecoder.Profile = .quality) -> Self {
         Self(
-            id: TinyASRService.id, object: "model", ownedBy: "tinyasr", created: 0,
-            provider: "tinyasr", name: TinyASRService.name,
-            type: "audio.transcription", aliases: [TinyASRService.alias, TinyASRService.transcriptionAlias, TinyASRService.diarizationAlias], supportsStreaming: true,
-            supportsLiveStreaming: true,
-            capabilities: .tiny,
+            id: profile.modelID, object: "model", ownedBy: "tinyasr", created: 0,
+            provider: "tinyasr", name: profile == .fast ? "TinyASR Fast" : TinyASRService.name,
+            type: "audio.transcription",
+            aliases: profile == .fast ? nil : [TinyASRService.alias, TinyASRService.transcriptionAlias, TinyASRService.diarizationAlias],
+            supportsStreaming: true, supportsLiveStreaming: profile == .quality,
+            capabilities: .tinyFile(profile),
             isDefault: isDefault
         )
     }

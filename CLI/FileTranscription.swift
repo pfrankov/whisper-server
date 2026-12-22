@@ -7,7 +7,7 @@ enum FileTranscription {
             guard let model = FileModel(id: input.model ?? selected.rawValue) else {
                 throw Abort(.notFound, reason: "The requested model is not available")
             }
-            if model != .tinyASR && input.tinyOptions {
+            if model.tinyProfile == nil && input.tinyOptions {
                 throw Abort(.badRequest, reason: "Known speakers, keywords, languages and word timestamps require TinyASR")
             }
             try model.capabilities.validate(
@@ -30,8 +30,8 @@ enum FileTranscription {
             } catch is WaveAudio.Failure {
                 throw Abort(.badRequest, reason: "Expected a valid audio file in a supported format.")
             }
-            if model == .tinyASR {
-                return try await input.tinyResponse(request, lease: lease, samples: samples, decoder: decoder) { reference in
+            if let profile = model.tinyProfile {
+                return try await input.tinyResponse(request, lease: lease, samples: samples, decoder: decoder, profile: profile) { reference in
                     try await AudioInput.decode(reference.data, model: .tinyASR, maximumSeconds: 10)
                 }
             }

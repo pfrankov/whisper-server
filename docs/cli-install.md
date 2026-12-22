@@ -19,6 +19,8 @@ and any Metal libraries together. Run the following in the extracted directory.
 ./whisper-server serve --offline
 ```
 
+For a single-pass transcription, pass `--model tinyasr-fast`. Use `--benchmark 3` with `transcribe` to [time a file](./tinyasr.md#measure-your-recording).
+
 From a second terminal in the same directory, send a recording.
 
 ```sh

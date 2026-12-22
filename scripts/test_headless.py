@@ -9,6 +9,7 @@ from http.client import HTTPConnection
 import json
 import os
 from pathlib import Path
+import statistics
 import socket
 import subprocess
 import tempfile
@@ -24,6 +25,7 @@ from test_tinyasr_live import check_live, check_live_speakers
 HOST = "127.0.0.1"
 FIXTURE = Path(__file__).resolve().parents[1] / "jfk.wav"
 MODEL = "tinyasr-en-ru-uk"
+FAST = "tinyasr-fast"
 WHISPER = "tiny-q5_1"
 PARAKEET = "parakeet-tdt-0.6b-v3"
 NEMOTRON = {"nemotron-speech-streaming-en-0.6b", "nemotron-3.5-asr-streaming-multilingual-0.6b"}
@@ -95,6 +97,20 @@ def check_files(port, transcript):
     assert segments == labeled["segments"]
     assert [d["segment_id"] for d in deltas] == [s["id"] for s in segments]
     assert "".join(d["delta"] for d in deltas) == events[-1]["text"] == transcript
+    fast = post("verbose_json", model=FAST, **{"timestamp_granularities[]": "word"})
+    check_text(fast["text"])
+    assert fast["words"] and all(0 <= w["start"] <= w["end"] for w in fast["words"])
+    stream = post("json", "text/event-stream", stream="true", model=FAST)
+    events = assert_transcript(stream, check_text, minimum_deltas=2)
+    assert events[-1]["text"] == fast["text"]
+    check_backend(port, FAST)
+    assert not request(port, ENDPOINT + f"/status?model={MODEL}")["resident"]
+    check_text(post("json", model=FAST, prompt="America")["text"])
+    fast_labels = post("diarized_json", model=FAST, chunking_strategy="auto")
+    assert fast_labels["text"] == fast["text"] and {s["speaker"] for s in fast_labels["segments"]} == {"A"}
+    # Switching back must neither borrow the fast decoder nor leak the prompt.
+    assert post("json", model=MODEL)["text"].strip() == transcript
+    assert not request(port, ENDPOINT + f"/status?model={FAST}")["resident"]
     check_text(post("json", model="tinyasr", prompt="America")["text"])
     # The body limit is shared by prompt and repeated keywords[] fields, before SSE starts.
     full = "\n".join(["term"] * 512)
@@ -234,9 +250,15 @@ def check_server(process, port, transcript):
     if root := os.environ.get("WHISPER_RUNTIME_DIR"):
         optional = {name for name in NEMOTRON if (Path(root) / name / "tokens.txt").exists()}
         optional.update(name for name in WINDOW_MODELS if (Path(root) / name / "model.safetensors").exists())
-    required = {MODEL, WHISPER, "medium-q5_0", "large-v3-turbo-q5_0", "parakeet-tdt-0.6b-v2", PARAKEET}
+    required = {MODEL, FAST, WHISPER, "medium-q5_0", "large-v3-turbo-q5_0", "parakeet-tdt-0.6b-v2", PARAKEET}
     assert set(entries) == required | optional, entries.keys()
     assert {name for name, item in entries.items() if item["supports_live_streaming"]} == {MODEL} | (optional - {COHERE})
+    fast = entries[FAST]
+    assert fast["supports_streaming"] and fast["capabilities"]["allows_prompt"] and not fast["default"]
+    assert fast["capabilities"]["file_formats"] == entries[MODEL]["capabilities"]["file_formats"]
+    status = request(port, ENDPOINT + f"/status?model={FAST}&language=en")
+    assert status["model"] == FAST and status["availability"] == "local"
+    request(port, ENDPOINT + f"/status?model={FAST}&mode=live", status=400)
     model = entries[MODEL]
     assert model["id"] == MODEL and "tinyasr" in model["aliases"], model
     assert {"de", "ru", "uk", "en", "ja", "zh-Hant"} <= set(model["capabilities"]["language_codes"])
@@ -318,6 +340,17 @@ def main():
         # Explicit device selection must never silently measure a CPU pass.
         explicit = ["transcribe", FIXTURE, "--language", "en", "--offline", *model_options, "--tinyasr-backend"]
         assert run(*explicit, "cpu") == transcript
+        for model in (MODEL, FAST):
+            args = [*explicit, "cpu", "--model", model]
+            measured = subprocess.run([binary, *args, "--benchmark", "2"], cwd=work, env=env, text=True,
+                                      capture_output=True, check=True, timeout=90)
+            timing = json.loads(measured.stderr)
+            assert timing["model"] == model and timing["backend"] == "cpu"
+            assert timing["runs"] == len(timing["recognition_s"]) == 2 and "model_s" not in timing
+            assert timing["median_s"] == statistics.median(timing["recognition_s"]) > 0
+            assert abs(timing["realtime_x"] * timing["median_s"] - timing["audio_s"]) < 1e-6
+            assert measured.stdout.strip() == (transcript if model == MODEL else run(*args))
+            check_text(measured.stdout)
         missing_gpu = subprocess.run(
             [binary, *explicit, "cuda"], cwd=work, env=dict(env, CUDA_VISIBLE_DEVICES="-1"),
             text=True, capture_output=True, timeout=30,

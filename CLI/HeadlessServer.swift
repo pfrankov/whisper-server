@@ -62,9 +62,13 @@ enum HeadlessServer {
 
     private static func register(on app: Application, decoder: TinyASRDecoder, engine: RecognitionEngine, selected: FileModel) {
         let id = TinyASRService.id
+        @Sendable func tinyBackend(_ profile: TinyASRDecoder.Profile) -> ComputeBackend? {
+            decoder.residentBackend(for: profile).flatMap(ComputeBackend.init(rawValue:))
+        }
         app.get("v1", "models") { _ async -> APIModelListResponse in
             var active = await engine.backends()
-            active[.tinyASR] = ComputeBackend(rawValue: decoder.backend)
+            active[.tinyASR] = tinyBackend(.quality)
+            active[.tinyASRFast] = tinyBackend(.fast)
             let models = FileModel.allCases.filter(\.available)
             return APIModelListResponse(
                 object: "list", data: models.map { model in
@@ -95,10 +99,14 @@ enum HeadlessServer {
             }
             do { try model.validate(language: ASRLanguage.normalize(options.language)) }
             catch { throw Abort(.badRequest, reason: error.localizedDescription) }
-            let backend = model == .tinyASR && mode != .live ? ComputeBackend(rawValue: decoder.backend)
-                : await engine.backends(live: mode == .live)[model]
+            let backend: ComputeBackend?
+            if let profile = model.tinyProfile, mode != .live {
+                backend = tinyBackend(profile)
+            } else {
+                backend = await engine.backends(live: mode == .live)[model]
+            }
             let local: Bool
-            if model == .tinyASR, let language = TinyASRDecoder.Language.parse(options.language) {
+            if model.tinyProfile != nil, let language = TinyASRDecoder.Language.parse(options.language) {
                 local = await decoder.resources.verified(language, speakers: options.diarize == true || alias)
             } else {
                 local = await model.asset?.present(in: engine.directory) ?? model.available

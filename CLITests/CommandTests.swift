@@ -22,6 +22,31 @@ final class CommandTests: XCTestCase {
         XCTAssertEqual(file.path, "/test.wav")
     }
 
+    func testTinyASRProfilesAndBenchmark() throws {
+        let file = ["transcribe", "test.wav"]
+        let standard = try Command(arguments: file, executable: executable)
+        XCTAssertEqual(standard.model.tinyProfile, .quality)
+        XCTAssertNil(standard.benchmarkRuns)
+        let fast = try Command(arguments: file + ["--model", "tinyasr-fast", "--benchmark", "9"],
+                               executable: executable)
+        XCTAssertEqual(fast.model.tinyProfile, .fast)
+        XCTAssertEqual(fast.benchmarkRuns, 9)
+        XCTAssertFalse(fast.model.capabilities.liveAudio)
+        XCTAssertFalse(fast.model.capabilities.liveDiarization)
+        XCTAssertEqual(fast.model.capabilities.fileFormats, standard.model.capabilities.fileFormats)
+        XCTAssertEqual(FileModel(id: "TINYASR-FAST"), .tinyASRFast)
+        XCTAssertFalse(TinyASRService.matches("tinyasr-fast"))
+        let selected = try Command(arguments: ["serve", "--model", "tinyasr-fast"], executable: executable)
+        XCTAssertEqual(selected.model, .tinyASRFast)
+        for args in [
+            file + ["--benchmark", "0"], file + ["--benchmark", "10"], file + ["--benchmark", "NaN"],
+            file + ["--benchmark", "1", "--benchmark", "2"], file + ["--benchmark", "1", "--diarize"],
+            file + ["--benchmark", "1", "--model", "medium-q5_0"], ["serve", "--benchmark", "1"]
+        ] {
+            XCTAssertThrowsError(try Command(arguments: args, executable: executable), "\(args)")
+        }
+    }
+
     func testInvalidArgumentsFailBeforeStartingAServer() {
         for args in [
             ["other"], ["serve", "--diarize"], ["transcribe", "test.wav", "--diarize", "--format", "text"],

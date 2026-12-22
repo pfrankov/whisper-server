@@ -75,7 +75,7 @@ impl Weights {
                     },
                 );
                 matrices.push(key.to_string());
-                packed.resize(packed.len().next_multiple_of(4), 0);
+                packed.resize(packed.len().next_multiple_of(8), 0);
                 continue;
             }
             let (shape, mut data) = tensor.unpack();
@@ -161,8 +161,10 @@ impl Weights {
                 },
             );
             bank.extend(data.into_iter().map(|v| f16::from_f32(v).to_bits()));
-            bank.resize(bank.len().next_multiple_of(4), 0);
+            bank.resize(bank.len().next_multiple_of(8), 0);
         }
+        // Keep the first FP16 matrix on a 16-byte boundary for CUDA.
+        constants.resize(constants.len().next_multiple_of(8), 0);
         for key in matrices {
             index.get_mut(&key).unwrap().start += constants.len();
         }

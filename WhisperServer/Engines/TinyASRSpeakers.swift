@@ -112,11 +112,11 @@ struct TinyASRSpeakers {
     private static let store = Store()
 
     static func transcribe(_ samples: [Float], decoder: TinyASRDecoder, language: TinyASRDecoder.Language,
-                           prompt: String?, references: [Reference],
+                           prompt: String?, profile: TinyASRDecoder.Profile = .quality, references: [Reference],
                            progress: ((Double) -> Void)? = nil) async throws -> OpenAIAudioWire.Diarized {
         async let turns = store.recognize(samples, references: references, resources: decoder.resources)
         var pieces = [TinyASRDecoder.Piece]()
-        try await decoder.decode(samples, language: language, prompt: prompt, progress: progress) { pieces.append($0) }
+        try await decoder.decode(samples, language: language, prompt: prompt, profile: profile, progress: progress) { pieces.append($0) }
         return try await align(pieces, turns: turns, duration: Double(samples.count) / 16_000,
                                names: references.map(\.name))
     }

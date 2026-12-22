@@ -35,8 +35,18 @@ impl Reading {
     fn new(decoded: &Decoded, start: f64, end: f64) -> Self {
         Self::timed(decoded, start, end, Casing::default())
     }
+    // The direct decoder already applied any explicit vocabulary bias.
+    // Only the reviewed profile needs spelling keys and language history.
+    pub(super) fn greedy(decoded: &Decoded, start: f64, end: f64, tick: f64) -> Self {
+        Self::align(decoded, start, end, None, tick)
+    }
+
     fn timed(decoded: &Decoded, start: f64, end: f64, casing: Casing) -> Self {
-        let at = |frame: usize| end.min(start + frame.saturating_sub(8) as f64 * 0.04);
+        Self::align(decoded, start, end, Some(casing), 0.04)
+    }
+
+    fn align(decoded: &Decoded, start: f64, end: f64, casing: Option<Casing>, tick: f64) -> Self {
+        let at = |frame: usize| end.min(start + frame.saturating_sub(8) as f64 * tick);
         let text = &decoded.text;
         let mut words = Vec::<Word>::new();
         let mut offset = 0;
@@ -47,7 +57,7 @@ impl Reading {
             let limit = code_unit + s.encode_utf16().count();
             let onset =
                 at(decoded.frames[code_unit] as usize).max(words.last().map_or(start, |w| w.end));
-            let tail = end.min((onset + 0.04).max(at(decoded.frames[limit - 1] as usize + 1)));
+            let tail = end.min((onset + tick).max(at(decoded.frames[limit - 1] as usize + 1)));
             if let Some(last) = words.last_mut()
                 && within(last.end, onset, 0.32)
             {
@@ -65,7 +75,7 @@ impl Reading {
                 margin,
                 corrected: false,
                 weak: (weakest, weak_end),
-                key: casing.key(s),
+                key: casing.map(|c| c.key(s)).unwrap_or_default(),
             });
             offset = to;
             code_unit = limit;
@@ -275,10 +285,53 @@ impl Ranker {
             previous = Some(w);
         }
     }
-    fn score(&self, main: &Reading, alt: &Reading, i: usize, gap: f32, local: bool) -> Option<f32> {
-        let a = &main.words[i].key;
-        let b = &alt.words[i].key;
-        if !(0.0..5.0).contains(&gap) || self.reserved(a) || self.reserved(b) || !comparable(a, b) {
+    // A candidate can change only one word. Reuse the other spelling keys
+    // and build its full alignment only if it actually wins.
+    fn score(&self, main: &Reading, alt: &Decoded, gap: f32, local: bool) -> Option<(usize, f32)> {
+        if !(0.0..5.0).contains(&gap) {
+            return None;
+        }
+        let parts = units(&alt.text);
+        if parts.len() != main.words.len() {
+            return None;
+        }
+        let mut changed = None;
+        for (i, (&(_, label), word)) in parts.iter().zip(&main.words).enumerate() {
+            let original = &main.text[word.from..word.to];
+            if label == original {
+                continue;
+            }
+            let key = self.casing.key(label);
+            if key == word.key {
+                continue;
+            }
+            if changed.is_some() {
+                return None;
+            }
+            changed = Some((i, key));
+        }
+        let (i, key) = changed?;
+        let (from, label) = parts[i];
+        let original = &main.words[i];
+        if local {
+            let a = &main.text[original.from..original.to];
+            let b = label;
+            let (n, m) = (a.chars().count(), b.chars().count());
+            let valid = |s: &str| s.chars().skip(1).all(char::is_lowercase);
+            if n.min(m) < 4
+                || n.max(m) > 64
+                || n.abs_diff(m) > 1
+                || (a.chars().last() != b.chars().last() && (m < n || gap > 1.))
+                || !valid(a)
+                || !valid(b)
+                || a.starts_with(char::is_uppercase) != b.starts_with(char::is_uppercase)
+            {
+                return None;
+            }
+        }
+        let a = &original.key;
+        let b = &key;
+        if self.reserved(a) || self.reserved(b) || !comparable(a, b) {
             return None;
         }
         let near = self.support(&main.words, i, b) as i8 - self.support(&main.words, i, a) as i8;
@@ -287,10 +340,9 @@ impl Ranker {
         if terms.contains_key(a) && near <= 0 {
             return None;
         }
-        let word = &alt.words[i];
         let named = i > 0
-            && alt.text[word.from..].starts_with(char::is_uppercase)
-            && !alt.text[alt.words[i - 1].to..word.from]
+            && label.starts_with(char::is_uppercase)
+            && !alt.text[parts[i - 1].0 + parts[i - 1].1.len()..from]
                 .contains(['.', '!', '?', '…', '。', '！', '？']);
         let known =
             terms.get(b).is_some_and(|&n| n == 2 || named || near > 0) && !terms.contains_key(a);
@@ -305,15 +357,22 @@ impl Ranker {
         if (local || lexical <= 0) && distance(a, b) > max {
             return None;
         }
-        let margin = if local { 0. } else { word.margin.min(6.) } - main.words[i].margin.min(6.);
+        let margin = if local {
+            0.
+        } else {
+            let begin = alt.text[..from].encode_utf16().count();
+            let n = label.encode_utf16().count();
+            (f32::from(*alt.margins.get(begin..begin + n)?.iter().min()?) / 8.).min(6.)
+        } - original.margin.min(6.);
         // Four coefficients fitted on the upstream training splits.
-        Some(
+        Some((
+            i,
             0.0576 - 0.4358 * gap
                 + 1.5907 * lexical as f32
                 + 0.0759 * margin
                 + 0.85 * f32::from(known)
                 + 1.1 * near as f32,
-        )
+        ))
     }
 
     pub fn select(&mut self, mut decoded: Decoded, start: f64, end: f64) -> Reading {
@@ -322,41 +381,8 @@ impl Ranker {
         let mut best = 0.2;
         let mut winner = None;
         let mut changed = None;
-        let mut compare = |alt: Reading, gap: f32, local: bool| {
-            if alt.words.len() != main.words.len() {
-                return;
-            }
-            let mut diffs = alt
-                .words
-                .iter()
-                .zip(&main.words)
-                .enumerate()
-                .filter(|(_, (a, b))| a.key != b.key);
-            let Some((i, _)) = diffs.next() else {
-                return;
-            };
-            if diffs.next().is_some() {
-                return;
-            }
-            if local {
-                let original = &main.words[i];
-                let new = &alt.words[i];
-                let a = &main.text[original.from..original.to];
-                let b = &alt.text[new.from..new.to];
-                let (n, m) = (a.chars().count(), b.chars().count());
-                let valid = |s: &str| s.chars().skip(1).all(char::is_lowercase);
-                if n.min(m) < 4
-                    || n.max(m) > 64
-                    || n.abs_diff(m) > 1
-                    || (a.chars().last() != b.chars().last() && (m < n || gap > 1.))
-                    || !valid(a)
-                    || !valid(b)
-                    || a.starts_with(char::is_uppercase) != b.starts_with(char::is_uppercase)
-                {
-                    return;
-                }
-            }
-            if let Some(score) = self.score(&main, &alt, i, gap, local)
+        let mut compare = |alt: Decoded, gap: f32, local: bool| {
+            if let Some((i, score)) = self.score(&main, &alt, gap, local)
                 && score > best
             {
                 best = score;
@@ -365,7 +391,7 @@ impl Ranker {
             }
         };
         for (gap, rival) in std::mem::take(&mut decoded.rivals) {
-            compare(Reading::timed(&rival, start, end, self.casing), gap, false);
+            compare(rival, gap, false);
         }
         let mut edits = decoded.substitutions.as_slice();
         if !edits.is_empty() {
@@ -376,7 +402,7 @@ impl Ranker {
                     break;
                 }
                 edits = &rest[n..];
-                if a >= b || b > chars.len() {
+                if a >= b || b > chars.len() || decoded.margins[a] >= 40 {
                     continue;
                 }
                 let replaced = |source: &[u16]| [&source[..a], &rest[..n], &source[b..]].concat();
@@ -396,15 +422,13 @@ impl Ranker {
                     margins,
                     ..Decoded::default()
                 };
-                compare(
-                    Reading::timed(&candidate, start, end, self.casing),
-                    decoded.margins[a] as f32 / 8.,
-                    true,
-                );
+                compare(candidate, decoded.margins[a] as f32 / 8., true);
             }
         }
         self.observe(&main.words, changed);
-        winner.unwrap_or(main)
+        winner
+            .map(|row| Reading::timed(&row, start, end, self.casing))
+            .unwrap_or(main)
     }
 }
 

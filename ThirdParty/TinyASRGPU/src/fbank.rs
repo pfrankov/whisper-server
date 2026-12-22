@@ -1,6 +1,6 @@
 //! Kaldi features for the offline encoder. Adapted from dkaraush/tinyasr
 //! (GPL-3.0-or-later), see NOTICE.md. Each window sees 25 ms of reflected
-//! audio, advances 10 ms and produces 80 log-mel bands.
+//! audio and produces 80 log-mel bands. The standard advance is 10 ms.
 
 use wide::f32x4;
 
@@ -109,13 +109,63 @@ impl Fbank {
         (n + SHIFT / 2) / SHIFT
     }
 
+    /// Space 25 ms frames uniformly with an advance of at most 20 ms.
+    /// Every sample contributes and short utterances still meet the encoder minimum.
+    pub(crate) fn compact_frames(samples: usize) -> usize {
+        samples
+            .div_ceil(2 * SHIFT)
+            .max(Self::num_frames(crate::audio::MIN_SAMPLES))
+    }
+
+    #[cfg(all(feature = "gpu", any(target_os = "linux", target_os = "windows")))]
+    pub(crate) fn cuda_filter(&self) -> Vec<f32> {
+        let mut bank = self.window.clone();
+        for &(cos, sin) in &self.tw {
+            bank.extend([cos, sin]);
+        }
+        debug_assert_eq!(bank.len(), LEN + FFT);
+        bank.resize(LEN + FFT + 3 * BINS, 0.);
+        for (i, filter) in self.mel.iter().enumerate() {
+            let base = LEN + FFT + 3 * i;
+            let start = bank.len();
+            bank[base..base + 3].copy_from_slice(&[
+                filter.first as f32,
+                filter.w.len() as f32,
+                start as f32,
+            ]);
+            bank.extend_from_slice(&filter.w);
+        }
+        bank
+    }
+
+    pub(crate) fn compact(&self, x: &[f32]) -> Vec<f32> {
+        let frames = Self::compact_frames(x.len());
+        let mut out = vec![0.; frames * BINS];
+        for (group, rows) in out.as_chunks_mut::<BINS>().0.chunks_mut(4).enumerate() {
+            self.four_frames(x, group * 4, rows, Some(frames));
+        }
+        out
+    }
+
     /// Each SIMD lane follows the original arithmetic for one independent
     /// frame. Write directly in bit-reversed order for the radix-2 FFT.
-    fn four_frames(&self, x: &[f32], first: usize, out: &mut [[f32; BINS]]) {
+    fn four_frames(
+        &self,
+        x: &[f32],
+        first: usize,
+        out: &mut [[f32; BINS]],
+        compact: Option<usize>,
+    ) {
         let mut input = [[0.; LEN]; 4];
         let n = x.len() as isize;
         for (lane, row) in input.iter_mut().take(out.len()).enumerate() {
-            let start = ((first + lane) * SHIFT + SHIFT / 2) as isize - (LEN / 2) as isize;
+            let i = first + lane;
+            let center = match compact {
+                // Same integer expression as asr_mel in cuda/features.cu.
+                Some(frames) => ((2 * i + 1) * x.len()) / (2 * frames),
+                None => i * SHIFT + SHIFT / 2,
+            };
+            let start = center as isize - (LEN / 2) as isize;
             if start >= 0 && start + LEN as isize <= n {
                 row.copy_from_slice(&x[start as usize..start as usize + LEN]);
             } else {
@@ -175,7 +225,7 @@ impl Fbank {
             .chunks_mut(4)
             .enumerate()
         {
-            self.four_frames(x, keep + group * 4, rows);
+            self.four_frames(x, keep + group * 4, rows, None);
         }
     }
 
@@ -192,7 +242,7 @@ impl Fbank {
         let rows = out.as_chunks_mut::<BINS>().0;
         let fill = |rows: &mut [[f32; BINS]], begin: usize, end: usize| {
             for (i, chunk) in rows[begin..end].chunks_mut(4).enumerate() {
-                self.four_frames(pcm, begin + i * 4, chunk);
+                self.four_frames(pcm, begin + i * 4, chunk, None);
             }
         };
         let from = start / SHIFT;

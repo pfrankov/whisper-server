@@ -17,14 +17,7 @@ typedef struct tinyasr_models tinyasr_models;
 typedef struct tinyasr_session tinyasr_session;
 typedef struct tinyasr_file tinyasr_file;
 
-/* ABI 10 updates the file recognition entry points. Version 9 added Zapformer
- * and causal convolutional decoders. Version 8 added optional paragraph / line-break formatting
- * via tinyasr_set_para (TPAR4 int4 model files). Reads Silero VAD v5 or v6 and TZF7 model files (which may set
- * per-model VAD thresholds "vad_on" / "vad_off"), TZF6 files (whose languages carry their writing rules: timed units
- * per character for Chinese, its own sentence ends 。？！), TZF5 files (which may give the first token block to the
- * first language alone, for a model without English such as fr-de), TZF4 files (TZF3 plus a per-language decoder
- * vector, so a dialect code shapes the output), TZF3 files, which name their languages, and the TZF1 / TZF2 files of
- * version 2. Language codes are matched case-insensitively. */
+/* ABI 11. Rebuild the native library and host together. */
 uint32_t tinyasr_version(void);
 
 /* Model files from memory (copied): the recognizer (.tzf, int4, uncompressed; with its end-of-turn head, else a
@@ -144,9 +137,25 @@ void tinyasr_file_free(tinyasr_file *f);
  * Pass the same PCM and total length on each file stream call. "consumed" is
  * the absolute end of committed audio. In mixed mode pass only the unprocessed
  * suffix, which is the time origin for that language probe. The synchronous
- * callback receives completed samples summed over both grids. Nonzero cancels.
- * A batch result contains timed UTF-8 segments. Its storage belongs to the engine. */
+ * callback uses two units per sample of audio for both profiles. Nonzero cancels.
+ * next returns NULL on success. Each emit borrows one UTF-8 segment and its words
+ * until the callback returns. Copy what you need and return zero to continue.
+ * On cancellation or an error discard partial output and restart with begin. */
 typedef struct tinyasr_batch tinyasr_batch;
+typedef enum { TINYASR_QUALITY, TINYASR_FAST } tinyasr_profile;
+/* The half-open [from, to) interval indexes bytes in the row's UTF-8 text.
+ * Row and word start/end are seconds relative to the supplied PCM. */
+typedef struct { size_t from, to; double start, end; } tinyasr_word_timing;
+typedef struct {
+    const uint8_t *bytes;
+    size_t length;
+    double start, end;
+    const tinyasr_word_timing *words;
+    size_t count;
+} tinyasr_text_row;
+/* Cumulative encoder and decoder seconds when begin requests CUDA timing. */
+typedef struct { double encoder, greedy, review; } tinyasr_timing;
+tinyasr_timing tinyasr_batch_timing(const tinyasr_batch *batch);
 typedef enum { TINYASR_FILE, TINYASR_STREAM, TINYASR_LANGUAGE } tinyasr_delivery;
 int32_t tinyasr_unspaced(const char *language);
 const char *tinyasr_catalog(void);
@@ -154,12 +163,12 @@ int32_t tinyasr_accepts_vocabulary(const char *terms);
 const char *tinyasr_probe_language(const tinyasr_models *m, const float *pcm, size_t n);
 int32_t tinyasr_unpack(const uint8_t *gzip, size_t bytes, uint8_t *out, size_t expected);
 tinyasr_batch *tinyasr_batch_new(const uint8_t *asr, size_t asr_len, const char *language, const char *backend,
-                                 char *error, size_t capacity);
-const char *tinyasr_batch_begin(tinyasr_batch *batch, const char *terms);
+                                 tinyasr_profile profile, char *error, size_t capacity);
+const char *tinyasr_batch_begin(tinyasr_batch *batch, const char *terms, int32_t measure);
 const char *tinyasr_batch_backend(const tinyasr_batch *batch);
 const char *tinyasr_batch_next(tinyasr_batch *batch, const tinyasr_models *native, const float *pcm, size_t n,
                                tinyasr_delivery delivery, void *context, int32_t (*control)(void *, size_t),
-                               size_t *consumed);
+                               int32_t (*emit)(void *, const tinyasr_text_row *), size_t *consumed);
 void tinyasr_batch_clear(tinyasr_batch *batch);
 void tinyasr_batch_free(tinyasr_batch *batch);
 

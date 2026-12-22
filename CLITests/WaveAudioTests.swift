@@ -36,6 +36,17 @@ final class WaveAudioTests: XCTestCase {
         XCTAssertEqual(try WaveAudio.decode(data: data), [-1, -0.5, 0, 32_767.0 / 32_768])
     }
 
+    func testMonoVectorsAndTailsAreExactAtUnalignedOffsets() throws {
+        let values = (0...65_535).map { Int16(truncatingIfNeeded: $0) }
+        let data = Data([0]) + wav(values, metadata: true)
+        XCTAssertEqual(try WaveAudio.decode(data: data.dropFirst()), values.map { Float($0) / 32_768 })
+        for count in 1...17 {
+            let samples = Array(values.suffix(count))
+            let bytes = Data([1, 2, 3]) + wav(samples)
+            XCTAssertEqual(try WaveAudio.decode(data: bytes.dropFirst(3)), samples.map { Float($0) / 32_768 })
+        }
+    }
+
     func testStereoDownmixAvoidsOverflowAndAcceptsUnalignedBuffers() throws {
         let data = Data([0]) + wav([.min, .min, -20_000, 20_000, 16_384, 0], channels: 2)
         XCTAssertEqual(try WaveAudio.decode(data: data.dropFirst()), [-1, 0, 0.25])

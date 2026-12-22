@@ -1,6 +1,6 @@
 # TinyASR files, speech packs and speaker labels
 
-WhisperServer 3.2.0 uses the [TinyASR GPU runtime](https://github.com/pfrankov/whisper-server/blob/3.2.0/ThirdParty/TinyASRGPU/UPSTREAM) for finished recordings and the [native TinyASR runtime](https://github.com/pfrankov/whisper-server/blob/3.2.0/ThirdParty/TinyASR/UPSTREAM) for live speech and CPU encoding. The HTTP server and command-line transcriber use the same decoder. Everything runs on the host. Model downloads contain no audio, transcripts, names or vocabulary.
+WhisperServer uses the [TinyASR GPU runtime](https://github.com/pfrankov/whisper-server/blob/main/ThirdParty/TinyASRGPU/UPSTREAM) for finished recordings and the [native TinyASR runtime](https://github.com/pfrankov/whisper-server/blob/main/ThirdParty/TinyASR/UPSTREAM) for live speech and CPU encoding. The HTTP server and command-line transcriber use the same decoder. Everything runs on the host. Model downloads contain no audio, transcripts, names or vocabulary.
 
 ## Start with a recording
 
@@ -31,11 +31,18 @@ for part in result.segments:
 
 Use the API key configured on the server for authenticated LAN access. `tinyasr` and the catalog ID `tinyasr-en-ru-uk` select the same local recognizer. For clients that require an OpenAI file model ID, `gpt-transcribe` and `gpt-4o-transcribe-diarize` route to local TinyASR. These aliases do not contact OpenAI or claim to run its hosted models.
 
+### Choose a file profile
+
+- **Quality** (`tinyasr`) reviews uncertain words with up to five candidate paths. This is the TinyASR menu choice and the console default.
+- **Fast** (`tinyasr-fast`) decodes once. It skips automatic spelling, history-based ranking and the second acoustic pass. It accepts the same explicit vocabulary and speaker options.
+
+Select either model with `--model` in `transcribe` or `serve`, or send `model=tinyasr-fast` on a file request. The default for live audio stays `tinyasr`. Fast accepts uploaded files and file SSE. It uses the same speech packs as Quality.
+
 ### Recognize specific names
 
 Use `prompt` for newline-separated spellings or supply `keywords[]` as repeated multipart fields. The CLI accepts `--prompt`. Hints bias the decoder toward plausible words and take precedence over automatic ranking. A hint does not force a global replacement. The combined vocabulary accepts at most 512 lines and 64 KiB. Keep each entry within 128 normalized characters and the whole list within 16,384. Oversized lists return HTTP 400 before SSE starts.
 
-The recognizer compares acoustic alternatives with high-confidence words and recent word pairs from the same recording. It uses an additional local [word membership table](https://github.com/pfrankov/whisper-server/blob/3.2.0/ThirdParty/TinyASRGPU/ranking/README.md) for English, Russian, Ukrainian, German and French. Every new request starts with an empty recording dictionary. There is no shared history across users.
+Quality compares acoustic alternatives with high-confidence words and recent word pairs from the same recording. It uses an additional local [word membership table](https://github.com/pfrankov/whisper-server/blob/main/ThirdParty/TinyASRGPU/ranking/README.md) for English, Russian, Ukrainian, German and French. Every new request starts with an empty recording dictionary. There is no shared history across users.
 
 ### Identify known speakers
 
@@ -96,7 +103,7 @@ Named speaker references are available on uploaded files. The [OpenAI Realtime s
 
 ## Language selection and storage
 
-The [catalog](https://github.com/pfrankov/whisper-server/blob/3.2.0/ThirdParty/TinyASRGPU/checkpoint.json) covers 94 language and script codes in 37 packs. The bundled pack includes English, Russian and Ukrainian. With no language hint, file recognition uses TinyLID and the bundled recognizer to choose among those three. Specify `language` for other languages. For several candidate languages use `languages[]` in place of `language`. Language variants sharing a pack use the same download. A language list guides file recognition. Live sessions take a single language code or use the bundled multilingual mode.
+The [catalog](https://github.com/pfrankov/whisper-server/blob/main/ThirdParty/TinyASRGPU/checkpoint.json) covers 94 language and script codes in 37 packs. The bundled pack includes English, Russian and Ukrainian. With no language hint, file recognition uses TinyLID and the bundled recognizer to choose among those three. Specify `language` for other languages. For several candidate languages use `languages[]` in place of `language`. Language variants sharing a pack use the same download. A language list guides file recognition. Live sessions take a single language code or use the bundled multilingual mode.
 
 ```sh
 curl -fsS http://localhost:12017/v1/audio/transcriptions \
@@ -111,31 +118,46 @@ The console stores optional packs and speaker models in `--models` or the adjace
 
 ## How files run
 
-- The draft uses a single path and windows of up to 20 seconds. The review finds new quiet cuts up to 24 seconds apart and keeps up to five candidate paths. Duration models drop weak paths early. The two passes share an encoder result only when their sample ranges and gain match.
-- Russian and Ukrainian use a 200 ms quiet-cut search window. Other languages use 120 ms. A mixed-language file that needs a new language probe for each window stays within the 16 seconds covered by that probe.
-- The decoder aligns the review to the draft with word anchors and timestamps. It keeps well-supported speech that would otherwise disappear, checks a bounded set of disputed cuts with short clips, and uses evidence from this recording to review spelling. Files need no new weights, cloud service, or quality setting.
-- With the default settings, short clips use native CPU encoding. Longer recordings with a stable language can use Metal on Apple Silicon or Vulkan on Linux. Available devices, the chosen language, batch size, and local CPU work affect throughput. The server reports the actual file backend on the status endpoint.
-- Plain file SSE plans both grids across the complete file. It reviews the first boundary with its neighbour before sending text. Subsequent groups retain the right side of the last boundary. Sent deltas are final. A name first confirmed much later can improve an earlier word in a full response, while SSE leaves already delivered words intact.
-- Speaker analysis runs in parallel and assigns labels to the same words after recognition. Speaker changes do not move the ASR cuts. The microphone uses its own live decoder and can revise its draft until a commit.
+TinyASR finds quiet cuts up to 20 seconds apart. Russian and Ukrainian use a 200 ms search window. Other languages use 120 ms. A mixed-language input stays within the 16 seconds of each language probe.
 
-See [quality and speed on the same inputs](tinyasr-quality.md). To try the menu bar workflow, choose **Select Model → TinyASR**. Run `curl -fsS localhost:12017/v1/models | jq -r .defaults.batch` and look for `tinyasr-en-ru-uk`. Send a file without a `model` field to use this default.
+**Quality** makes a second set of cuts up to 24 seconds apart. The two searches share an encoder result whenever the samples and gain match. TinyASR aligns the words, checks disputed boundaries and ranks candidates using evidence from this recording. On CUDA, the CPU prepares review features while the GPU decodes the draft.
+
+**Fast** uses a single greedy path. English, Russian and Ukrainian use overlapping 25 ms analysis frames at most 20 ms apart. Other speech packs use their native 10 ms frame advance. The compact CUDA encoder transfers audio while processing the preceding group, extracts features on the GPU and uses FP16 matrices with FP32 accumulation.
+
+File SSE commits text in groups. Quality reviews the first boundary before sending a delta. A CUDA Fast group can contain up to 256 windows, so a short recording may finish before the first text arrives. Completed deltas stay fixed. The live microphone decoder has its own state.
+
+Speaker analysis runs alongside recognition and assigns labels afterwards. Speaker changes leave the acoustic cuts intact.
+
+## Measure your recording
+
+Run these commands in the extracted console directory. Replace `hour.wav` with your recording. Use `metal` on Apple Silicon or `cuda` on Linux with an NVIDIA GPU.
+
+```sh
+device=cuda
+for model in tinyasr-fast tinyasr
+do
+  ./whisper-server transcribe hour.wav --language en --offline \
+    --model "$model" --tinyasr-backend "$device" --benchmark 3 \
+    > "$model.txt" 2> "$model.json"
+done
+```
+
+The CLI warms each model once and measures 1–9 complete transcriptions from decoded samples to text. It checks that every transcript and device match the warm-up. The JSON shows the median in seconds (`median_s`) and audio duration divided by that median (`realtime_x`). Model loading, container decoding, speaker analysis and writing output are outside the timer. CUDA also reports `encoder_s`, `greedy_s`, `beam_s` and their sum (`model_s`). Only `realtime_x` measures the whole recognizer.
+
+The demo uses [three timed CLI runs per profile](tinyasr-runs.csv) on a MacBook Pro with an M4 Pro (Metal) and an RTX 4090 PC (Linux CLI under WSL2, CUDA). Both received the same mono PCM16 WAV at 16 kHz. The table shows the median recognition time. WER counts substitutions, omissions and insertions relative to the original text. Lower is better.
+
+To reproduce the demo, [prepare the two recordings](https://github.com/pfrankov/tinyasr-gpu/blob/main/docs/demo-native.md#time-tinyasr-alone) and use `en-16.wav` or `ru-16.wav` with the matching language. The reference books are used only for scoring.
 
 ## Choose a file backend
 
-The 3.2.0 console includes device selection for `serve` and `transcribe`. The Linux build includes CUDA support. From a [source build](portability.md), run
+Set `--tinyasr-backend` on `serve` or `transcribe`. From a [source build](portability.md), run
 
 ```sh
 .build/headless/whisper-server transcribe meeting.wav --language en --tinyasr-backend cuda
 .build/headless/whisper-server serve --tinyasr-backend cuda
 ```
 
-| Value | File processing |
-| --- | --- |
-| `auto` | Default. Uses the existing Metal or Vulkan policy for long recordings and CPU for short clips. |
-| `cpu` | Keeps TinyASR file recognition on the CPU. |
-| `metal` | Requires Apple Metal. |
-| `vulkan` | Requires a hardware Vulkan adapter. |
-| `cuda` | Requires NVIDIA device 0 with compute capability 7.5 or newer and CUDA 12 libraries. |
+The default `auto` uses Metal or Vulkan for long recordings and CPU for short clips. Choose `cpu`, `metal`, `vulkan` or `cuda` to require a specific backend. CUDA requires NVIDIA device 0 with compute capability 7.5 or newer and CUDA 12 libraries.
 
 On Linux make the driver, `libnvrtc.so.12`, the matching NVRTC builtins and `libcublas.so.12` visible to the dynamic loader. No Python process or CUDA compiler executable is needed for TinyASR. Compilation of the embedded kernels happens on first use. The process keeps the compiled code when it releases the idle model.
 
@@ -146,7 +168,7 @@ curl -fsS http://127.0.0.1:12017/v1/audio/transcriptions -F model=tinyasr -F lan
 curl -fsS 'http://127.0.0.1:12017/v1/audio/transcriptions/status?model=tinyasr&mode=batch'
 ```
 
-The CUDA response reports `"device":"gpu"` and `"backend":"cuda"`. See [matched CUDA and Vulkan measurements](tinyasr-4090.md) for timings with the same recording and settings.
+The CUDA response reports `"device":"gpu"` and `"backend":"cuda"`. Query the model you used, including `tinyasr-fast` for Fast.
 
 ## Verify the catalog
 
@@ -158,7 +180,3 @@ python3 scripts/test_tinyasr_packs.py .build/headless/whisper-server \
 ```
 
 The check verifies all compressed and uncompressed weights. It sends a short public WAV through the file API and microphone WebSocket for every code, one pack at a time. The shared sample tests compatibility. Accuracy measurements require separate native-language recordings with transcripts.
-
-## Measurements
-
-[File quality and local HTTP timings](tinyasr-quality.md) · [Native CUDA and Vulkan on one RTX 4090](tinyasr-4090.md)

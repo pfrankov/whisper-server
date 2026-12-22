@@ -18,6 +18,7 @@ struct Command {
     var format = Format.text
     var offline = false
     var diarize = false
+    var benchmarkRuns: Int?
 
     static let help = """
     Usage:
@@ -26,10 +27,11 @@ struct Command {
       whisper-server transcribe FILE [--language CODE] [--prompt TEXT] [--format FORMAT] [OPTIONS]
 
     Options:
-      --model ID          tinyasr (default), tiny-q5_1, medium-q5_0, large-v3-turbo-q5_0,
+      --model ID          tinyasr (default), tinyasr-fast, tiny-q5_1, medium-q5_0, large-v3-turbo-q5_0,
                           parakeet-tdt-0.6b-v2, parakeet-tdt-0.6b-v3, gigaam-v4-rnnt,
                           nemotron-en, nemotron-multilingual, nemotron-unified,
                           cohere-transcribe-2.0-nano or cohere-transcribe-2.0
+      --benchmark N       Run TinyASR once to warm up, then time 1–9 file transcriptions
       --tinyasr-backend   auto (default), cuda, vulkan, metal or cpu for TinyASR files
       --models DIRECTORY  Local model cache
       --offline           Never download missing weights
@@ -84,6 +86,11 @@ struct Command {
                 throw Invalid("Expected a value for \(option). See --help.")
             }
             switch option {
+            case "--benchmark" where !isServer:
+                guard let count = Int(value), (1...9).contains(count) else {
+                    throw Invalid("Choose 1–9 timed runs with --benchmark.")
+                }
+                benchmarkRuns = count
             case "--tinyasr-backend":
                 guard let selected = TinyASRDecoder.FileBackend(rawValue: value.lowercased()) else {
                     throw Invalid("Unknown TinyASR backend. See --help.")
@@ -116,11 +123,14 @@ struct Command {
         }
         self.models = models
         if let file {
-            if seen.contains("--tinyasr-backend") && model != .tinyASR {
+            if seen.contains("--tinyasr-backend") && model.tinyProfile == nil {
                 throw Invalid("--tinyasr-backend applies to TinyASR files only.")
             }
-            if model == .tinyASR, diarize, !seen.contains("--format") { format = .diarizedJson }
+            if model.tinyProfile != nil, diarize, !seen.contains("--format") { format = .diarizedJson }
             if format == .diarizedJson { diarize = true }
+            if benchmarkRuns != nil && (model.tinyProfile == nil || diarize) {
+                throw Invalid("Use --benchmark with tinyasr or tinyasr-fast without speaker analysis.")
+            }
             if diarize {
                 let allowed = model.capabilities.diarizationFormats
                 guard !allowed.isEmpty else {

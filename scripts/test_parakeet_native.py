@@ -544,6 +544,13 @@ def check_tinyasr(base, catalog, fixture, evidence):
     assert len(report['segments']) >= 2
     assert all(0 <= s['start'] <= s['end'] for s in report['segments'])
 
+    fast = next(m for m in catalog if m['id'] == 'tinyasr-fast')
+    assert fast['supports_streaming'] and not fast['supports_live_streaming'] and not fast['default']
+    response = request('-f', '-F', 'model=tinyasr-fast', '-F', 'language=en', '-F', 'response_format=json')
+    assert_reference_transcript(json.loads(response)['text'])
+    assert request('-f', '-F', 'model=tinyasr', '-F', 'language=en', '-F',
+                   'response_format=text').strip() == report['text'].strip()
+
     stream = request('-f', '-F', 'model=tinyasr', '-F', 'language=en-US', '-F', 'stream=true',
                      '-F', 'response_format=json', '-H', 'Accept: text/event-stream')
     (evidence / 'tinyasr-stream.sse').write_text(stream)

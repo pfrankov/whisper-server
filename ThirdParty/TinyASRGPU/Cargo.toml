@@ -30,4 +30,4 @@ serde_json = "1"
 naga = { version = "31", features = ["wgsl-in", "spv-out", "hlsl-out"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "windows"))'.dependencies]
-cudarc = { version = "0.19.10", optional = true, default-features = false, features = ["std", "driver", "cublas", "nvrtc", "dynamic-loading", "cuda-12000"] }
+cudarc = { version = "0.19.10", optional = true, default-features = false, features = ["std", "driver", "cublas", "nvrtc", "f16", "dynamic-loading", "cuda-12000"] }

@@ -96,6 +96,26 @@ final class TinyASRDecoder: @unchecked Sendable {
         }
     }
 
+    enum Profile: Sendable {
+        case quality, fast
+
+        var modelID: String { self == .fast ? TinyASRService.fastID : TinyASRService.id }
+    }
+
+    struct DeviceTime: Sendable {
+        var encoder = 0.0
+        var greedy = 0.0
+        var review = 0.0
+
+        var total: Double { encoder + greedy + review }
+
+        mutating func add(_ delta: Self) {
+            encoder += delta.encoder
+            greedy += delta.greedy
+            review += delta.review
+        }
+    }
+
     enum FileBackend: String, Sendable {
         case auto, cpu, metal, vulkan, cuda
 
@@ -118,7 +138,10 @@ final class TinyASRDecoder: @unchecked Sendable {
 
     private let lastBackend = Mutex(ActiveDevice(name: "cpu"))
     let resources: TinyASRResources
-    var backend: String { lastBackend.withLock { $0.engine == nil ? "cpu" : $0.name } }
+
+    func residentBackend(for profile: Profile) -> String? {
+        lastBackend.withLock { $0.engine?.profile == profile ? $0.name : nil }
+    }
 
     /// An active live session retains its own decoder even after another pack is selected.
     private actor ExtraPack {
@@ -170,7 +193,7 @@ final class TinyASRDecoder: @unchecked Sendable {
         self.vad = vad
         self.threads = threads
         self.resources = resources
-        guard tinyasr_version() == 10 else { throw Failure.unsupportedABI }
+        guard tinyasr_version() == 11 else { throw Failure.unsupportedABI }
         var error = [CChar](repeating: 0, count: 512)
         let loaded = asr.withUnsafeBytes { recognizer in
             vad.withUnsafeBytes { detector in
@@ -266,10 +289,11 @@ final class TinyASRDecoder: @unchecked Sendable {
         }.first.flatMap { Language.parse($0.key) }
     }
 
-    /// The same two-pass decoder serves automatic selection, multilingual audio
+    /// Both file profiles support automatic selection, multilingual audio
     /// and explicit languages. Hints never cross request boundaries.
     func decode(
         _ samples: [Float], language: Language, prompt: String? = nil, streaming: Bool = false,
+        profile: Profile = .quality, timing: ((DeviceTime) -> Void)? = nil,
         progress: ((Double) -> Void)? = nil, emit: (Piece) async throws -> Void
     ) async throws {
         try Task.checkCancellation()
@@ -295,16 +319,22 @@ final class TinyASRDecoder: @unchecked Sendable {
             if active?.batch.language != code {
                 if let active { await active.decoder.batch.put(active.batch) }
                 let owner = try await decoder(for: code)
-                let current = try await owner.batch.take(asr: owner.asr, language: code, requested: backend)
-                try current.begin(prompt ?? "")
+                let current = try await owner.batch.take(asr: owner.asr, language: code, requested: backend, profile: profile)
+                try current.begin(prompt ?? "", measure: timing != nil)
                 active = (owner, current)
             }
             guard let active else { throw Failure.invalidResponse }
             let delivery = fixed == nil ? TINYASR_LANGUAGE : (streaming ? TINYASR_STREAM : TINYASR_FILE)
+            let start = timing == nil ? nil : active.batch.timing
             let pieces = try active.batch.next(
                 samples, model: active.decoder.model, offset: &offset, length: length,
                 delivery: delivery, progress: progress
             )
+            if let start, let timing {
+                let end = active.batch.timing
+                timing(DeviceTime(encoder: end.encoder - start.encoder, greedy: end.greedy - start.greedy,
+                                  review: end.review - start.review))
+            }
             lastBackend.withLock { $0 = ActiveDevice(engine: active.batch, name: active.batch.backend) }
             for var piece in pieces {
                 try Task.checkCancellation()
