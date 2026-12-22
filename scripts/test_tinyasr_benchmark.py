@@ -30,15 +30,23 @@ class TinyASRBenchmarkTests(unittest.TestCase):
             for field in ("words", "reference_sha256", "wav_sha256"):
                 self.assertEqual(len({r[field] for r in rows if r["language"] == lang}), 1)
             for backend, label in devices.items():
+                times = {m: median(float(r["ms"]) for r in groups[(lang, backend, m)] if r["run"] != "0")
+                         for m in profiles}
+                errors = {m: int(groups[(lang, backend, m)][0]["edits"]) for m in profiles}
                 cells = [label]
                 for model in profiles:
                     series = groups[(lang, backend, model)]
                     self.assertEqual([r["run"] for r in series], ["0", "1", "2", "3"])
                     self.assertEqual(len({(r["transcript_sha256"], r["edits"]) for r in series}), 1)
-                    ms = median(float(r["ms"]) for r in series[1:])
+                    ms = times[model]
                     sec = ms / 1000
                     elapsed = f"{ms:.0f} ms" if ms < 1000 else f"{sec:.{3 if sec < 10 else 2}f} s"
-                    cells.append(f"{elapsed} · {3_600_000/ms:,.0f}× · {series[0]['wer']}%")
+                    speed, wer = f"{3_600_000/ms:,.0f}×", f"{series[0]['wer']}%"
+                    if ms == min(times.values()):
+                        elapsed, speed = f"**{elapsed}**", f"**{speed}**"
+                    if errors[model] == min(errors.values()):
+                        wer = f"**{wer}**"
+                    cells.append(f"{elapsed} · {speed} · {wer}")
                 if lang == "en":
                     self.assertIn("| " + " | ".join(cells) + " |", readme)
 
