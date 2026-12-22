@@ -57,11 +57,15 @@ struct ASRAPICapabilities: Content {
         files: withoutDiarization, streams: textAndJSON, output: .final,
         allowsPrompt: true, liveAudio: false
     )
-    static let tiny = Self(
-        files: Format.allCases, streams: textAndJSON + [.diarizedJson], output: .incremental,
-        diarization: [.json, .verboseJson, .diarizedJson], streamDiarization: [.json, .diarizedJson],
-        allowsPrompt: true, liveAudio: true, liveDiarization: true, languageCodes: TinyASRResources.languages
-    )
+    static let tiny = tinyFile(.quality)
+    static func tinyFile(_ profile: TinyASRDecoder.Profile) -> Self {
+        Self(
+            files: Format.allCases, streams: textAndJSON + [.diarizedJson], output: .incremental,
+            diarization: [.json, .verboseJson, .diarizedJson], streamDiarization: [.json, .diarizedJson],
+            allowsPrompt: true, liveAudio: profile == .quality, liveDiarization: profile == .quality,
+            languageCodes: TinyASRResources.languages
+        )
+    }
     static func gigaam(live: Bool) -> Self {
         Self(files: textAndJSON, streams: textAndJSON, output: .incremental, liveAudio: live,
              languagePolicy: .automatic, languageCodes: ["en", "ru"])

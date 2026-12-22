@@ -103,7 +103,7 @@ D["LegacyLiveError"] = event("error", {"code": S})
 D["LegacyLiveServerEvent"] = union("LegacyLiveReady", "LegacyLiveTranscript", "LegacyLiveEnd", "LegacyLiveError")
 FORM = obj({
     "file": typ("string", format="binary"),
-    "model": description(ID, "Use a local ID returned by GET /v1/models. Omitting it uses the local model selection."),
+    "model": description(ID, "Use a local ID from GET /v1/models. Choose tinyasr for quality or tinyasr-fast for one-pass file recognition. Omit model to use the local selection."),
     "language": description(S, "Language hint when supported, e.g. en. Some local models auto-detect."),
     "prompt": description(S, "Whisper context or newline-separated TinyASR spelling hints when allows_prompt is true."),
     "response_format": {**FMT, "default": "json"},

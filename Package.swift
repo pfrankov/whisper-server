@@ -27,7 +27,7 @@ let package = Package(
             ],
             path: ".",
             exclude: [
-                "CWhisper", "AGENTS.md", "ASRCore/Package.swift", "ASRCore/Tests", "CLITests", "docs",
+                "CWhisper", "AGENTS.md", "ASRCore/Package.swift", "ASRCore/Tests", "CLITests", "docs", "examples",
                 "GenerateAppIcon.sh", "GenerateAppIcon.swift", "icon.png", "jfk.wav", "LICENSE",
                 "README.md", "scripts", "TESTING.md", "Tests", "ThirdParty", "WhisperServer.xcodeproj",
                 "WhisperServerTests", "test_api.sh", "test_api_lan.sh", "WhisperServer/Platform",

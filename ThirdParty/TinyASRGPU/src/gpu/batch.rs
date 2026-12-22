@@ -69,6 +69,24 @@ impl<'a> Lane<'a> {
     }
 }
 
+fn across_windows(op: Op) -> bool {
+    matches!(
+        op,
+        Op::Linear { .. }
+            | Op::Gate { .. }
+            | Op::Norm { .. }
+            | Op::Resize
+            | Op::Scaled { .. }
+            | Op::Energy
+            | Op::Rms {
+                trim_padding: false,
+                ..
+            }
+            | Op::Bypass { factor: 1, .. }
+            | Op::Concat
+    )
+}
+
 impl Batch {
     // The first patch and projection are fused. Repeat the resulting
     // front end per sequence, then dispatch the shared stack once.
@@ -201,21 +219,7 @@ impl Batch {
                 let out = lane.plan.steps[i].out;
                 lane.body[out.id] = reserve(&mut next, out.len());
             }
-            if matches!(
-                step.op,
-                Op::Linear { .. }
-                    | Op::Gate { .. }
-                    | Op::Norm { .. }
-                    | Op::Resize
-                    | Op::Scaled { .. }
-                    | Op::Energy
-                    | Op::Rms {
-                        trim_padding: false,
-                        ..
-                    }
-                    | Op::Bypass { factor: 1, .. }
-                    | Op::Concat
-            ) {
+            if across_windows(step.op) {
                 // Per-row operations see one contiguous input and output.
                 // Keep independent bounds for any operation that may trim,
                 // pad or read across time, including the final Zapformer RMS.
@@ -255,5 +259,80 @@ impl Batch {
             kernel.groups[2] += 1;
         }
         self.program.push(kernel);
+    }
+}
+
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+impl Batch {
+    // The compact CUDA graph has smaller activations. Keep each window's
+    // convolutions independent and pack every row-wise operation, including
+    // the front end, into a single contiguous matrix. No temporal padding.
+    pub(super) fn packed_front(plans: &[Plan]) -> Self {
+        let count = plans.len();
+        let template = &plans[0];
+        let n = template.steps.len() - 1;
+        let stride = PARAM_BYTES * count;
+        let mut batch = Self {
+            program: Vec::with_capacity(n),
+            uniforms: vec![0; n * stride],
+            stride,
+            size: 0,
+            outputs: Vec::with_capacity(count),
+        };
+        let mut bindings = vec![vec![0; template.sizes.len()]; count];
+        let mut bases = vec![0usize; template.sizes.len()];
+        for i in 1..=n {
+            let dst = template.steps[i].out.id;
+            let size = plans
+                .iter()
+                .map(|plan| plan.steps[i].out.len())
+                .sum::<usize>();
+            bases[dst] = bases[dst].max(size);
+        }
+        let input = plans
+            .iter()
+            .map(|p| reserve(&mut batch.size, p.steps[0].x.len()))
+            .collect::<Vec<_>>();
+        place(&mut bases, &mut batch.size);
+        for i in 1..=n {
+            let mut step = template.steps[i];
+            let base = bases[step.out.id];
+            let mut offset = base;
+            for (p, slots) in plans.iter().zip(&mut bindings) {
+                slots[step.out.id] = reserve(&mut offset, p.steps[i].out.len());
+            }
+            if i == 1 {
+                batch.add(
+                    plans
+                        .iter()
+                        .zip(&bindings)
+                        .zip(&input)
+                        .map(|((plan, slots), &at)| {
+                            let mut op = plan.steps[1].dispatch(slots);
+                            op.name = "input_conv";
+                            op.groups = (plan.steps[1].out.len().div_ceil(256) as u32, 1);
+                            op.params[0] = at as u32;
+                            op.params[6] = plan.steps[0].x.cols as u32;
+                            op
+                        }),
+                );
+            } else if across_windows(step.op) {
+                step.out.rows = (offset - base) / step.out.cols;
+                step.x.rows = step.out.rows;
+                batch.add(std::iter::once(step.dispatch(&bases)));
+            } else {
+                batch.add(
+                    plans
+                        .iter()
+                        .zip(&bindings)
+                        .map(|(p, s)| p.steps[i].dispatch(s)),
+                );
+            }
+        }
+        for (p, slots) in plans.iter().zip(&bindings) {
+            let out = p.output();
+            batch.outputs.push((slots[out.id], out.len()));
+        }
+        batch
     }
 }

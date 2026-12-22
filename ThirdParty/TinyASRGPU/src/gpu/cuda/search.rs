@@ -57,8 +57,28 @@ impl Cuda {
         let budget = free / 4;
         let bytes = beam_bytes(Beam::Five) + MAX_FRAMES * WIDTH * size_of::<f32>();
         let windows = (budget / bytes).min(WINDOWS);
-        self.lanes = super::Batch::capacity(template, budget as u64);
-        if windows == 0 || super::Batch::new(std::slice::from_ref(template)).size > budget / 4 {
+        let compact = matches!(self.encoder, super::Encoder::Compact(..));
+        let compact_plan = || {
+            template.window(crate::fbank::Fbank::compact_frames(
+                crate::audio::FILE_WINDOW,
+            ))
+        };
+        let bytes_per_window = if compact {
+            super::Batch::packed_front(&[compact_plan()]).size * size_of::<half::f16>()
+                + crate::audio::FILE_WINDOW * size_of::<f32>()
+        } else {
+            super::Batch::new(std::slice::from_ref(template)).size * size_of::<f32>()
+        };
+        self.lanes = if compact {
+            let address_limit =
+                u32::MAX as usize / super::Batch::packed_front(&[compact_plan()]).size;
+            (budget / bytes_per_window)
+                .min(address_limit)
+                .min(super::FAST_LANES)
+        } else {
+            super::Batch::capacity(template, budget as u64)
+        };
+        if windows == 0 || self.lanes == 0 || bytes_per_window > budget {
             return Err("Not enough free CUDA memory for a speech window".into());
         }
         self.search = Some(Search {
@@ -79,7 +99,17 @@ impl Cuda {
         template: &super::Plan,
         features: &[&[f32]],
     ) -> Result<Vec<[u32; 2]>, String> {
+        self.project_groups(template, features, 0)
+    }
+
+    pub(crate) fn project_groups(
+        &mut self,
+        template: &super::Plan,
+        features: &[&[f32]],
+        split: usize,
+    ) -> Result<Vec<[u32; 2]>, String> {
         if features.is_empty()
+            || split > features.len()
             || self
                 .search
                 .as_ref()
@@ -87,7 +117,7 @@ impl Cuda {
         {
             return Err("Invalid CUDA window count".into());
         }
-        self.project(template, features)
+        self.project(template, features, split)
     }
 
     pub(crate) fn search_batch(
@@ -144,6 +174,11 @@ impl Cuda {
         if s.states.len() < capacity {
             s.states = stream.alloc_zeros(capacity).map_err(error)?;
         }
+        let begin = self
+            .clock
+            .as_ref()
+            .map(|_| super::tick(stream))
+            .transpose()?;
         let mut state = s.states.slice_mut(..capacity);
         let mut tokens = s.tokens.slice_mut(..total);
         stream.memset_zeros(&mut state).map_err(error)?;
@@ -166,8 +201,24 @@ impl Cuda {
             // The compiled layout is verified against the decoder's strides.
             unsafe { args.launch(cfg) }.map_err(error)?;
         }
+        let end = self
+            .clock
+            .as_ref()
+            .map(|_| super::tick(stream))
+            .transpose()?;
         let output = stream.clone_dtoh(&s.tokens.slice(..total)).map_err(error)?;
         stream.synchronize().map_err(error)?;
+        if let (Some(clock), Some(begin), Some(end)) = (&mut self.clock, begin, end) {
+            for (a, b) in clock.pending.drain(..) {
+                clock.totals.encoder += f64::from(a.elapsed_ms(&b).map_err(error)?) * 0.001;
+            }
+            let seconds = f64::from(begin.elapsed_ms(&end).map_err(error)?) * 0.001;
+            if decoder.beam.refines() {
+                clock.totals.review += seconds;
+            } else {
+                clock.totals.greedy += seconds;
+            }
+        }
         output
             .chunks_exact(stride)
             .zip(ranges)

@@ -10,7 +10,7 @@ pub(crate) const FILE_WINDOW: usize = 20 * RATE;
 const JOINED_DRAFT: usize = 14 * RATE;
 pub(crate) const REVIEW_WINDOW: usize = 24 * RATE;
 pub(crate) const MAX_WINDOW: usize = REVIEW_WINDOW;
-const BLOCK: usize = RATE / 50;
+pub(crate) const BLOCK: usize = RATE / 50;
 
 // Combine four masks before branching. The tail can end on any sample.
 pub(crate) fn finite(values: &[f32]) -> bool {
@@ -24,7 +24,7 @@ pub(crate) fn finite(values: &[f32]) -> bool {
 
 // Each SIMD lane accumulates one independent 20 ms block. Preserving the
 // order of the sum matters when two candidate pauses are almost tied.
-fn block_power(blocks: &[[f32; BLOCK]]) -> Vec<f32> {
+pub(crate) fn block_power(blocks: &[[f32; BLOCK]]) -> Vec<f32> {
     let (groups, tail) = blocks.as_chunks::<4>();
     let mut power = Vec::with_capacity(blocks.len());
     for group in groups {
@@ -59,11 +59,17 @@ pub(crate) fn lift_quiet_speech(pcm: &mut [f32]) {
     }
 }
 
+#[cfg(any(test, target_arch = "wasm32"))]
 pub(crate) fn quiet_gain(pcm: &[f32]) -> Option<f32> {
+    let blocks = pcm.as_chunks::<BLOCK>().0;
+    quiet_gain_from(pcm, &block_power(blocks))
+}
+
+pub(crate) fn quiet_gain_from(pcm: &[f32], energy: &[f32]) -> Option<f32> {
     const QUIET_POWER: f32 = 0.000_251_188_64; // 10^(-36/10)
     const TARGET: f32 = 0.063_095_73; // 10^(-24/20)
     let (blocks, tail) = pcm.as_chunks::<BLOCK>();
-    let energy = block_power(blocks);
+    debug_assert_eq!(blocks.len(), energy.len());
     let power =
         (energy.iter().sum::<f32>() + tail.iter().map(|s| s * s).sum::<f32>()) / pcm.len() as f32;
     if !(0. < power && power < QUIET_POWER) {
@@ -136,25 +142,50 @@ impl Boundary {
         read: u64,
         turns: &[[u32; 2]],
     ) -> Result<usize, &'static str> {
-        let radius = self.radius;
-        let needed = remaining.min(self.limit + radius * BLOCK);
+        let needed = self.lookahead(remaining);
         if pcm.len() < needed || remaining < MIN_SAMPLES {
             return Err("At least 160 ms of mono audio at 16 kHz is required");
         }
         if !finite(&pcm[..needed]) {
             return Err("Non-finite audio samples");
         }
+        self.select(remaining, read, turns, |range| {
+            std::borrow::Cow::Owned(block_power(&pcm.as_chunks::<BLOCK>().0[range]))
+        })
+    }
+
+    pub(crate) fn lookahead(self, remaining: usize) -> usize {
+        remaining.min(self.limit + self.radius * BLOCK)
+    }
+
+    /// File recognition prepares the same 20 ms powers for both independent grids.
+    pub(crate) fn cut_from(self, remaining: usize, energy: &[f32]) -> Result<usize, &'static str> {
+        self.select(remaining, 0, &[], |range| {
+            std::borrow::Cow::Borrowed(&energy[range])
+        })
+    }
+
+    fn select<'a>(
+        self,
+        remaining: usize,
+        read: u64,
+        turns: &[[u32; 2]],
+        energy: impl FnOnce(std::ops::Range<usize>) -> std::borrow::Cow<'a, [f32]>,
+    ) -> Result<usize, &'static str> {
+        if remaining < MIN_SAMPLES {
+            return Err("At least 160 ms of mono audio at 16 kHz is required");
+        }
         if remaining <= self.limit {
             return Ok(remaining);
         }
+        let radius = self.radius;
         let start = if matches!(self.limit, FILE_WINDOW | JOINED_DRAFT) {
             10 * RATE / BLOCK
         } else {
             self.limit.min(WINDOW) / BLOCK * 63 / 100
         };
         let stop = (self.limit / BLOCK).min((remaining - 2 * RATE) / BLOCK);
-        let range = &pcm[(start - radius) * BLOCK..(stop + radius) * BLOCK];
-        let powers = block_power(range.as_chunks::<BLOCK>().0);
+        let powers = energy(start - radius..stop + radius);
         let candidates = powers
             .windows(2 * radius)
             .map(|w| w.iter().copied().map(f64::from).sum::<f64>())

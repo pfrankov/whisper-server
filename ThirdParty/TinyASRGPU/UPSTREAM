@@ -3,5 +3,6 @@ df7487e63df9a671b07ed475ed96ba054b1ee32f
 GPL-3.0-or-later
 Native inference, recording quality, CUDA and WGSL kernels, without browser or media containers.
 Local changes (2026-12-22): request-local streaming and cancellation, CPU Accelerate
-projections, timed output, server vocabulary limits, speaker grouping and enrollment.
+projections, timed output, server vocabulary limits, speaker grouping and enrollment,
+quality and fast file profiles, CUDA batching, feature extraction and event timing.
 Checkpoint and ranking table data origins are in NOTICE.md and ranking/README.md.

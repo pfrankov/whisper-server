@@ -5,7 +5,7 @@ import Vapor
 extension ASRModelReadiness {
     private enum Target {
         case live(LiveModel)
-        case tiny
+        case tiny(TinyASRDecoder.Profile)
         case gigaam
         case fluid(FluidTranscriptionService.ModelDescriptor)
         case whisper(String)
@@ -13,7 +13,7 @@ extension ASRModelReadiness {
         var id: String {
             switch self {
             case .live(let selection): return selection.id
-            case .tiny: return TinyASRService.id
+            case .tiny(let profile): return profile.modelID
             case .gigaam: return GigaAMTranscriptionService.modelID
             case .fluid(let descriptor): return descriptor.id
             case .whisper(let id): return id
@@ -55,11 +55,11 @@ extension ASRModelReadiness {
             try ASRAPICapabilities.fluid(descriptor).validateLanguage(language, model: descriptor)
             return .fluid(descriptor)
         }
-        if TinyASRService.matches(id) || id == TinyASRService.diarizationAlias || id == TinyASRService.transcriptionAlias {
+        if TinyASRService.fileProfile(id) != nil || id == TinyASRService.diarizationAlias || id == TinyASRService.transcriptionAlias {
             guard TinyASRDecoder.Language.parse(language) != nil else {
                 throw Abort(.badRequest, reason: "Unsupported TinyASR language")
             }
-            return .tiny
+            return .tiny(TinyASRService.fileProfile(id) ?? .quality)
         }
         guard options.diarize != true else {
             throw Abort(.badRequest, reason: "The selected model does not support diarization")
@@ -98,12 +98,12 @@ extension ASRModelReadiness {
                 available = selection.available
                 resident = nil
             }
-        case .tiny:
+        case .tiny(let profile):
             let language = TinyASRDecoder.Language.parse(options.language) ?? .auto
             let speakers = options.diarize == true || options.model == TinyASRService.diarizationAlias
             let verified = await TinyASRService.resources.verified(language, speakers: speakers)
             available = TinyASRService.hasBundledAssets && verified
-            backend = await TinyASRService.fileBackend
+            backend = await TinyASRService.fileBackend(for: profile)
             resident = available && backend != nil
         case .gigaam:
             available = GigaAMTranscriptionService.Installation.find() != nil

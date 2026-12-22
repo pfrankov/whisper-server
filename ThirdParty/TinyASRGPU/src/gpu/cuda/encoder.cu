@@ -8,8 +8,27 @@ struct Params {
 static_assert(sizeof(Params) == 64, "Batch layout");
 
 #define DEVICE __device__ __forceinline__
+#if ASR_FAST
+// No CUDA SDK headers are needed at runtime. GEMM uses FP16 operands and
+// FP32 accumulators. The remaining kernels convert only on load and store.
+struct __align__(2) Real {
+    unsigned short bits;
+    DEVICE operator float() const {
+        float value;
+        asm("cvt.f32.f16 %0,%1;" : "=f"(value) : "h"(bits));
+        return value;
+    }
+    DEVICE Real &operator=(float value) {
+        asm("cvt.rn.f16.f32 %0,%1;" : "=h"(bits) : "f"(value));
+        return *this;
+    }
+};
+#else
+using Real = float;
+#endif
+
 #define OP(name)                                                                                             \
-    extern "C" __global__ void asr_##name(float *a, const float *w, const Params *windows, u32 first)
+    extern "C" __global__ void asr_##name(Real *a, const Real *w, const Params *windows, u32 first)
 #define FLAT                                                                                                 \
     const Params p = windows[first + blockIdx.z];                                                            \
     const u32 i = blockIdx.x * blockDim.x + threadIdx.x;                                                     \
@@ -29,12 +48,16 @@ DEVICE float sigmoid(float v) {
     return 1.f / (1.f + expf(-v));
 }
 DEVICE float softplus(float v) {
+#if ASR_FAST
+    return fmaxf(v, 0.f) + __logf(1.f + __expf(-fabsf(v)));
+#else
     return fmaxf(v, 0.f) + log1pf(expf(-fabsf(v)));
+#endif
 }
 DEVICE float swoosh(float v, bool left) {
     return softplus(v - (left ? 4.f : 1.f)) - .08f * v - (left ? .035f : .3132617f);
 }
-DEVICE void finish(Params p, u32 i, float sum, float *a, const float *w) {
+DEVICE void finish(Params p, u32 i, float sum, Real *a, const Real *w) {
     float bias = w[p.b + i % p.cols], y = sum + bias;
     switch (p.c) {
     case 1:
@@ -160,26 +183,43 @@ OP(bypass) {
     a[p.dst + i] = x + (y - x) * w[p.a + c];
 }
 
+// The graph packs widths and weight offsets in multiples of four. Load
+// each group together, but accumulate in the original scalar order.
+DEVICE float dot4(float acc, const Real *a, const Real *b) {
+#if ASR_FAST
+    const ushort4 av = *reinterpret_cast<const ushort4 *>(a);
+    const ushort4 bv = *reinterpret_cast<const ushort4 *>(b);
+    const float4 x = make_float4(Real{av.x}, Real{av.y}, Real{av.z}, Real{av.w});
+    const float4 y = make_float4(Real{bv.x}, Real{bv.y}, Real{bv.z}, Real{bv.w});
+#else
+    const float4 x = *reinterpret_cast<const float4 *>(a);
+    const float4 y = *reinterpret_cast<const float4 *>(b);
+#endif
+    acc += x.x * y.x;
+    acc += x.y * y.y;
+    acc += x.z * y.z;
+    acc += x.w * y.w;
+    return acc;
+}
+
 OP(attention) {
     ROW;
     __shared__ float scores[ASR_MAX_TIME];
     const u32 h = t / p.src_rows, row = t % p.src_rows;
-    const float *q = a + p.x + row * p.k + h * p.d, *pq = a + p.x + row * p.k + p.b * 2 * p.d + h * 4;
+    const Real *q = a + p.x + row * p.k + h * p.d, *pq = a + p.x + row * p.k + p.b * 2 * p.d + h * 4;
     float high = -1.e30f;
     for (u32 j = lane; j < p.src_rows; j += blockDim.x) {
-        const float *k = a + p.x + j * p.k + (p.b + h) * p.d;
-        const float *rel = w + p.a + ((p.c + j - row) * p.b + h) * 4;
-        float s = 0.f, pos = 0.f;
+        const Real *k = a + p.x + j * p.k + (p.b + h) * p.d;
+        const Real *rel = w + p.a + ((p.c + j - row) * p.b + h) * 4;
+        const float pos = dot4(0.f, pq, rel);
+        float s = 0.f;
 #pragma unroll
-        for (int l = 0; l < 4; l++)
-            pos += pq[l] * rel[l];
-#pragma unroll
-        for (int l = 0; l < 32; l++)
-            s += q[l] * k[l];
+        for (int l = 0; l < 32; l += 4)
+            s = dot4(s, q + l, k + l);
         if (p.d == 48) {
 #pragma unroll
-            for (int l = 32; l < 48; l++)
-                s += q[l] * k[l];
+            for (int l = 32; l < 48; l += 4)
+                s = dot4(s, q + l, k + l);
             s *= rsqrtf(48.f);
         }
         scores[j] = s + pos;
@@ -269,7 +309,7 @@ OP(rms) {
         a[p.dst + t * p.cols + c] = a[p.x + t * p.cols + c] * gain;
 }
 
-DEVICE float blend(const Params &p, const float *a, u32 i) {
+DEVICE float blend(const Params &p, const Real *a, u32 i) {
     float x = a[p.y + i];
     return x + .25f * (a[p.x + i] - x);
 }

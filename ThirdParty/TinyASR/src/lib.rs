@@ -70,12 +70,9 @@ pub const SAMPLE_RATE: u32 = 16_000;
 /// Beam width of the full-context pass unless the host sets one ([`Options::beam`], [`Transcription::new`]); 1 is greedy.
 pub const DEFAULT_BEAM: usize = 4;
 
-/// ABI 10 adds timed file delivery with cancellation and progress. No checkpoint changes.
-/// Version 9 added Zapformer `arch=1` + 2-layer causal gated
-/// Conv1d `dec_conv2_k` decoder support on top of v8's optional `tinypar` TPAR4 paragraph / line-break formatting,
-/// plus TZF7/6/5/4/3/2/1 and Silero VAD v5/v6. C: `tinyasr_version()`.
+/// ABI 11 selects a file profile at engine creation and exposes CUDA kernel timings.
 pub fn version() -> u32 {
-    10
+    11
 }
 
 /// The languages a recognition may use, as the host allows them (codes, any case: BCP 47 tags are case-insensitive;

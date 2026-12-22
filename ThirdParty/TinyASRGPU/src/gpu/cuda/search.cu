@@ -304,13 +304,21 @@ DEVICE void joiner(const u32 *m, const Layout &p, Work &s, const float *features
     }
 }
 
-DEVICE bool valid(const float *x, u32 n) {
+DEVICE bool valid(const float *x, u32 n, u32 *empty = nullptr) {
     int flags = 0;
     for (u32 i = threadIdx.x; i < n * 512; i += 256) {
         u32 bits = __float_as_uint(x[i]) & 0x7fffffffu;
         flags |= (bits != 0) | (bits >= 0x7f800000u ? 2 : 0);
     }
-    return !__syncthreads_or(flags & 2) && __syncthreads_or(flags & 1);
+    if (__syncthreads_or(flags & 2))
+        return false;
+    if (__syncthreads_or(flags & 1))
+        return true;
+    // An all-floor mel row is finished with no tokens. Keep the zero
+    // sentinel for nonfinite projections or a genuinely incomplete search.
+    if (empty && !threadIdx.x)
+        empty[0] = 1;
+    return false;
 }
 
 extern "C" __global__ void asr_greedy(const u32 *m, const Layout *layout, const float *initial,
@@ -326,7 +334,7 @@ extern "C" __global__ void asr_greedy(const u32 *m, const Layout *layout, const 
     features += spans[2 * id];
     if (state.position >= n)
         return;
-    if (!state.position && !state.emitted && !valid(features, n))
+    if (!state.position && !state.emitted && !valid(features, n, ASR_FAST ? output : nullptr))
         return;
     for (int i = 0; i < 96; i++) {
         if (!threadIdx.x) {

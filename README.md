@@ -1,14 +1,23 @@
 # WhisperServer
 
-Transcribe speech on your own computer. Run the OpenAI-compatible API from
-the Mac menu bar or start a [server on macOS or Linux](#command-line-server-on-linux-and-macos).
-You can also transcribe files directly from the command line.
+Transcribe audio locally with an OpenAI-compatible API. Start WhisperServer from the
+Mac menu bar or run the [command-line server](#command-line-server-on-linux-and-macos) on macOS or Linux.
 
 [Download the Mac app](https://github.com/pfrankov/whisper-server/releases/latest/download/WhisperServer.zip) ·
 [Console builds](#command-line-server-on-linux-and-macos) ·
-[Watch the demo with sound](https://github.com/pfrankov/whisper-server/releases/tag/3.2.0)
+[Watch the demo with sound](https://github.com/pfrankov/whisper-server/releases/latest)
 
-<a href="https://github.com/pfrankov/whisper-server/releases/tag/3.2.0"><img src="docs/media/file-transcription.gif" width="640" height="360" alt="Choose TinyASR in the WhisperServer menu bar, run ./examples/transcribe jfk.wav in Terminal, and read the streamed transcript."></a>
+<a href="https://github.com/pfrankov/whisper-server/releases/latest"><img src="docs/media/file-transcription.gif" width="640" height="360" alt="One hour of English speech on Apple M4 Pro and RTX 4090, followed by a local transcription from the Mac menu and Terminal."></a>
+
+### One hour of English speech
+
+| Device | TinyASR Fast | TinyASR Quality · default |
+|---|---:|---:|
+| MacBook Pro · M4 Pro · Metal | 3.405 s · 1,057× · 8.88% | 14.40 s · 250× · 4.09% |
+| RTX 4090 · CUDA | 146 ms · 24,723× · 8.89% | 1.321 s · 2,725× · 4.09% |
+
+Each cell shows time, speed relative to real time and word error rate (WER).
+Both GPUs transcribed the same hour of *White Nights*. [Run the benchmark](docs/tinyasr.md#measure-your-recording) · [English and Russian results](docs/tinyasr-runs.csv)
 
 ### Try it in Terminal
 
@@ -21,15 +30,15 @@ You can also transcribe files directly from the command line.
 
 The [example client](examples/transcribe) uses `curl` and `jq` to send the file to
 `localhost:12017`. The server uses your selected model. The client prints each piece of text as it arrives.
-The demo slows the stream to match the recording so you can read along.
+The demo highlights words during playback of this 11-second sample.
 
 For your own file, replace `jfk.wav` with its path. To save just the text, use
 `./examples/transcribe "My recording.m4a" > transcript.txt`.
 
 ## Command-line server on Linux and macOS
 
-Download the [macOS arm64](https://github.com/pfrankov/whisper-server/releases/download/3.2.0/whisper-server-macos-arm64.tar.gz)
-or [Ubuntu 26.04 x86-64](https://github.com/pfrankov/whisper-server/releases/download/3.2.0/whisper-server-linux-x86_64.tar.gz)
+Download the [macOS arm64](https://github.com/pfrankov/whisper-server/releases/latest/download/whisper-server-macos-arm64.tar.gz)
+or [Ubuntu 26.04 x86-64](https://github.com/pfrankov/whisper-server/releases/latest/download/whisper-server-linux-x86_64.tar.gz)
 archive. Follow the [installation guide](docs/cli-install.md) for runtime requirements.
 After extracting the archive, try `./whisper-server transcribe jfk.wav --offline --language en`
 or `./whisper-server serve` in its directory.
@@ -58,7 +67,10 @@ The console runs TinyASR, three Whisper variants and Parakeet TDT v2/v3.
 Both commands [select acceleration automatically](docs/portability.md#automatic-gpu-selection)
 for supported engines. TinyASR automatically uses Metal or Vulkan for long files on compatible GPUs.
 The Linux archive also supports [TinyASR on NVIDIA CUDA](docs/tinyasr.md#choose-a-file-backend)
-with `--tinyasr-backend cuda`. The console accepts
+with `--tinyasr-backend cuda`. For the fastest file transcription, use `--model tinyasr-fast`.
+[Measure both modes on your hardware](docs/tinyasr.md#measure-your-recording).
+
+The console accepts
 WAV, MP3, M4A, AAC, FLAC, OGG and WebM files. TinyASR handles both live protocols.
 Optional local components add
 [three Nemotron models and both Cohere Transcribe 2 models](docs/portability.md#optional-speech-models),
@@ -144,7 +156,8 @@ already running, the next request returns HTTP 429 rather than queuing an upload
 | `nemotron-labs-unified-asr-0.6b` | 25 European languages | Batch and incremental Core ML transcription (including Russian) |
 | `cohere-transcribe-2.0-nano` | 14 languages; no Russian | Compact on-device batch and live transcription (~0.51 GB) |
 | `cohere-transcribe-2.0` | 14 languages; no Russian | Full-precision on-device batch transcription (~4.0 GB) |
-| `tinyasr-en-ru-uk` | [94 language and script codes](ThirdParty/TinyASRGPU/checkpoint.json) | Automatic quality pass, long-file GPU batches, dictionary and speaker labels |
+| `tinyasr` | [94 language and script codes](ThirdParty/TinyASRGPU/checkpoint.json) | Automatic review, vocabulary and speaker labels |
+| `tinyasr-fast` | Same packs as TinyASR | Single-pass transcription of recorded files |
 | `tiny-q5_1` | Multilingual | Fast Whisper transcription |
 | `large-v3-turbo-q5_0` | Multilingual | Balanced Whisper quality and speed |
 | `medium-q5_0` | Multilingual | Higher-quality Whisper transcription |
@@ -158,20 +171,9 @@ An optional local [GigaAM v4 RNN-T setup](docs/gigaam.md) adds Russian/English O
 
 #### TinyASR files and speaker labels
 
-TinyASR reviews uncertain words around quiet cuts. It learns names and phrases
-from the current recording. Each request starts with a fresh dictionary.
-
-| One-hour recording | Word error rate | M4 Pro · Metal | RTX 4090 · CUDA |
-|---|---:|---:|---:|
-| Russian · *An Ordinary Story* | **4.18%** | 15.62 s | 2.71 s |
-| English · *White Nights* | **4.09%** | 14.80 s | 2.48 s |
-
-Times are median local HTTP round trips to a warmed server using the same WAVs.
-The Mac ran the macOS console. The PC ran the Linux console in WSL2.
-[Quality and HTTP timings](docs/tinyasr-quality.md) · [Native CUDA and Vulkan benchmarks](docs/tinyasr-4090.md)
-
-Use `model=tinyasr` to override another default. An additional language downloads
-only its verified pack. Use `prompt` or `keywords[]` for names and technical terms.
+Use `model=tinyasr` for quality. It reviews uncertain words near cuts and learns names
+from the current recording. `model=tinyasr-fast` returns the first pass. Both use
+the same weights and accept `prompt` or `keywords[]` for names and technical terms.
 
 ```sh
 curl -fsS http://localhost:12017/v1/audio/transcriptions \

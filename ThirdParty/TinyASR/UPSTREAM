@@ -1,10 +1,10 @@
 https://github.com/dkaraush/tinyasr
 fe093cb214523821999dc66caca0a5ba0d87c07e
 GPL-3.0-or-later
-Vendored CPU runtime and C headers (WhisperServer ABI 10). Model files are verified and staged separately.
+Vendored CPU runtime and C headers (WhisperServer ABI 11). Model files are verified and staged separately.
 The module map, workspace configuration and src/ffi/{batch,speakers}.rs are local.
 WhisperServer reuses the language-independent frontend for multilingual inference, caches
 unchanged frames during live recognition and shares projected native features with the
 ranked decoder. The streaming and file recognizers both support Zipformer and Zapformer.
 The local tinylid_bundled entry point uses the build-time verified language detector.
-File delivery, progress and cancellation use the local ABI 10 extensions.
+File profiles, borrowed UTF-8 rows, CUDA timing, progress and cancellation use the local ABI 11 extensions.

@@ -43,6 +43,15 @@ impl Recognizer {
     /// "auto" is the only mode allowed to switch backends. Explicit requests
     /// must fail visibly if that device is missing, including in benchmarks.
     pub async fn load(bytes: &[u8], language: &str, backend: &str) -> Result<Self, String> {
+        Self::load_file(bytes, language, backend, false).await
+    }
+
+    async fn load_file(
+        bytes: &[u8],
+        language: &str,
+        backend: &str,
+        _compact: bool,
+    ) -> Result<Self, String> {
         let cuda = backend == "cuda";
         #[cfg(not(all(feature = "gpu", any(target_os = "windows", target_os = "linux"))))]
         if cuda {
@@ -61,7 +70,11 @@ impl Recognizer {
         Ok(Self {
             #[cfg(all(feature = "gpu", any(target_os = "windows", target_os = "linux")))]
             cuda: if cuda {
-                Some(gpu::cuda::Cuda::new(&encoder.weights, &encoder.template)?)
+                Some(gpu::cuda::Cuda::new(
+                    &encoder.weights,
+                    &encoder.template,
+                    _compact,
+                )?)
             } else {
                 None
             },

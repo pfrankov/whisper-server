@@ -39,6 +39,11 @@ impl Casing {
             .into_owned()
     }
     pub(crate) fn key(self, s: &str) -> String {
+        if s.chars()
+            .all(|c| matches!(c, 'a'..='z' | 'а'..='я' | 'ё' | 'і' | 'ї' | 'є' | 'ґ'))
+        {
+            return s.to_owned();
+        }
         let text = self.lower(&s.nfkc().collect::<String>());
         if text.contains('ς') {
             text.replace('ς', "σ")

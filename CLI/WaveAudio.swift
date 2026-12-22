@@ -72,6 +72,29 @@ enum WaveAudio {
         }
 
         let target = Int(AudioFileLimits.targetRate)
+        // The mono 16 kHz path only needs exact signed scaling. Read unaligned
+        // little-endian samples in vectors and fill the final PCM buffer once.
+        #if _endian(little)
+        if rate == target && channels == 1 {
+            return try [Float](unsafeUninitializedCapacity: frames) { output, count in
+                let target = UnsafeMutableRawBufferPointer(output)
+                var i = 0
+                while i + 8 <= frames {
+                    if i % 4_096 == 0 { try Task.checkCancellation() }
+                    let samples = bytes.loadUnaligned(fromByteOffset: audio.lowerBound + i * 2, as: SIMD8<Int16>.self)
+                    let scaled = SIMD8<Float>(samples) * (1.0 / 32_768.0)
+                    target.storeBytes(of: scaled, toByteOffset: i * MemoryLayout<Float>.stride, as: SIMD8<Float>.self)
+                    i += 8
+                }
+                while i < frames {
+                    output[i] = mono(i)
+                    i += 1
+                }
+                count = frames
+            }
+        }
+        #endif
+
         var output: [Float] = []
         output.reserveCapacity(limit)
         if rate == target {

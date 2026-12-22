@@ -8,7 +8,9 @@ extension TinyASRService {
         return .init(directory: base.appendingPathComponent("TinyASRModels"), offline: OfflineQA.configuration != nil)
     }
     static func bundledDecoder() async throws -> TinyASRDecoder { try await store.decoder() }
-    static var fileBackend: String? { get async { await store.backend } }
+    static func fileBackend(for profile: TinyASRDecoder.Profile) async -> String? {
+        await store.backend(for: profile)
+    }
 
     /// Bring the bundled model into memory without delaying server startup.
     static func prepare() async throws {
@@ -47,7 +49,9 @@ extension TinyASRService {
         private var loaded: TinyASRDecoder?
         private var loading: Task<TinyASRDecoder, Error>?
         var isResident: Bool { loaded != nil }
-        var backend: String? { loaded?.backend }
+        func backend(for profile: TinyASRDecoder.Profile) -> String? {
+            loaded?.residentBackend(for: profile)
+        }
 
         func decoder() async throws -> TinyASRDecoder {
             try Task.checkCancellation()

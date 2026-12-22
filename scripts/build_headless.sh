@@ -53,6 +53,7 @@ if [[ -n "${1:-}" ]]; then
         --lib --features c-api --locked --offline -j 4
     swift test "${flags[@]}"
     python3 scripts/test_runtime_setup.py
+    python3 scripts/test_tinyasr_benchmark.py
     if [[ "$1" == --package ]]; then
         python3 scripts/package_headless.py
     else
