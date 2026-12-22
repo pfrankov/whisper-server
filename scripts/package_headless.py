@@ -54,8 +54,8 @@ def package():
             run("codesign", "--verify", "--strict", binary)
         rust = Path(run("rustc", "--print", "sysroot"))
         install_notices(root, components, staging / "Open Source Notices", rust)
-        for path in ("docs/tinyasr.md", "docs/tinyasr-4090.md", "docs/tinyasr-4090.csv",
-                     "docs/tinyasr-quality.md", "docs/tinyasr-quality.csv",
+        for path in ("examples/transcribe", "docs/tinyasr.md", "docs/tinyasr-4090.md", "docs/tinyasr-4090.csv",
+                     "docs/tinyasr-quality.md", "docs/tinyasr-quality.csv", "docs/tinyasr-http.csv",
                      "docs/model-storage.md", "docs/portability.md", "docs/distribution-licensing.md", "docs/gigaam.md",
                      "docs/openai-realtime-transcription.md", "scripts/setup_runtime.py",
                      "scripts/speaker_turns.py", "scripts/recognition_worker.py",

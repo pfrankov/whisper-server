@@ -59,10 +59,9 @@ Robyn Speer's wordfreq 3.1.1. See [credits](../ThirdParty/TinyASRGPU/ranking/REA
 [reproduction script](../ThirdParty/TinyASRGPU/ranking/build.py). The source ZIP includes the exact
 data, Cargo.lock and all corresponding Rust crate sources. The binary packages ship the dependency notices, including those for ICU4X case mapping and word segmentation.
 
-The demo uses an excerpt from [First Night on LibriVox](https://librivox.org/white-nights-other-stories-by-fyodor-dostoyevsky/),
-read by Jennifer Anne Shivel from Constance Garnett’s English translation of Fyodor Dostoevsky’s
-*White Nights*. The [recording credits and exact cuts](https://github.com/pfrankov/tinyasr-gpu/blob/df7487e63df9a671b07ed475ed96ba054b1ee32f/NOTICE.md)
-also cover the second reader, Bill Boerst, and the Russian benchmark recordings.
+The [Terminal example](../examples/transcribe) and release demo use [jfk.wav](../jfk.wav),
+the same sample as the local API tests. The movie replays the returned words
+in time with the recording.
 
 Optional language and speaker checkpoints are downloaded on demand. The [speaker model notices](../ThirdParty/TinyASRGPU/NOTICE.md)
 identify the pyannote segmentation and TitaNet embedding sources. The OpenAI Whisper Turbo GGML file

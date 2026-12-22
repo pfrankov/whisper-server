@@ -1,23 +1,30 @@
 # WhisperServer
 
-Transcribe audio locally through an OpenAI-compatible API. Run WhisperServer in the
-Mac menu bar, start a [headless server](#command-line-server-on-linux-and-macos) on macOS or Linux,
-or transcribe files directly from the command line.
+Transcribe speech on your own computer. Run the OpenAI-compatible API from
+the Mac menu bar or start a [server on macOS or Linux](#command-line-server-on-linux-and-macos).
+You can also transcribe files directly from the command line.
 
-[Download the Mac app](https://github.com/pfrankov/whisper-server/releases/download/3.2.0/WhisperServer.zip) ·
+[Download the Mac app](https://github.com/pfrankov/whisper-server/releases/latest/download/WhisperServer.zip) ·
 [Console builds](#command-line-server-on-linux-and-macos) ·
-[Watch the 24-second demo with audio](https://github.com/pfrankov/whisper-server/releases/tag/3.2.0)
+[Watch the demo with sound](https://github.com/pfrankov/whisper-server/releases/tag/3.2.0)
 
-<a href="https://github.com/pfrankov/whisper-server/releases/tag/3.2.0"><img src="docs/media/file-transcription.gif" width="640" height="272" alt="Switch from Parakeet to TinyASR in the Mac menu bar, send White Nights to localhost and compare the same sentence in WhisperServer 3.1.1 and 3.2.0."></a>
+<a href="https://github.com/pfrankov/whisper-server/releases/tag/3.2.0"><img src="docs/media/file-transcription.gif" width="640" height="360" alt="Choose TinyASR in the WhisperServer menu bar, run ./examples/transcribe jfk.wav in Terminal, and read the streamed transcript."></a>
 
-On macOS, open the waveform menu and choose **Select Model → TinyASR**.
-The menu shows the active model and file progress. English, Russian and Ukrainian
-are included. With TinyASR selected, a request can omit the model name.
+### Try it in Terminal
+
+1. Open WhisperServer on your Mac. Click the waveform in the menu bar and choose **Select Model → TinyASR**. English, Russian and Ukrainian are included.
+2. [Download and unzip the repository](https://github.com/pfrankov/whisper-server/archive/refs/heads/main.zip). Open Terminal in the folder containing `jfk.wav` and run the sample command.
 
 ```sh
-curl -fsS localhost:12017/v1/audio/transcriptions \
-  -F file=@recording.wav -F language=en -F response_format=text
+./examples/transcribe jfk.wav
 ```
+
+The [example client](examples/transcribe) uses `curl` and `jq` to send the file to
+`localhost:12017`. The server uses your selected model. The client prints each piece of text as it arrives.
+The demo slows the stream to match the recording so you can read along.
+
+For your own file, replace `jfk.wav` with its path. To save just the text, use
+`./examples/transcribe "My recording.m4a" > transcript.txt`.
 
 ## Command-line server on Linux and macOS
 
@@ -73,8 +80,6 @@ See [headless setup and deployment](docs/portability.md) for network access, mod
 ## macOS app requirements
 - macOS 27.0 or newer
 - Apple Silicon (ARM64) only
-
-For older macOS versions, see [WhisperServer 2.13.0](https://github.com/pfrankov/whisper-server/releases/tag/2.13.0).
 
 ## Recommended by
 | Project | Platform | Key features |
@@ -153,19 +158,17 @@ An optional local [GigaAM v4 RNN-T setup](docs/gigaam.md) adds Russian/English O
 
 #### TinyASR files and speaker labels
 
-TinyASR in **3.2.0** checks uncertain words at audio boundaries and uses repeated
-names and earlier phrases from the same recording. On the two one-hour demos,
-it matched the text from the native TinyASR GPU quality run. The accuracy gain
-costs about six more seconds per hour on the tested M4 Pro.
+TinyASR reviews uncertain words around quiet cuts. It learns names and phrases
+from the current recording. Each request starts with a fresh dictionary.
 
-| One-hour recording | Word error rate, 3.1.1 → 3.2.0 | M4 Pro CLI, 3.1.1 → 3.2.0 | RTX 4090 CUDA, 3.2.0 |
+| One-hour recording | Word error rate | M4 Pro · Metal | RTX 4090 · CUDA |
 |---|---:|---:|---:|
-| Russian · *An Ordinary Story* | 4.39% → **4.18%** | 9.19 → 15.64 s | 2.15 s |
-| English · *White Nights* | 4.40% → **4.09%** | 8.71 → 14.83 s | 1.94 s |
+| Russian · *An Ordinary Story* | **4.18%** | 15.62 s | 2.71 s |
+| English · *White Nights* | **4.09%** | 14.80 s | 2.48 s |
 
-The Mac figures include starting the CLI. The RTX 4090 figures time a warmed
-Windows engine. See [quality, independent recordings and timing](docs/tinyasr-quality.md)
-and the [matched CUDA and Vulkan runs](docs/tinyasr-4090.md).
+Times are median local HTTP round trips to a warmed server using the same WAVs.
+The Mac ran the macOS console. The PC ran the Linux console in WSL2.
+[Quality and HTTP timings](docs/tinyasr-quality.md) · [Native CUDA and Vulkan benchmarks](docs/tinyasr-4090.md)
 
 Use `model=tinyasr` to override another default. An additional language downloads
 only its verified pack. Use `prompt` or `keywords[]` for names and technical terms.
@@ -180,7 +183,7 @@ The first speaker request downloads 29.8 MB of verified weights. All analysis ru
 
 #### Whisper Large v3 Turbo update
 
-Since 3.1.1, WhisperServer uses the [original OpenAI large-v3-turbo weights in Q5_0](https://huggingface.co/ggerganov/whisper.cpp/blob/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-large-v3-turbo-q5_0.bin). The desktop app and `serve` update a previously downloaded stock file in the background. `transcribe` checks it when you request Turbo. Allow one online run and about 574 MB of temporary disk space. The existing Core ML encoder, model selection and user imports stay in place. [Update checks and offline use](docs/model-storage.md#upgrading-whisper-large-v3-turbo).
+WhisperServer uses the [original OpenAI large-v3-turbo weights in Q5_0](https://huggingface.co/ggerganov/whisper.cpp/blob/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-large-v3-turbo-q5_0.bin). The desktop app and `serve` update a previously downloaded stock file in the background. `transcribe` checks it when you request Turbo. Allow one online run and about 574 MB of temporary disk space. The existing Core ML encoder, model selection and user imports stay in place. [Update checks and offline use](docs/model-storage.md#upgrading-whisper-large-v3-turbo).
 
 Both [Cohere Transcribe 2 models](https://github.com/FluidInference/FluidAudio/releases/tag/v0.18.6)
 are optional and download on first selection or request, then run locally. Send a file up to 10
@@ -244,16 +247,13 @@ text, rather than reporting progress during recognition.
 
 Prefer `response_format=diarized_json` for diarization. Its non-streamed result
 contains `task`, `duration`, `text`, and `segments`; its streamed result uses
-named segment objects inside the SSE data. The older `diarize=true` option still
-works with JSON and retains `speaker_segments` in the ordinary JSON response.
+named segment objects inside the SSE data. The `diarize=true` option works with JSON and retains `speaker_segments` in the ordinary JSON response.
 If a requested speaker pass cannot supply labels, WhisperServer can add the
 extension field `speaker_segments_status` without discarding the transcript.
 
-**Migration from previous WhisperServer file streaming:**
+**Reading a file stream**
 
-- Replace hand-written parsing of raw chunks, `data: {"text":...}` fragments,
-  and `event: end` with the events above. The experimental `event_format=v2`
-  option from a draft is not part of this API.
+- Parse each SSE data frame as JSON. Append each `delta` once. Use the complete text from `transcript.text.done` if the selected engine sends only a final event.
 - Choose `json`, `text`, or, where supported, `diarized_json` for streamed
   requests. SRT, VTT, and verbose segment JSON are non-streamed exports.
 - Unsupported options return HTTP errors instead of being silently ignored.
@@ -261,8 +261,7 @@ extension field `speaker_segments_status` without discarding the transcript.
 - TinyASR accepts known-speaker references, language lists, keywords and word timestamps.
   Nonzero temperature, token log probabilities and cloud usage metadata are unavailable.
   `verbose_json` exposes local segment metadata, not every Whisper-1 field.
-  Actual request support is in the model catalog; not all models support every
-  language, diarization, format, or live input.
+  Check the model catalog for supported languages, diarization, formats and live input.
 - The released binary WebSocket protocol keeps its wire format. The separate
   [OpenAI Realtime transcription subset](docs/openai-realtime-transcription.md)
   documents supported events and differences; it is not the full Realtime API.

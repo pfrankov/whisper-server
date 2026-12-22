@@ -159,21 +159,6 @@ python3 scripts/test_tinyasr_packs.py .build/headless/whisper-server \
 
 The check verifies all compressed and uncompressed weights. It sends a short public WAV through the file API and microphone WebSocket for every code, one pack at a time. The shared sample tests compatibility. Accuracy measurements require separate native-language recordings with transcripts.
 
-## Measurements on Apple M4 Pro
+## Measurements
 
-For current results, see [3.2.0 measured against 3.1.1](tinyasr-quality.md).
-
-### Historical 3.1.0 and 3.1.1 measurements
-
-This comparison uses the released macOS 3.1.0 console and a local release build of 3.1.1 on the same Mac. Each server received the same 16 kHz mono PCM16 WAVs with `model=tinyasr` and `language=ru`. The tests used no prompts, manual corrections, known voices or speaker labels. The timer covers the local HTTP request and response, including the upload, decoding and JSON output. It excludes server startup and network downloads. Each server received one short warm-up request.
-
-| Input | 3.1.0 elapsed | 3.1.1 elapsed | 3.1.0 WER | 3.1.1 WER |
-| --- | ---: | ---: | ---: | ---: |
-| [One-hour Russian audiobook](https://github.com/pfrankov/tinyasr-gpu/blob/9c158aea2d05578759689df38759480dd133b232/NOTICE.md#one-hour-recordings) | 40.19 s | **9.19 s** | 4.62% | **4.39%** |
-| [FLEURS ru_ru/test](https://huggingface.co/datasets/google/fleurs), 775 separate requests | 73.46 s | 73.83 s | 5.91% | **5.69%** |
-
-The hour is the median of three runs per version. The 3.1.0 CPU runs took 40.175, 40.186 and 40.230 seconds. The 3.1.1 Metal runs took 9.385, 9.188 and 9.168 seconds. That is a **4.37× speedup** and about 392× real time. The three transcripts were identical within each version. The file contained 7,603 reference words. Errors fell from 351 to 334.
-
-Short recordings use the CPU. The table shows the total request time on one pass through each clip. Errors fell from 893 to 859 over 15,105 reference words. The new build made fewer errors on 63 clips, more on 37 and the same number on 675. The 0.5% time difference is too small to support a short-clip speed claim.
-
-[Per-input hashes, timings and errors](https://github.com/pfrankov/whisper-server/blob/3.1.1/docs/tinyasr-ru.csv) use the same [scoring rules](https://github.com/pfrankov/tinyasr-gpu/blob/9c158aea2d05578759689df38759480dd133b232/native/tinyasr_cuda/score.py) for both versions. Each whole audiobook is scored once. For FLEURS, sum the edits per clip and divide by the total reference words. Punctuation and case are ignored, Russian ё and е compare equal, and digits stay distinct from spelled numbers. These recordings contain read speech. Meeting quality and hardware speed can differ.
+[File quality and local HTTP timings](tinyasr-quality.md) · [Native CUDA and Vulkan on one RTX 4090](tinyasr-4090.md)
