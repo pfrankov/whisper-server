@@ -53,6 +53,7 @@ impl Default for VadState {
 }
 
 impl Vad {
+    #[cold]
     pub fn from_onnx(b: &[u8]) -> Result<Vad, &'static str> {
         let g = Graph::parse(b)?;
         // weights of the 16 kHz branch: v6 prefixes them with "16k/", v5 with "If_0_then_branch__Inline_0__"
@@ -74,8 +75,8 @@ impl Vad {
         let basis = wn("stft.forward_basis_buffer", 258 * 256)?;
         let mut convs = Vec::new();
         for (i, (cin, cout, stride)) in [(129, 128, 1), (128, 64, 2), (64, 64, 2), (64, 128, 1)].into_iter().enumerate() {
-            let wt = wn(&alloc::format!("encoder.{i}.reparam_conv.weight"), cout * cin * 3)?;
-            convs.push(Conv { w: Packed::from_rows(&wt, cout, cin * 3), b: wn(&alloc::format!("encoder.{i}.reparam_conv.bias"), cout)?, stride });
+            let wt = wn(&crate::compat::cat_idx("encoder.", i, ".reparam_conv.weight"), cout * cin * 3)?;
+            convs.push(Conv { w: Packed::from_rows(&wt, cout, cin * 3), b: wn(&crate::compat::cat_idx("encoder.", i, ".reparam_conv.bias"), cout)?, stride });
         }
         let (bi, bh) = (wn("decoder.rnn.bias_ih", 4 * H)?, wn("decoder.rnn.bias_hh", 4 * H)?);
         Ok(Vad {

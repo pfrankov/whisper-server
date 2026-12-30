@@ -1,4 +1,8 @@
+/* Modified for WhisperServer ABI 11. See UPSTREAM. */
 /* tinyasr: on-device speech recognition (streaming with pause / end-of-turn detection, or a whole file).
+ *
+ * WhisperServer supports multilingual sessions and native batch recognition.
+ *
  * Audio: mono float, 16 kHz, [-1, 1]. Not thread-safe per object; models can serve several sessions (each call runs
  * on the caller's thread, or on more: see tinyasr_set_threads).
  * Returned strings are UTF-8 JSON owned by the object, valid until its next call.
@@ -17,21 +21,25 @@ typedef struct tinyasr_models tinyasr_models;
 typedef struct tinyasr_session tinyasr_session;
 typedef struct tinyasr_file tinyasr_file;
 
-/* ABI 11. Rebuild the native library and host together. */
+/* Private WhisperServer ABI 11. Rebuild library and host together. */
 uint32_t tinyasr_version(void);
 
 /* Model files from memory (copied): the recognizer (.tzf, int4, uncompressed; with its end-of-turn head, else a
  * sentence ends after 1.6 s of silence) and silero_vad.onnx (v5 or v6). NULL on failure, with the reason in err. */
 tinyasr_models *tinyasr_load(const uint8_t *asr, size_t asr_len, const uint8_t *vad, size_t vad_len, char *err,
                              size_t err_len);
+/* Same as tinyasr_load, reading directly from disk paths (std builds): streams the .tzf one tensor at a time so the
+ * raw file buffer is never held in RAM alongside the packed model. */
+tinyasr_models *tinyasr_load_file(const char *asr_path, const char *vad_path, char *err, size_t err_len);
 /* Optional paragraph / line-break model (.tpar, uncompressed, copied). Call after tinyasr_load while no session or
  * file is running; NULL disables paragraphing. When loaded, both live sessions and file transcriptions insert "\n" or
  * "\n\n" words (with join=true) at line and paragraph boundaries. Returns 1 on success, 0 on failure (reason in err). */
 int tinyasr_set_para(tinyasr_models *m, const uint8_t *para, size_t para_len, char *err, size_t err_len);
+int tinyasr_set_para_file(tinyasr_models *m, const char *para_path, char *err, size_t err_len);
 void tinyasr_free(tinyasr_models *m);
 uint32_t tinyasr_chunk_ms(const tinyasr_models *m); /* 0 for NULL */
-/* The model's languages: codes its file names ("en", "uz_cyrillic", ...), in its order; the library knows none of its
- * own. Strings valid while the models are loaded; 0 / NULL for NULL or i out of range. */
+/* The model's languages: codes its file names ("en", "uz-Cyrl", ...), in its order; the library knows none of its
+ * own. A recognition takes ONE of them: don't join them into a list for tinyasr (that list is for tinylid_detect). Strings valid while the models are loaded; 0 / NULL for NULL or i out of range. */
 uint32_t tinyasr_lang_count(const tinyasr_models *m);
 const char *tinyasr_lang(const tinyasr_models *m, uint32_t i);
 
@@ -103,33 +111,33 @@ typedef void (*tinyasr_parallel_for)(void *user, size_t n, tinyasr_task task, vo
 void tinyasr_set_threads(tinyasr_models *m, uint32_t threads);
 void tinyasr_set_parallel_for(tinyasr_models *m, tinyasr_parallel_for parallel_for, void *user, uint32_t threads);
 
-/* Live audio. langs: the codes of the languages to recognize in, comma-separated ("en", "en,ru"; NULL or "": all of
- * the model's; codes the model lacks are ignored), e.g. from a language ID the host runs. One fixes the language; with several every full-context pass runs in each of them and
- * the surest wins (that many times the cost). Starts from start_lang (may be NULL: the first).
+/* Live recognition uses a comma-separated language set. Unknown entries are
+ * ignored. An empty selection uses all languages in this model. The initial
+ * code sets the first streaming pass and may be NULL. A single code is fixed.
  * clock: monotonic seconds, or NULL. beam: beam width of the full-context passes (0: the default, 4; 1: greedy,
  * fastest; streaming text is always greedy). push / finish return a JSON array of events:
  *   {"type":"commit","words":[{"text":"Hello,","start":0.52,"end":0.9}, ...]}   final words, appended
  *   {"type":"replace","words":[...]}   at finish when tinypar is set: replaces all committed words of the session with full-context paragraphs
  *   {"type":"partial","open":[...],"tail":[...]}   words not final yet (replace the previous partial); in a pause the
  *                                                  end-of-turn head says the speaker goes on after, the last ends "..."
- *   {"type":"language","lang":"uk"}      several languages: the recognizer switched to this one
+ *   {"type":"language","lang":"ru"}   new language selected for the open utterance
  *   {"type":"eou","at":3.1,"p":0.93}   the end-of-turn head at a pause (> 0.5: the sentence ends); also at finish when
  *                                      the last sentence is open: <= 0.5, its last word ends "..." (cut off mid-thought)
  */
 /* NULL if m is NULL. */
-tinyasr_session *tinyasr_session_new(const tinyasr_models *m, const char *langs, const char *start_lang,
+tinyasr_session *tinyasr_session_new(const tinyasr_models *m, const char *langs, const char *initial,
                                      double (*clock)(void), uint32_t beam, int low_cpu);
 const char *tinyasr_session_push(tinyasr_session *s, const float *pcm, size_t n);
 const char *tinyasr_session_finish(tinyasr_session *s);
-const char *tinyasr_session_lang(const tinyasr_session *s); /* the current language's code (valid while the models are loaded) */
+const char *tinyasr_session_lang(const tinyasr_session *s); /* the model's code for the session's language (valid while the models are loaded) */
 void tinyasr_session_free(tinyasr_session *s);
 
-/* A recorded file (copied; langs and beam as for sessions): only the full-context pass, piece by piece. next returns the next piece's final
- * words as a JSON array of {"text","start","end"} (seconds), or NULL at the end. NULL if m is NULL. */
+/* Copies the entire input. Language selection and beam follow the live API.
+ * Each call to next yields one JSON array of final words, or NULL at EOF. */
 tinyasr_file *tinyasr_file_new(const tinyasr_models *m, const float *pcm, size_t n, const char *langs, uint32_t beam);
 const char *tinyasr_file_lang(const tinyasr_file *f);
 const char *tinyasr_file_next(tinyasr_file *f);
-float tinyasr_file_progress(const tinyasr_file *f); /* 0..1; -1 for NULL */
+float tinyasr_file_progress(const tinyasr_file *f); /* 0..1, -1 for NULL */
 void tinyasr_file_free(tinyasr_file *f);
 
 /* WhisperServer file extensions. Each engine is used serially. begin starts a private

@@ -216,6 +216,7 @@ mod imp {
     pub struct Pool {
         threads: usize,
         sh: Arc<Shared>,
+        started: AtomicBool,
         workers: Mutex<Vec<std::thread::JoinHandle<()>>>,
         busy: Mutex<()>,
     }
@@ -227,6 +228,9 @@ mod imp {
         // copies of `State::epoch` and `State::active` to spin on (the lock decides)
         epoch: AtomicU64,
         active: AtomicUsize,
+        sleeping: AtomicUsize,
+        done_waiting: AtomicBool,
+        panicked: AtomicBool,
         // when the current job was handed out (ns since t0), and the mean time a sleeping worker took to start on one
         t0: std::time::Instant,
         posted: AtomicU64,
@@ -266,11 +270,15 @@ mod imp {
                     done: Condvar::new(),
                     epoch: AtomicU64::new(0),
                     active: AtomicUsize::new(0),
+                    sleeping: AtomicUsize::new(0),
+                    done_waiting: AtomicBool::new(false),
+                    panicked: AtomicBool::new(false),
                     t0: std::time::Instant::now(),
                     posted: AtomicU64::new(0),
                     wake_ns: AtomicU64::new(WAKE0),
                     timed: AtomicBool::new(cfg!(target_arch = "x86_64")),
                 }),
+                started: AtomicBool::new(false),
                 workers: Mutex::new(Vec::new()),
                 busy: Mutex::new(()),
             }
@@ -287,21 +295,27 @@ mod imp {
                 (0..n).for_each(f);
                 return;
             };
-            self.start();
+            if !self.started.load(Ordering::Acquire) {
+                self.start();
+            }
             let next = AtomicUsize::new(0);
             // SAFETY: only the lifetime is erased. Workers use `f` and `next` only between taking the job (under the
             // lock, `active += 1`) and reporting back (`active -= 1`); `Finish` (below; it also runs when unwinding)
             // withdraws the job and waits for `active == 0` before this frame - and `f`, `next` - can go.
             let f: &'static (dyn Fn(usize) + Sync) = unsafe { core::mem::transmute(f) };
-            {
+            let need_wake = {
                 let mut st = self.lock();
                 st.job = Some(Job { f, next: &next, n });
                 self.sh.posted.store(self.sh.t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
                 st.epoch += 1;
                 st.panicked = false;
+                self.sh.panicked.store(false, Ordering::Relaxed);
                 self.sh.epoch.store(st.epoch, Ordering::Release);
+                self.sh.sleeping.load(Ordering::Acquire) > 0
+            };
+            if need_wake {
+                self.sh.wake.notify_all();
             }
-            self.sh.wake.notify_all();
             struct Finish<'a>(&'a Pool);
             impl Drop for Finish<'_> {
                 fn drop(&mut self) {
@@ -313,8 +327,12 @@ mod imp {
                         spin_for(sh.wake_ns.load(Ordering::Relaxed), sh.timed.load(Ordering::Relaxed), || sh.active.load(Ordering::Acquire) == 0);
                         st = self.0.lock();
                     }
-                    while st.active > 0 {
-                        st = self.0.sh.done.wait(st).unwrap_or_else(|e| e.into_inner());
+                    if st.active > 0 {
+                        self.0.sh.done_waiting.store(true, Ordering::Release);
+                        while st.active > 0 {
+                            st = self.0.sh.done.wait(st).unwrap_or_else(|e| e.into_inner());
+                        }
+                        self.0.sh.done_waiting.store(false, Ordering::Release);
                     }
                 }
             }
@@ -327,7 +345,7 @@ mod imp {
                 f(i);
             }
             drop(fin);
-            if self.lock().panicked {
+            if self.sh.panicked.load(Ordering::Acquire) {
                 panic!("tinyasr: a parallel task panicked");
             }
         }
@@ -346,6 +364,7 @@ mod imp {
                     Err(_) => break, // fewer threads: the work still all gets done
                 }
             }
+            self.started.store(true, Ordering::Release);
         }
     }
 
@@ -373,7 +392,9 @@ mod imp {
                         }
                         break j;
                     }
+                    sh.sleeping.fetch_add(1, Ordering::Release);
                     st = sh.wake.wait(st).unwrap_or_else(|e| e.into_inner());
+                    sh.sleeping.fetch_sub(1, Ordering::Release);
                     slept = true;
                 }
             };
@@ -388,11 +409,14 @@ mod imp {
                     f(i);
                 }
             }));
+            if r.is_err() {
+                sh.panicked.store(true, Ordering::Release);
+            }
             let mut st = sh.st.lock().unwrap_or_else(|e| e.into_inner());
             st.panicked |= r.is_err();
             st.active -= 1;
             sh.active.store(st.active, Ordering::Release);
-            if st.active == 0 {
+            if st.active == 0 && sh.done_waiting.load(Ordering::Acquire) {
                 sh.done.notify_all();
             }
         }

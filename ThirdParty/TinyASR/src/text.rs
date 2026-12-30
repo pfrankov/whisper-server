@@ -1,3 +1,4 @@
+// Modified for WhisperServer ABI 11. See UPSTREAM.
 //! Words out of tokens, and the demo's text touches: sentence ends, capitals, paired quotes.
 
 #[cfg(not(feature = "std"))]
@@ -280,9 +281,9 @@ pub fn balance_quotes(ws: Vec<W>) -> Vec<W> {
         .into_iter()
         .map(|mut w| {
             let n = edge(&w.w, true);
-            w.w = alloc::format!("{}{}", w.w[..n].replace('»', "«"), &w.w[n..]);
+            w.w = crate::compat::cat2(&w.w[..n].replace('»', "«"), &w.w[n..]);
             let n = w.w.len() - edge(&w.w, false);
-            w.w = alloc::format!("{}{}", &w.w[..n], w.w[n..].replace('«', "»"));
+            w.w = crate::compat::cat2(&w.w[..n], &w.w[n..].replace('«', "»"));
             w
         })
         .collect();

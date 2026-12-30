@@ -7,10 +7,27 @@ import shutil
 import subprocess
 import tempfile
 import tarfile
+import tomllib
 import zipfile
 
 from prepare_rust import LOCK, RANK, TABLES, detector, stage_dependencies, table
 from prepare_tinyasr_assets import ASSETS, REVISION, prepare
+
+
+# The exact Apache 2.0 text shipped by the pinned TinyASR release.
+APACHE_SHA256 = 'cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30'
+
+
+def check_tinyasr_notices(project):
+    for name in ('TinyASR', 'TinyASRGPU'):
+        path = project / 'ThirdParty' / name
+        package = tomllib.loads((path / 'Cargo.toml').read_text())['package']
+        _, revision, license_id = (path / 'UPSTREAM').read_text().splitlines()[:3]
+        if name == 'TinyASR' and revision != REVISION:
+            raise RuntimeError('TinyASR sources and models must use the same reviewed revision')
+        if (package['license'] != license_id or license_id != 'Apache-2.0'
+                or hashlib.sha256((path / 'LICENSE').read_bytes()).hexdigest() != APACHE_SHA256):
+            raise RuntimeError(f'{name} is missing its reviewed Apache 2.0 license or metadata')
 
 
 # Neither package's top-level license describes the vendored copy of BoringSSL.
@@ -34,8 +51,10 @@ def git(repo, *args):
 
 def install_notices(project, components, notices, rust):
     check_boringssl(components)
+    check_tinyasr_notices(project)
     notice_files = (
-        'LICENSE', 'docs/distribution-licensing.md', 'ThirdParty/TinyASR/LICENSE', 'ThirdParty/TinyASR/README.md',
+        'LICENSE', 'docs/distribution-licensing.md',
+        'ThirdParty/TinyASR/LICENSE', 'ThirdParty/TinyASR/UPSTREAM', 'ThirdParty/TinyASR/README.md',
         'ThirdParty/TinyASRGPU/LICENSE', 'ThirdParty/TinyASRGPU/UPSTREAM', 'ThirdParty/TinyASRGPU/NOTICE.md',
         'ThirdParty/TinyASRGPU/ranking/README.md',
         'ThirdParty/BoringSSL/LICENSE', 'ThirdParty/BoringSSL/UPSTREAM',

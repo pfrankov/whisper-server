@@ -35,7 +35,26 @@ pub fn copy(x: &[f32]) -> Vec<f32> {
     x.to_vec()
 }
 
-pub use imp::{clear, give};
+/// A buffer of n `i8` zeros.
+pub fn zeros_i8(n: usize) -> Vec<i8> {
+    if let Some(mut v) = imp::take_i8(n) {
+        v.clear();
+        v.resize(n, 0);
+        return v;
+    }
+    alloc::vec![0; n]
+}
+
+/// A buffer of n `i8` values the caller writes whole before reading any.
+pub fn any_i8(n: usize) -> Vec<i8> {
+    if let Some(mut v) = imp::take_i8(n) {
+        v.resize(n, 0);
+        return v;
+    }
+    alloc::vec![0; n]
+}
+
+pub use imp::{clear, give, give_i8};
 
 #[cfg(feature = "std")]
 mod imp {
@@ -49,9 +68,11 @@ mod imp {
     struct Pool {
         free: Vec<Vec<f32>>,
         kept: usize, // sum of their capacities
+        free_i8: Vec<Vec<i8>>,
+        kept_i8: usize,
     }
 
-    static POOL: Mutex<Pool> = Mutex::new(Pool { free: Vec::new(), kept: 0 });
+    static POOL: Mutex<Pool> = Mutex::new(Pool { free: Vec::new(), kept: 0, free_i8: Vec::new(), kept_i8: 0 });
 
     fn lock() -> std::sync::MutexGuard<'static, Pool> {
         POOL.lock().unwrap_or_else(|e| e.into_inner())
@@ -82,14 +103,41 @@ mod imp {
         }
     }
 
+    /// The smallest kept `i8` buffer that holds n values (and at most 2n).
+    pub fn take_i8(n: usize) -> Option<Vec<i8>> {
+        if n < MIN {
+            return None;
+        }
+        let mut p = lock();
+        let i = (0..p.free_i8.len()).filter(|&i| (n..=2 * n).contains(&p.free_i8[i].capacity())).min_by_key(|&i| p.free_i8[i].capacity())?;
+        let v = p.free_i8.swap_remove(i);
+        p.kept_i8 -= v.capacity();
+        Some(v)
+    }
+
+    /// An `i8` buffer no longer needed.
+    pub fn give_i8(v: Vec<i8>) {
+        let c = v.capacity();
+        if c < MIN {
+            return;
+        }
+        let mut p = lock();
+        if p.kept_i8 + c <= CAP {
+            p.kept_i8 += c;
+            p.free_i8.push(v);
+        }
+    }
+
     /// Frees every kept buffer.
     pub fn clear() {
-        let free = {
+        let (free, free_i8) = {
             let mut p = lock();
             p.kept = 0;
-            core::mem::take(&mut p.free)
+            p.kept_i8 = 0;
+            (core::mem::take(&mut p.free), core::mem::take(&mut p.free_i8))
         };
         drop(free);
+        drop(free_i8);
     }
 }
 
@@ -102,6 +150,12 @@ mod imp {
     }
 
     pub fn give(_: Vec<f32>) {}
+
+    pub fn take_i8(_: usize) -> Option<Vec<i8>> {
+        None
+    }
+
+    pub fn give_i8(_: Vec<i8>) {}
 
     pub fn clear() {}
 }

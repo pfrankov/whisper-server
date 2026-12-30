@@ -1,3 +1,4 @@
+/* Modified for WhisperServer ABI 11. See UPSTREAM. */
 #ifndef TINYLID_H
 #define TINYLID_H
 
@@ -13,9 +14,11 @@ extern "C" {
    can be shared between threads; tinylid starts no threads of its own unless allowed (tinylid_set_threads). */
 typedef struct TinylidModel TinylidModel;
 
+/* Load the language detector verified and bundled by WhisperServer. */
+TinylidModel *tinylid_bundled(void);
+
 /* Parses a model file (tinylid.bin). The bytes are copied; the buffer can be freed afterwards.
    Returns NULL if the data is not a valid model. */
-TinylidModel *tinylid_bundled(void);
 TinylidModel *tinylid_load(const uint8_t *model, size_t len);
 void tinylid_free(TinylidModel *m);
 
@@ -52,6 +55,20 @@ void tinylid_set_parallel_for(TinylidModel *m, tinylid_parallel_for parallel_for
    runs on its caller's thread alone). The same result as tinylid_predict. */
 int32_t tinylid_predict_parallel(const TinylidModel *m, const float *audio, size_t n, uint32_t sample_rate,
                                  int32_t exact, float *probs_out);
+
+/* THE WAY TO CHOOSE A LANGUAGE FOR TINYASR, which takes exactly one: which of `candidates` is spoken in mono 16 kHz
+   float audio. candidates: comma-separated codes as tinyasr's models name them ("en,ru,uz-Cyrl"), of all the models
+   the host can use; NULL or "": every language tinylid knows. Writes one code to lang_out (NUL-terminated; 32 bytes
+   are enough), to pass to tinyasr_session_new / tinyasr_file_new as it is, and its probability among the candidates
+   to p_out (may be NULL). The likeliest candidate is returned even when the speech is in none of them: p is then low.
+   Spelling variants sound the same: of several listed ("uz-Latn,uz-Cyrl") the first is returned, so list the one the
+   user writes.
+   Hears only the speech after tinylid_set_vad (recommended), and its first 30 s: a minute from the start of a
+   recording is enough; live, call it once a few seconds were spoken. Runs on the threads of tinylid_set_threads.
+   Returns 1; 0 when there is no speech or tinylid knows none of the candidates; -1 on a NULL model / audio / lang_out,
+   or a lang_out too small. lang_out is "" unless 1. */
+int32_t tinylid_detect(const TinylidModel *m, const float *audio, size_t n, const char *candidates, char *lang_out,
+                       size_t lang_len, float *p_out);
 
 /* Limits probabilities from tinylid_predict to the languages the host can use: langs is a comma-separated
    list of codes ("ru,en"; a subtag such as "uz-Cyrl" counts as its base "uz", and a base such as "ku" allows

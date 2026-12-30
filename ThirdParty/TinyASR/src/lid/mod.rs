@@ -15,11 +15,13 @@
 //! let audio_16k: Vec<f32> = vec![0.0; 16000];
 //! let probs = model.predict(&audio_16k, tinyasr::lid::Mode::Fast);
 //! for (lang, p) in model.top(&probs, 3) { println!("{lang} {p:.3}"); }
+//!
+//! // the one language to give the recognizer, of those the host can use
+//! if let Some((lang, p)) = model.detect(&audio_16k, &["en", "ru", "uz-Cyrl"]) { println!("{lang} {p:.3}"); }
 //! ```
 
 #[cfg(feature = "c-api")]
 mod ffi;
-mod gemm;
 
 use alloc::string::String;
 use alloc::vec;
@@ -28,9 +30,9 @@ use core::f64::consts::PI;
 
 #[cfg(not(feature = "std"))]
 use crate::compat::{F32Ext, F64Ext};
-use crate::kernels::exp;
-use gemm::{Packed, gemm};
+use crate::kernels::{Linear, Packed, Quant, Weight, gelu_inplace, gemm, gemm_attn_qk, gemm_attn_wv, layer_norm_inplace, ln, softmax_inplace};
 use crate::par;
+use crate::pool::{clear, give};
 
 /// Sample rate `predict` expects.
 
@@ -53,18 +55,11 @@ pub enum Mode {
 
 struct Layer {
     ln1: (Vec<f32>, Vec<f32>),
-    q: Packed,
-    q_b: Vec<f32>,
-    k: Packed,
-    v: Packed,
-    v_b: Vec<f32>,
-    o: Packed,
-    o_b: Vec<f32>,
+    qkv: Linear, // fused [q * (1/sqrt(dh)); k; v] (3d x d)
+    o: Linear,
     ln2: (Vec<f32>, Vec<f32>),
-    fc1: Packed,
-    fc1_b: Vec<f32>,
-    fc2: Packed,
-    fc2_b: Vec<f32>,
+    fc1: Linear,
+    fc2: Linear,
 }
 
 /// A loaded model. Immutable after loading, so one instance can serve concurrent `predict` calls.
@@ -75,19 +70,16 @@ pub struct Model {
     langs: Vec<String>,
     sisters: Vec<Vec<usize>>, // per language: its close languages (see `restrict`)
     mel_filters: Packed, // n_mels x N_BINS
-    dft: Packed,         // (2 * N_BINS) x N_FFT: Hann-windowed cos/sin rows
+    fft: Fft400,         // 400-point Hann-windowed FFT (16 x 25 Cooley-Tukey)
     pos: Vec<f32>,       // MAX_POS x d sinusoids
-    conv1: Packed,
-    conv1_b: Vec<f32>,
-    conv2: Packed,
-    conv2_b: Vec<f32>,
+    conv1: Linear,
+    conv2: Linear,
     layers: Vec<Layer>,
     ln_out: (Vec<f32>, Vec<f32>),
     pool: Vec<f32>,
     pool_b: Vec<f32>,
     norm: (Vec<f32>, Vec<f32>),
-    head: Packed,
-    head_b: Vec<f32>,
+    head: Linear,
     #[cfg(feature = "std")]
     exec: Option<alloc::sync::Arc<par::Exec>>,
     vad: Option<crate::Vad>, // for `speech` (`set_vad`)
@@ -154,8 +146,142 @@ impl<'a> Reader<'a> {
         Ok(data)
     }
 
-    fn packed(&mut self, rows: usize, cols: usize) -> Result<Packed, &'static str> {
-        Ok(Packed::from_rows(&self.mat(rows, cols)?, rows, cols))
+    /// Load a linear weight (rows x cols): keeps INT4 weights quantized (`Quant`) when group divides cols and is a
+    /// multiple of 16, else packs as f32.
+    #[cold]
+    fn weight(&mut self, rows: usize, cols: usize) -> Result<Weight, &'static str> {
+        let kind = self.u8()?;
+        if self.u32()? != rows || self.u32()? != cols {
+            return Err("unexpected tensor shape");
+        }
+        let n = rows.checked_mul(cols).ok_or("unexpected tensor shape")?;
+        match kind {
+            0 => Ok(Weight::F32(Packed::from_rows(&self.f32s(n)?, rows, cols))),
+            1 => {
+                let group = self.u32()?;
+                if group == 0 || n % group != 0 || n % 2 != 0 {
+                    return Err("bad quantization group");
+                }
+                let scales: Vec<f32> = self
+                    .take(n / group * 2)?
+                    .chunks_exact(2)
+                    .map(|c| f16_to_f32(u16::from_le_bytes([c[0], c[1]])))
+                    .collect();
+                let packed = self.take(n / 2)?;
+                if cols % group == 0 && group % 16 == 0 {
+                    let gpr = cols / group;
+                    let q = Quant::new(
+                        rows,
+                        cols,
+                        group,
+                        true,
+                        |j, kk| {
+                            let i = j * cols + kk;
+                            let b = packed[i / 2];
+                            (if i % 2 == 0 { b & 15 } else { b >> 4 }) as i8 - 8
+                        },
+                        |j, c| scales[j * gpr + c],
+                    );
+                    Ok(Weight::Int(q))
+                } else {
+                    let data: Vec<f32> = (0..n).map(|i| (((packed[i / 2] >> (4 * (i % 2))) & 15) as f32 - 8.0) * scales[i / group]).collect();
+                    Ok(Weight::F32(Packed::from_rows(&data, rows, cols)))
+                }
+            }
+            _ => Err("unknown tensor kind"),
+        }
+    }
+
+    fn linear(&mut self, rows: usize, cols: usize, bias: bool) -> Result<Linear, &'static str> {
+        let w = self.weight(rows, cols)?;
+        let b = if bias { Some(self.vec(rows)?) } else { None };
+        Ok(Linear { w, b })
+    }
+
+    /// Read `q` (d x d), `q_b` (d), `k` (d x d, no bias), `v` (d x d), `v_b` (d),
+    /// baking `q_scale = 1/sqrt(dh)` into `q` and fusing all three into one (3d x d) `Linear`.
+    #[cold]
+    fn linear_qkv(&mut self, d: usize, q_scale: f32) -> Result<Linear, &'static str> {
+        let read_raw = |r: &mut Self| -> Result<(u8, usize, Vec<f32>, &'a [u8], Vec<f32>), &'static str> {
+            let kind = r.u8()?;
+            if r.u32()? != d || r.u32()? != d {
+                return Err("unexpected tensor shape");
+            }
+            let n = d.checked_mul(d).ok_or("unexpected tensor shape")?;
+            match kind {
+                0 => Ok((0, 0, Vec::new(), &[], r.f32s(n)?)),
+                1 => {
+                    let group = r.u32()?;
+                    if group == 0 || n % group != 0 || n % 2 != 0 {
+                        return Err("bad quantization group");
+                    }
+                    let scales: Vec<f32> = r
+                        .take(n / group * 2)?
+                        .chunks_exact(2)
+                        .map(|c| f16_to_f32(u16::from_le_bytes([c[0], c[1]])))
+                        .collect();
+                    let packed = r.take(n / 2)?;
+                    Ok((1, group, scales, packed, Vec::new()))
+                }
+                _ => Err("unknown tensor kind"),
+            }
+        };
+        let (k0, g0, mut s0, p0, mut f0) = read_raw(self)?;
+        let q_b = self.vec(d)?;
+        let (k1, g1, s1, p1, f1) = read_raw(self)?;
+        let (k2, g2, s2, p2, f2) = read_raw(self)?;
+        let v_b = self.vec(d)?;
+        // Bake q_scale into q weights and q_b.
+        s0.iter_mut().for_each(|v| *v *= q_scale);
+        f0.iter_mut().for_each(|v| *v *= q_scale);
+        let mut bias = vec![0.0f32; 3 * d];
+        for i in 0..d {
+            bias[i] = q_b[i] * q_scale;
+        }
+        bias[2 * d..].copy_from_slice(&v_b);
+        let w = if k0 == 1 && k1 == 1 && k2 == 1 && g0 == g1 && g0 == g2 && d % g0 == 0 && g0 % 16 == 0 {
+            let gpr = d / g0;
+            let q = Quant::new(
+                3 * d,
+                d,
+                g0,
+                true,
+                |j, kk| {
+                    let (pk, jj) = if j < d {
+                        (p0, j)
+                    } else if j < 2 * d {
+                        (p1, j - d)
+                    } else {
+                        (p2, j - 2 * d)
+                    };
+                    let i = jj * d + kk;
+                    let b = pk[i / 2];
+                    (if i % 2 == 0 { b & 15 } else { b >> 4 }) as i8 - 8
+                },
+                |j, c| {
+                    if j < d {
+                        s0[j * gpr + c]
+                    } else if j < 2 * d {
+                        s1[(j - d) * gpr + c]
+                    } else {
+                        s2[(j - 2 * d) * gpr + c]
+                    }
+                },
+            );
+            Weight::Int(q)
+        } else {
+            let n = d * d;
+            let mut data = Vec::with_capacity(3 * n);
+            for (kind, g, sc, pk, fl) in [(k0, g0, &s0, p0, &f0), (k1, g1, &s1, p1, &f1), (k2, g2, &s2, p2, &f2)] {
+                if kind == 0 {
+                    data.extend_from_slice(fl);
+                } else {
+                    data.extend((0..n).map(|i| (((pk[i / 2] >> (4 * (i % 2))) & 15) as f32 - 8.0) * sc[i / g]));
+                }
+            }
+            Weight::F32(Packed::from_rows(&data, 3 * d, d))
+        };
+        Ok(Linear { w, b: Some(bias) })
     }
 
     fn vec(&mut self, n: usize) -> Result<Vec<f32>, &'static str> {
@@ -185,7 +311,16 @@ fn f16_to_f32(h: u16) -> f32 {
 }
 
 impl Model {
+    /// Load a model directly from a file path.
+    #[cfg(feature = "std")]
+    #[cold]
+    pub fn from_file(path: impl AsRef<std::path::Path>) -> Result<Model, &'static str> {
+        let buf = std::fs::read(path).map_err(|_| "tinylid file: cannot read")?;
+        Self::from_bytes(&buf)
+    }
+
     /// Parse a model file produced by `export_rust.py`.
+    #[cold]
     pub fn from_bytes(buf: &[u8]) -> Result<Model, &'static str> {
         let mut r = Reader { buf, pos: 0 };
         if r.take(4)? != b"TLID" || r.u32()? != 1 {
@@ -212,34 +347,25 @@ impl Model {
         }
         let sisters = resolve_sisters(&langs, &sister_names);
         let mel_filters = Packed::from_rows(&r.f32s(n_mels * N_BINS)?, n_mels, N_BINS); // n_mels <= 1024: no overflow
-        let conv1 = r.packed(d, n_mels * 3)?;
-        let conv1_b = r.vec(d)?;
-        let conv2 = r.packed(d, d * 3)?;
-        let conv2_b = r.vec(d)?;
+        let conv1 = r.linear(d, n_mels * 3, true)?;
+        let conv2 = r.linear(d, d * 3, true)?;
+        let q_scale = 1.0 / ((d / heads) as f32).sqrt();
         let mut layers = Vec::with_capacity(n_layers);
         for &f in &ffn {
             layers.push(Layer {
                 ln1: (r.vec(d)?, r.vec(d)?),
-                q: r.packed(d, d)?,
-                q_b: r.vec(d)?,
-                k: r.packed(d, d)?,
-                v: r.packed(d, d)?,
-                v_b: r.vec(d)?,
-                o: r.packed(d, d)?,
-                o_b: r.vec(d)?,
+                qkv: r.linear_qkv(d, q_scale)?,
+                o: r.linear(d, d, true)?,
                 ln2: (r.vec(d)?, r.vec(d)?),
-                fc1: r.packed(f, d)?,
-                fc1_b: r.vec(f)?,
-                fc2: r.packed(d, f)?,
-                fc2_b: r.vec(d)?,
+                fc1: r.linear(f, d, true)?,
+                fc2: r.linear(d, f, true)?,
             });
         }
         let ln_out = (r.vec(d)?, r.vec(d)?);
         let pool = r.mat(1, d)?;
         let pool_b = r.vec(1)?;
         let norm = (r.vec(d)?, r.vec(d)?);
-        let head = r.packed(n_langs, d)?;
-        let head_b = r.vec(n_langs)?;
+        let head = r.linear(n_langs, d, true)?;
         if r.pos != buf.len() {
             return Err("trailing bytes in model file");
         }
@@ -250,19 +376,16 @@ impl Model {
             langs,
             sisters,
             mel_filters,
-            dft: Packed::from_rows(&dft_basis(), 2 * N_BINS, N_FFT),
+            fft: Fft400::new(),
             pos: sinusoids(MAX_POS, d),
             conv1,
-            conv1_b,
             conv2,
-            conv2_b,
             layers,
             ln_out,
             pool,
             pool_b,
             norm,
             head,
-            head_b,
             #[cfg(feature = "std")]
             exec: None,
             vad: None,
@@ -389,7 +512,10 @@ impl Model {
         x[..n].copy_from_slice(&audio[..n]);
         let mel = self.log_mel(&x);
         let valid = (n / (2 * HOP)).clamp(1, padded / (2 * HOP));
-        self.classify(&mel, padded / HOP, valid)
+        let probs = self.classify(&mel, padded / HOP, valid);
+        give(mel);
+        clear();
+        probs
     }
 
     /// Like `predict` for audio at any sample rate in [`RATES`] (resampled to 16 kHz first); empty for another rate.
@@ -422,9 +548,23 @@ impl Model {
 
     /// The `n` most likely languages, best first.
     pub fn top<'a>(&'a self, probs: &[f32], n: usize) -> Vec<(&'a str, f32)> {
-        let mut idx: Vec<usize> = (0..probs.len().min(self.langs.len())).collect();
-        idx.sort_by(|&a, &b| probs[b].total_cmp(&probs[a]));
-        idx.into_iter().take(n).map(|i| (self.langs[i].as_str(), probs[i])).collect()
+        let len = probs.len().min(self.langs.len());
+        let k = n.min(len);
+        if k == 0 {
+            return Vec::new();
+        }
+        let mut best: Vec<usize> = Vec::with_capacity(k + 1);
+        for i in 0..len {
+            let p = probs[i];
+            if best.len() < k || p.total_cmp(&probs[*best.last().unwrap()]).is_gt() {
+                let pos = best.iter().position(|&j| p.total_cmp(&probs[j]).is_gt()).unwrap_or(best.len());
+                best.insert(pos, i);
+                if best.len() > k {
+                    best.pop();
+                }
+            }
+        }
+        best.into_iter().map(|i| (self.langs[i].as_str(), probs[i])).collect()
     }
 
     /// The close languages of language `i` (indexes into `languages()`): what `restrict` hands its probability to.
@@ -443,31 +583,66 @@ impl Model {
         restrict_probs(&self.langs, &self.sisters, probs, allowed)
     }
 
+    /// Which of `candidates` is spoken in mono 16 kHz audio, and how sure that is (its probability among them, 0..1):
+    /// the one language to hand to [`crate::Session::new`] / [`crate::Transcription::new`], which take no list.
+    /// `candidates`: codes as those take them, e.g. [`crate::Models::langs`] or the languages of all the models the
+    /// host ships; empty: every language of this model. The answer is always one of them, the likeliest, even when
+    /// the speech is in none (its probability is then low); a language outside them counts for its close ones, as
+    /// in [`Self::restrict`].
+    ///
+    /// Spelling variants sound the same, so tinylid can't tell them apart: the first listed is the answer (list the
+    /// one the user writes: only "uz-Cyrl", not every "uz-..."). A plain code for several languages gives the
+    /// one heard ("ku": "ku-Sorani" or "ku-Kurmanji").
+    ///
+    /// Only the speech is heard if the model has a VAD ([`Self::set_vad`]), and only its first 30 s: a minute from
+    /// the start of a recording is enough. None: no speech, or no candidate this model knows.
+    pub fn detect(&self, audio: &[f32], candidates: &[&str]) -> Option<(String, f32)> {
+        let speech = self.speech(audio);
+        let x = speech.as_deref().unwrap_or(audio);
+        if x.is_empty() {
+            return None;
+        }
+        pick(&self.langs, &self.sisters, &self.predict_parallel(x, Mode::Fast), candidates)
+    }
+
     /// Whisper log-mel: (frames x n_mels), frames = audio.len() / HOP.
     fn log_mel(&self, audio: &[f32]) -> Vec<f32> {
         let frames = audio.len() / HOP;
         let last = audio.len() as isize - 1;
-        let mut windows = vec![0.0; frames * N_FFT];
-        for (t, w) in windows.chunks_exact_mut(N_FFT).enumerate() {
-            for (j, v) in w.iter_mut().enumerate() {
-                // centered frames with reflect padding (torch.stft center=True)
-                let mut i = (t * HOP + j) as isize - (N_FFT / 2) as isize;
-                if i < 0 {
-                    i = -i;
+        let mut power = crate::pool::any(frames * N_BINS);
+        par::chunks_mut(&mut power, 64 * N_BINS, frames * 8_000, |blk, out| {
+            let t0 = blk * 64;
+            let mut win = [0.0f32; N_FFT];
+            for (j, prow) in out.chunks_exact_mut(N_BINS).enumerate() {
+                let t = t0 + j;
+                let start = (t * HOP) as isize - (N_FFT / 2) as isize;
+                if start >= 0 && (start as usize + N_FFT) <= audio.len() {
+                    let s0 = start as usize;
+                    win.copy_from_slice(&audio[s0..s0 + N_FFT]);
+                } else {
+                    for (k, v) in win.iter_mut().enumerate() {
+                        let mut i = start + k as isize;
+                        if i < 0 {
+                            i = -i;
+                        }
+                        if i > last {
+                            i = 2 * last - i;
+                        }
+                        *v = audio[i.clamp(0, last) as usize];
+                    }
                 }
-                if i > last {
-                    i = 2 * last - i;
-                }
-                *v = audio[i.clamp(0, last) as usize];
+                self.fft.power(&win, prow);
             }
-        }
-        let spec = gemm(&windows, frames, &self.dft, None);
-        let power: Vec<f32> = spec.chunks_exact(2).map(|c| c[0] * c[0] + c[1] * c[1]).collect();
+        });
         let mut mel = gemm(&power, frames, &self.mel_filters, None);
+        give(power);
         let mut max = f32::MIN;
+        let log10_e = core::f32::consts::LOG10_E;
         for v in mel.iter_mut() {
-            *v = v.max(1e-10).log10();
-            max = max.max(*v);
+            *v = ln(v.max(1e-10)) * log10_e;
+            if *v > max {
+                max = *v;
+            }
         }
         for v in mel.iter_mut() {
             *v = (v.max(max - 8.0) + 4.0) / 4.0;
@@ -479,19 +654,25 @@ impl Model {
         let d = self.d;
         // conv1 (k=3, pad 1) + GELU, as a matmul over [mel channel][tap] columns
         let col = im2col(mel, frames, self.n_mels, frames, 1);
-        let mut h = gemm(&col, frames, &self.conv1, Some(&self.conv1_b));
-        h.iter_mut().for_each(|v| *v = gelu(*v));
+        let mut h = self.conv1.apply(&col, frames);
+        give(col);
+        gelu_inplace(&mut h);
         // conv2 (k=3, stride 2, pad 1) + GELU + positions
         let t = frames / 2;
         let col = im2col(&h, frames, d, t, 2);
-        let mut x = gemm(&col, t, &self.conv2, Some(&self.conv2_b));
+        give(h);
+        let mut x = self.conv2.apply(&col, t);
+        give(col);
+        gelu_inplace(&mut x);
         for (v, p) in x.iter_mut().zip(&self.pos) {
-            *v = gelu(*v) + p;
+            *v += p;
         }
         for (i, layer) in self.layers.iter().enumerate() {
             // pooling reads only the first `valid` frames: the last layer computes just those rows
             let rows = if i + 1 == self.layers.len() { valid } else { t };
-            x = self.layer(&x, t, rows, layer);
+            let next = self.layer(&x, t, rows, layer);
+            give(x);
+            x = next;
         }
         layer_norm(&mut x, d, &self.ln_out.0, &self.ln_out.1);
 
@@ -503,8 +684,9 @@ impl Model {
         for (r, w) in x.chunks_exact(d).zip(&score) {
             pooled.iter_mut().zip(r).for_each(|(p, v)| *p += w * v);
         }
+        give(x);
         layer_norm(&mut pooled, d, &self.norm.0, &self.norm.1);
-        let mut probs = gemm(&pooled, 1, &self.head, Some(&self.head_b));
+        let mut probs = self.head.apply(&pooled, 1);
         softmax(&mut probs);
         probs
     }
@@ -516,44 +698,49 @@ impl Model {
         let dh = d / heads;
         let mut h = x.to_vec();
         layer_norm(&mut h, d, &l.ln1.0, &l.ln1.1);
-        let mut q = gemm(&h, rows, &l.q, Some(&l.q_b));
-        let scale = 1.0 / (dh as f32).sqrt();
-        q.iter_mut().for_each(|v| *v *= scale);
-        let k = gemm(&h, t, &l.k, None);
-        let v = gemm(&h, t, &l.v, Some(&l.v_b));
+        let qkv = l.qkv.apply(&h, t);
+        give(h);
 
         // the heads: independent, each on one thread
         let heads_out = par::map(heads, 2 * rows * t * dh * heads, |hd| {
-            let cols = hd * dh..(hd + 1) * dh;
-            let (mut qh, mut kh, mut vh) = (vec![0.0; rows * dh], vec![0.0; t * dh], vec![0.0; t * dh]);
-            for i in 0..t {
-                kh[i * dh..(i + 1) * dh].copy_from_slice(&k[i * d..][cols.clone()]);
-                vh[i * dh..(i + 1) * dh].copy_from_slice(&v[i * d..][cols.clone()]);
-            }
+            let col0 = hd * dh;
+            let mut qh = crate::pool::any(rows * dh);
             for i in 0..rows {
-                qh[i * dh..(i + 1) * dh].copy_from_slice(&q[i * d..][cols.clone()]);
+                qh[i * dh..(i + 1) * dh].copy_from_slice(&qkv[i * 3 * d + col0..i * 3 * d + col0 + dh]);
             }
-            let mut att = gemm(&qh, rows, &Packed::from_rows(&kh, t, dh), None);
+            let mut att = gemm_attn_qk(&qh, rows, &qkv, t, dh, 3 * d, d + col0);
+            give(qh);
             att.chunks_exact_mut(t).for_each(softmax);
-            gemm(&att, rows, &Packed::from_cols(&vh, t, dh), None)
+            let out = gemm_attn_wv(&att, rows, t, &qkv, dh, 3 * d, 2 * d + col0);
+            give(att);
+            out
         });
-        let mut ctx = vec![0.0; rows * d];
+        give(qkv);
+        let mut ctx = crate::pool::any(rows * d);
         for (hd, out) in heads_out.iter().enumerate() {
             let cols = hd * dh..(hd + 1) * dh;
             for i in 0..rows {
                 ctx[i * d..][cols.clone()].copy_from_slice(&out[i * dh..(i + 1) * dh]);
             }
         }
+        for out in heads_out {
+            give(out);
+        }
         let mut x: Vec<f32> = x[..rows * d].to_vec();
-        let o = gemm(&ctx, rows, &l.o, Some(&l.o_b));
+        let o = l.o.apply(&ctx, rows);
+        give(ctx);
         x.iter_mut().zip(&o).for_each(|(a, b)| *a += b);
+        give(o);
 
         let mut h = x.clone();
         layer_norm(&mut h, d, &l.ln2.0, &l.ln2.1);
-        let mut f = gemm(&h, rows, &l.fc1, Some(&l.fc1_b));
-        f.iter_mut().for_each(|v| *v = gelu(*v));
-        let o = gemm(&f, rows, &l.fc2, Some(&l.fc2_b));
+        let mut f = l.fc1.apply(&h, rows);
+        give(h);
+        gelu_inplace(&mut f);
+        let o = l.fc2.apply(&f, rows);
+        give(f);
         x.iter_mut().zip(&o).for_each(|(a, b)| *a += b);
+        give(o);
         x
     }
 }
@@ -576,18 +763,134 @@ fn im2col(x: &[f32], frames: usize, ch: usize, out_frames: usize, stride: usize)
     col
 }
 
-/// Rows 2k / 2k+1: periodic-Hann-windowed cos / sin of frequency bin k.
-fn dft_basis() -> Vec<f32> {
-    let mut b = vec![0.0; 2 * N_BINS * N_FFT];
-    for k in 0..N_BINS {
+/// 400-point real-input Hann-windowed FFT via 16 x 25 Cooley-Tukey (25 = 5 x 5).
+struct Fft400 {
+    hann: [f32; N_FFT],
+    tw16: [(f32, f32); 8],
+    tw25: [(f32, f32); 25],
+    tw400: [(f32, f32); N_FFT],
+}
+
+impl Fft400 {
+    fn new() -> Self {
+        let mut hann = [0.0f32; N_FFT];
         for n in 0..N_FFT {
-            let w = 0.5 - 0.5 * (2.0 * PI * n as f64 / N_FFT as f64).cos();
-            let a = 2.0 * PI * ((k * n) % N_FFT) as f64 / N_FFT as f64;
-            b[2 * k * N_FFT + n] = (w * a.cos()) as f32;
-            b[(2 * k + 1) * N_FFT + n] = (w * a.sin()) as f32;
+            hann[n] = (0.5 - 0.5 * (2.0 * PI * n as f64 / N_FFT as f64).cos()) as f32;
+        }
+        let mut tw16 = [(0.0f32, 0.0f32); 8];
+        for k in 0..8 {
+            let a = -2.0 * PI * k as f64 / 16.0;
+            tw16[k] = (a.cos() as f32, a.sin() as f32);
+        }
+        let mut tw25 = [(0.0f32, 0.0f32); 25];
+        for k in 0..25 {
+            let a = -2.0 * PI * k as f64 / 25.0;
+            tw25[k] = (a.cos() as f32, a.sin() as f32);
+        }
+        let mut tw400 = [(0.0f32, 0.0f32); N_FFT];
+        for k in 0..N_FFT {
+            let a = -2.0 * PI * k as f64 / N_FFT as f64;
+            tw400[k] = (a.cos() as f32, a.sin() as f32);
+        }
+        Self { hann, tw16, tw25, tw400 }
+    }
+
+    #[inline(always)]
+    fn fft5(r: &mut [f32; 5], i: &mut [f32; 5]) {
+        const C1: f32 = 0.309_017; // cos(2pi/5)
+        const S1: f32 = 0.951_056_5; // sin(2pi/5)
+        const C2: f32 = -0.809_017; // cos(4pi/5)
+        const S2: f32 = 0.587_785_24; // sin(4pi/5)
+        let (t1r, t1i) = (r[1] + r[4], i[1] + i[4]);
+        let (t2r, t2i) = (r[2] + r[3], i[2] + i[3]);
+        let (t3r, t3i) = (r[1] - r[4], i[1] - i[4]);
+        let (t4r, t4i) = (r[2] - r[3], i[2] - i[3]);
+        let (r0, i0) = (r[0], i[0]);
+        r[0] = r0 + t1r + t2r;
+        i[0] = i0 + t1i + t2i;
+        let (m1r, m1i) = (r0 + C1 * t1r + C2 * t2r, i0 + C1 * t1i + C2 * t2i);
+        let (m2r, m2i) = (r0 + C2 * t1r + C1 * t2r, i0 + C2 * t1i + C1 * t2i);
+        let (s1r, s1i) = (S1 * t3i + S2 * t4i, -(S1 * t3r + S2 * t4r));
+        let (s2r, s2i) = (S2 * t3i - S1 * t4i, -(S2 * t3r - S1 * t4r));
+        r[1] = m1r + s1r;
+        i[1] = m1i + s1i;
+        r[4] = m1r - s1r;
+        i[4] = m1i - s1i;
+        r[2] = m2r + s2r;
+        i[2] = m2i + s2i;
+        r[3] = m2r - s2r;
+        i[3] = m2i - s2i;
+    }
+
+    fn power(&self, x: &[f32; N_FFT], out: &mut [f32]) {
+        const BITREV16: [usize; 16] = [0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15];
+        // Stage 1: 25 x 16-point radix-2 FFTs over n = 25*n1 + n2, then twiddle by W_400^(k1*n2).
+        let mut gr = [[0.0f32; 25]; 16];
+        let mut gi = [[0.0f32; 25]; 16];
+        for n2 in 0..25 {
+            let mut rr = [0.0f32; 16];
+            let mut ii = [0.0f32; 16];
+            for n1 in 0..16 {
+                let idx = 25 * n1 + n2;
+                rr[BITREV16[n1]] = x[idx] * self.hann[idx];
+            }
+            for s in (0..16).step_by(2) {
+                let (a, b) = (rr[s], rr[s + 1]);
+                rr[s] = a + b;
+                rr[s + 1] = a - b;
+            }
+            let mut len = 4;
+            while len <= 16 {
+                let half = len / 2;
+                let step = 16 / len;
+                for s in (0..16).step_by(len) {
+                    for k in 0..half {
+                        let (c, d) = self.tw16[k * step];
+                        let (a, b) = (s + k, s + k + half);
+                        let (xr, xi) = (rr[b] * c - ii[b] * d, rr[b] * d + ii[b] * c);
+                        rr[b] = rr[a] - xr;
+                        ii[b] = ii[a] - xi;
+                        rr[a] += xr;
+                        ii[a] += xi;
+                    }
+                }
+                len <<= 1;
+            }
+            for k1 in 0..16 {
+                let (c, d) = self.tw400[(k1 * n2) % N_FFT];
+                gr[k1][n2] = rr[k1] * c - ii[k1] * d;
+                gi[k1][n2] = rr[k1] * d + ii[k1] * c;
+            }
+        }
+        // Stage 2: 16 x 25-point (5 x 5) FFTs; output bin k = 16*k2 + k1 for k < N_BINS (201).
+        for k1 in 0..16 {
+            let (ar, ai) = (&gr[k1], &gi[k1]);
+            let mut tr = [[0.0f32; 5]; 5];
+            let mut ti = [[0.0f32; 5]; 5];
+            // 5 x 5-pt FFTs along m1 (stride 5)
+            for m2 in 0..5 {
+                let mut r = [ar[m2], ar[5 + m2], ar[10 + m2], ar[15 + m2], ar[20 + m2]];
+                let mut i = [ai[m2], ai[5 + m2], ai[10 + m2], ai[15 + m2], ai[20 + m2]];
+                Self::fft5(&mut r, &mut i);
+                for q1 in 0..5 {
+                    let (c, d) = self.tw25[(q1 * m2) % 25];
+                    tr[q1][m2] = r[q1] * c - i[q1] * d;
+                    ti[q1][m2] = r[q1] * d + i[q1] * c;
+                }
+            }
+            // 5 x 5-pt FFTs along m2
+            for q1 in 0..5 {
+                Self::fft5(&mut tr[q1], &mut ti[q1]);
+                for q2 in 0..5 {
+                    let k2 = 5 * q2 + q1;
+                    let k = 16 * k2 + k1;
+                    if k < N_BINS {
+                        out[k] = tr[q1][q2] * tr[q1][q2] + ti[q1][q2] * ti[q1][q2];
+                    }
+                }
+            }
         }
     }
-    b
 }
 
 /// Whisper's fixed sinusoidal positions: [sin | cos].
@@ -755,6 +1058,19 @@ fn restrict_probs(langs: &[String], sisters: &[Vec<usize>], probs: &[f32], allow
     out
 }
 
+/// See [`Model::detect`]: the likeliest of `candidates`, by its code as listed.
+fn pick(langs: &[String], sisters: &[Vec<usize>], probs: &[f32], candidates: &[&str]) -> Option<(String, f32)> {
+    let probs = restrict_probs(langs, sisters, probs, candidates);
+    let listed = |l: &str| candidates.iter().copied().find(|c| allows(c, l));
+    let best = (0..probs.len().min(langs.len()))
+        .filter(|&i| if candidates.is_empty() { langs[i] != "other" && langs[i] != "nospeech" } else { listed(&langs[i]).is_some() })
+        .max_by(|&a, &b| probs[a].total_cmp(&probs[b]))?;
+    let lang = langs[best].as_str();
+    // the more exact of the two codes: "uz-Cyrl" listed for "uz", "ku-Sorani" heard for "ku"
+    let code = listed(lang).filter(|c| c.len() >= lang.len()).unwrap_or(lang);
+    Some((code.into(), probs[best]))
+}
+
 fn dot(a: &[f32], b: &[f32]) -> f32 {
     let k = a.len().min(b.len());
     let k8 = k / 8 * 8;
@@ -768,45 +1084,13 @@ fn dot(a: &[f32], b: &[f32]) -> f32 {
     acc.iter().sum::<f32>() + (k8..k).map(|p| a[p] * b[p]).sum::<f32>()
 }
 
-/// Exact GELU, 0.5 x (1 + erf(x / sqrt 2)), with erf from Abramowitz-Stegun 7.1.26 (|err| < 1.5e-7).
-fn gelu(x: f32) -> f32 {
-    let z = x * core::f32::consts::FRAC_1_SQRT_2;
-    let t = 1.0 / (1.0 + 0.327_591_1 * z.abs());
-    let poly = t * (0.254_829_6 + t * (-0.284_496_74 + t * (1.421_413_7 + t * (-1.453_152 + t * 1.061_405_4))));
-    let erf = 1.0 - poly * exp(-z * z);
-    0.5 * x * (1.0 + if z < 0.0 { -erf } else { erf })
-}
-
 /// LayerNorm (eps 1e-5) over each row of length d, in place.
 fn layer_norm(x: &mut [f32], d: usize, w: &[f32], b: &[f32]) {
-    for r in x.chunks_exact_mut(d) {
-        let mean = r.iter().sum::<f32>() / d as f32;
-        let var = r.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / d as f32;
-        let inv = 1.0 / (var + 1e-5).sqrt();
-        for ((v, w), b) in r.iter_mut().zip(w).zip(b) {
-            *v = (*v - mean) * inv * w + b;
-        }
-    }
+    layer_norm_inplace(x, d, w, b);
 }
 
 fn softmax(x: &mut [f32]) {
-    // 8 independent lanes so the reductions vectorize (float max/sum are not reassociated otherwise)
-    let mut m = [f32::MIN; 8];
-    for c in x.chunks(8) {
-        for (m, v) in m.iter_mut().zip(c) {
-            *m = m.max(*v);
-        }
-    }
-    let max = m.iter().copied().fold(f32::MIN, f32::max);
-    x.iter_mut().for_each(|v| *v = exp(*v - max));
-    let mut s = [0f32; 8];
-    for c in x.chunks(8) {
-        for (s, v) in s.iter_mut().zip(c) {
-            *s += v;
-        }
-    }
-    let inv = 1.0 / s.iter().sum::<f32>();
-    x.iter_mut().for_each(|v| *v *= inv);
+    softmax_inplace(x);
 }
 
 #[cfg(test)]
@@ -823,6 +1107,29 @@ mod restrict_tests {
         assert!(p[0] > 0.29 && p[1] > 0.29 && p[2] == 0.0); // uz: to "other"
         let p = restrict_probs(&langs, &sisters, &[0.3, 0.3, 0.2, 0.2], &["ku-Sorani", "uz-Cyrl"]);
         assert!(p[0] > 0.0 && p[1] == 0.0 && p[2] > 0.0);
+    }
+
+    /// One language out, always a listed one, by a code the recognizer takes.
+    #[test]
+    fn pick_is_one_of_the_candidates() {
+        let l = langs(&["en", "ru", "uk", "uz", "sr", "ku-Sorani", "ku-Kurmanji", "other"]);
+        let s = resolve_sisters(&l, &vec![Vec::new(); 8]);
+        let code = |p: [f32; 8], c: &[&str]| pick(&l, &s, &p, c).map(|(c, _)| c);
+        let uk = [0.1, 0.2, 0.6, 0.0, 0.0, 0.0, 0.0, 0.1];
+        assert_eq!(code(uk, &["en", "ru", "uk"]).as_deref(), Some("uk"));
+        assert_eq!(code(uk, &["en", "ru"]).as_deref(), Some("ru")); // the close language
+        assert_eq!(code(uk, &["en"]).as_deref(), Some("en")); // never "other"
+        assert_eq!(code(uk, &[]).as_deref(), Some("uk"));
+        assert_eq!(code(uk, &["xx"]), None);
+        assert_eq!(code([0.0, 0.0, 0.0, 0.1, 0.0, 0.0, 0.0, 0.9], &[]).as_deref(), Some("uz"));
+        let uz = [0.1, 0.0, 0.0, 0.9, 0.0, 0.0, 0.0, 0.0];
+        assert_eq!(code(uz, &["en", "uz-Cyrl"]).as_deref(), Some("uz-Cyrl"));
+        assert_eq!(code(uz, &["en", "uz-Latn", "uz-Cyrl"]).as_deref(), Some("uz-Latn")); // the first listed
+        let sr = [0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0];
+        assert_eq!(code(sr, &["sr_latn", "en"]).as_deref(), Some("sr_latn"));
+        let ku = [0.0, 0.0, 0.0, 0.0, 0.0, 0.7, 0.3, 0.0];
+        assert_eq!(code(ku, &["ku"]).as_deref(), Some("ku-Sorani"));
+        assert_eq!(code(ku, &["ku-Kurmanji", "ku-Sorani"]).as_deref(), Some("ku-Sorani"));
     }
 
     fn langs(c: &[&str]) -> Vec<String> {
