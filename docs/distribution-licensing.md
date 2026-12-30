@@ -1,29 +1,23 @@
 # Distribution licensing
 
-Once every linked dependency is verified compatible, distribute builds that link
-[TinyASR](../ThirdParty/TinyASR/UPSTREAM) as a combined program under the GNU GPL,
-version 3 or later. Do not distribute incompatible builds. This does not replace
-the [MIT copyright and permission notice](../LICENSE) on the original WhisperServer
-code when reused separately. Past distributions are not affected.
+WhisperServer’s own code is covered by the [MIT license](../LICENSE).
+The [TinyASR runtime](../ThirdParty/TinyASR/UPSTREAM) and the
+[TinyASR GPU engine](../ThirdParty/TinyASRGPU/UPSTREAM) are modified under
+[Apache 2.0](../ThirdParty/TinyASR/LICENSE). Include their license texts, change
+notices and attributions with the app and CLI. Earlier releases retain the
+notices shipped with them.
 
-The pinned TinyASR checkout includes its own [license](../ThirdParty/TinyASR/LICENSE).
-Its en/ru/uk model is published by the authors under GPL-3.0-or-later with training-data
-attribution in the [upstream README](../ThirdParty/TinyASR/README.md).
-The Silero VAD is originally an [MIT-licensed project](https://github.com/snakers4/silero-vad);
-the bundled weights are the exact assets published by TinyASR. The build downloads their
-pinned gzip files or accepts local copies, verifies both the archive and decoded SHA-256,
-and installs the uncompressed resources before signing. See [the resource manifest](../scripts/prepare_tinyasr_assets.py)
-and TinyASR's upstream README for provenance and YODAS/ESPnet attribution.
+[TinyASR’s license](https://github.com/dkaraush/tinyasr/blob/ded454fb883c967cbb970a866170ada4b7f85fc9/README.md#license)
+also covers the model files in its repository. The [model catalog](../ThirdParty/TinyASRGPU/checkpoint.json)
+pins the revision for the bundled en/ru/uk model, language detector and optional packs.
+See the [model credits](../ThirdParty/TinyASR/README.md#license) for ESPnet’s YODAS v3 and kotib.ai.
+Keep the separate [Silero VAD MIT notice](../ThirdParty/SileroVAD/LICENSE). The
+[resource staging script](../scripts/prepare_tinyasr_assets.py) verifies both compressed
+and decoded downloads and installs the resources before signing.
 
-Every published combined binary needs the complete matching Corresponding Source,
-including the exact WhisperServer revision, linked third-party source, dependency pins,
-and build, install and packaging scripts. Offer the matching source archive beside the
-binary, without additional charge. Do not substitute a link to a moving branch or
-release a binary without verifying the source archive and third-party notices.
-The archive includes the exact model and VAD bytes used for this build; they are
-also checked when rebuilding. If there is a separate preferred form for modifying
-the bundled model, the corresponding archive must make that form available or
-the model must have separate redistribution permission covering this use.
+For reproducible releases, publish the matching source archive beside each binary.
+Include the exact app and dependency revisions, build scripts and bundled model
+files. Verify the archive and component notices before publishing.
 
 See [Rebuild from the source archive](rebuild-from-source.md) for unpacking,
 verifying source digests, and rebuilding from the extracted WhisperServer,
@@ -51,9 +45,9 @@ weights are not bundled in the app or the Corresponding Source archive.
 ### TinyASR GPU and language detection
 
 The native file decoder and speaker analysis use the [pinned TinyASR GPU sources](../ThirdParty/TinyASRGPU/UPSTREAM).
-They retain the [upstream notices](../ThirdParty/TinyASRGPU/NOTICE.md) and GPL-3.0-or-later license.
+The binary packages include the [engine notices](../ThirdParty/TinyASRGPU/NOTICE.md).
 The native CPU and streaming implementation uses [WhisperServer’s TinyASR ABI 11](../ThirdParty/TinyASR/UPSTREAM).
-The [language identification checkpoint](https://github.com/dkaraush/tinyasr/blob/fe093cb214523821999dc66caca0a5ba0d87c07e/models/tinylid.bin.gz)
+The [language identification checkpoint](https://github.com/dkaraush/tinyasr/blob/ded454fb883c967cbb970a866170ada4b7f85fc9/models/tinylid.bin.gz)
 and word filters are verified at build time. The filters are separate CC BY-SA 4.0 adaptations of
 Robyn Speer's wordfreq 3.1.1. See [credits](../ThirdParty/TinyASRGPU/ranking/README.md) and the
 [reproduction script](../ThirdParty/TinyASRGPU/ranking/build.py). The source ZIP includes the exact

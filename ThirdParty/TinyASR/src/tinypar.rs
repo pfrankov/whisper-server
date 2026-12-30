@@ -111,7 +111,7 @@ fn layer_norm(x: &[f32], w: &[f32], b: &[f32], out: &mut [f32]) {
 // --- Minimal zero-dep JSON header parser for TPAR4 ---
 
 fn find_json_str_array(s: &str, key: &str) -> Option<Vec<String>> {
-    let needle = alloc::format!("\"{}\":", key);
+    let needle = crate::compat::cat3("\"", key, "\":");
     let pos = s.find(&needle)? + needle.len();
     let rest = &s[pos..];
     let start = rest.find('[')? + 1;
@@ -128,7 +128,7 @@ fn find_json_str_array(s: &str, key: &str) -> Option<Vec<String>> {
 }
 
 fn find_json_f32(s: &str, key: &str) -> Option<f32> {
-    let needle = alloc::format!("\"{}\":", key);
+    let needle = crate::compat::cat3("\"", key, "\":");
     let pos = s.find(&needle)? + needle.len();
     let rest = s[pos..].trim_start();
     let end = rest.find(|c: char| !matches!(c, '0'..='9' | '.' | '-' | '+' | 'e' | 'E')).unwrap_or(rest.len());
@@ -145,7 +145,7 @@ struct TensorSpec {
 }
 
 fn find_json_usize(s: &str, key: &str) -> Option<usize> {
-    let needle = alloc::format!("\"{}\":", key);
+    let needle = crate::compat::cat3("\"", key, "\":");
     let pos = s.find(&needle)? + needle.len();
     let rest = s[pos..].trim_start();
     let end = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
@@ -153,7 +153,7 @@ fn find_json_usize(s: &str, key: &str) -> Option<usize> {
 }
 
 fn find_json_str(s: &str, key: &str) -> Option<String> {
-    let needle = alloc::format!("\"{}\":", key);
+    let needle = crate::compat::cat3("\"", key, "\":");
     let pos = s.find(&needle)? + needle.len();
     let rest = s[pos..].trim_start();
     if !rest.starts_with('"') {
@@ -164,6 +164,7 @@ fn find_json_str(s: &str, key: &str) -> Option<String> {
     Some(String::from(&after[..q2]))
 }
 
+#[cold]
 fn parse_tensors_header(hdr: &str) -> Option<Vec<TensorSpec>> {
     let pos = hdr.find("\"tensors\":")? + "\"tensors\":".len();
     let mut cur = &hdr[pos..];
@@ -193,6 +194,7 @@ fn parse_tensors_header(hdr: &str) -> Option<Vec<TensorSpec>> {
 }
 
 impl TinyPar {
+    #[cold]
     pub(crate) fn from_bytes(data: &[u8]) -> Result<TinyPar, &'static str> {
         if data.len() < 12 || &data[0..8] != b"TPAR4\0\0\0" {
             return Err("not a TPAR4 paragraph model");
@@ -319,20 +321,20 @@ impl TinyPar {
 
         let mut layers = Vec::with_capacity(N_LAYERS);
         for l in 0..N_LAYERS {
-            let p = alloc::format!("encoder.layers.{l}");
+            let p = crate::compat::cat_idx("encoder.layers.", l, "");
             layers.push(Layer {
-                qkv_w: Packed::from_rows(&take(&alloc::format!("{p}.self_attn.in_proj_weight"), 3 * D_MODEL * D_MODEL)?, 3 * D_MODEL, D_MODEL),
-                qkv_b: take(&alloc::format!("{p}.self_attn.in_proj_bias"), 3 * D_MODEL)?,
-                out_w: Packed::from_rows(&take(&alloc::format!("{p}.self_attn.out_proj.weight"), D_MODEL * D_MODEL)?, D_MODEL, D_MODEL),
-                out_b: take(&alloc::format!("{p}.self_attn.out_proj.bias"), D_MODEL)?,
-                ff1_w: Packed::from_rows(&take(&alloc::format!("{p}.linear1.weight"), FFN_DIM * D_MODEL)?, FFN_DIM, D_MODEL),
-                ff1_b: take(&alloc::format!("{p}.linear1.bias"), FFN_DIM)?,
-                ff2_w: Packed::from_rows(&take(&alloc::format!("{p}.linear2.weight"), D_MODEL * FFN_DIM)?, D_MODEL, FFN_DIM),
-                ff2_b: take(&alloc::format!("{p}.linear2.bias"), D_MODEL)?,
-                n1_w: take(&alloc::format!("{p}.norm1.weight"), D_MODEL)?,
-                n1_b: take(&alloc::format!("{p}.norm1.bias"), D_MODEL)?,
-                n2_w: take(&alloc::format!("{p}.norm2.weight"), D_MODEL)?,
-                n2_b: take(&alloc::format!("{p}.norm2.bias"), D_MODEL)?,
+                qkv_w: Packed::from_rows(&take(&crate::compat::cat2(&p, ".self_attn.in_proj_weight"), 3 * D_MODEL * D_MODEL)?, 3 * D_MODEL, D_MODEL),
+                qkv_b: take(&crate::compat::cat2(&p, ".self_attn.in_proj_bias"), 3 * D_MODEL)?,
+                out_w: Packed::from_rows(&take(&crate::compat::cat2(&p, ".self_attn.out_proj.weight"), D_MODEL * D_MODEL)?, D_MODEL, D_MODEL),
+                out_b: take(&crate::compat::cat2(&p, ".self_attn.out_proj.bias"), D_MODEL)?,
+                ff1_w: Packed::from_rows(&take(&crate::compat::cat2(&p, ".linear1.weight"), FFN_DIM * D_MODEL)?, FFN_DIM, D_MODEL),
+                ff1_b: take(&crate::compat::cat2(&p, ".linear1.bias"), FFN_DIM)?,
+                ff2_w: Packed::from_rows(&take(&crate::compat::cat2(&p, ".linear2.weight"), D_MODEL * FFN_DIM)?, D_MODEL, FFN_DIM),
+                ff2_b: take(&crate::compat::cat2(&p, ".linear2.bias"), D_MODEL)?,
+                n1_w: take(&crate::compat::cat2(&p, ".norm1.weight"), D_MODEL)?,
+                n1_b: take(&crate::compat::cat2(&p, ".norm1.bias"), D_MODEL)?,
+                n2_w: take(&crate::compat::cat2(&p, ".norm2.weight"), D_MODEL)?,
+                n2_b: take(&crate::compat::cat2(&p, ".norm2.bias"), D_MODEL)?,
             });
         }
 

@@ -172,7 +172,7 @@ The CUDA response reports `"device":"gpu"` and `"backend":"cuda"`. Query the mod
 
 ## Verify the catalog
 
-Run `./scripts/build_headless.sh --test` for the bundled file and live paths. To exercise every pack, use a checkout of [the pinned TinyASR revision](https://github.com/dkaraush/tinyasr/tree/fe093cb214523821999dc66caca0a5ba0d87c07e) with the model blobs available.
+Run `./scripts/build_headless.sh --test` for the bundled file and live paths. To exercise every pack, use a checkout of [the pinned TinyASR revision](https://github.com/dkaraush/tinyasr/tree/ded454fb883c967cbb970a866170ada4b7f85fc9) with the model blobs available.
 
 ```sh
 python3 scripts/test_tinyasr_packs.py .build/headless/whisper-server \

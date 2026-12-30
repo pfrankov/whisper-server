@@ -1,3 +1,4 @@
+// Modified for WhisperServer ABI 11. See UPSTREAM.
 //! tinylid's C ABI for Android (JNI shim), iOS (static lib) and WebAssembly. Declared in include/tinylid.h;
 //! the summary below uses void* for the model handle.
 //!
@@ -11,6 +12,8 @@
 //! void   tinylid_set_threads(void* m, uint32_t threads);      // before sharing m; std builds only
 //! void   tinylid_set_parallel_for(void* m, parallel_for, void* user, uint32_t threads); // the host's pool instead
 //! int32_t tinylid_predict_parallel(...);                   // tinylid_predict on those threads
+//! int32_t tinylid_detect(const void* m, const float* audio, size_t n, const char* candidates,
+//!                        char* lang_out, size_t lang_len, float* p_out); // the one language for tinyasr; 1 = found
 //! int32_t tinylid_restrict(const void* m, const float* probs, const char* langs, float* out);
 //!                         // probs limited to a comma-separated list of codes ("ru,en"); 0 = ok
 //! int32_t tinylid_set_vad(void* m, const uint8_t* silero, size_t len); // before sharing m; 0 = ok
@@ -218,6 +221,47 @@ pub unsafe extern "C" fn tinylid_restrict(h: *const Handle, probs: *const f32, l
     let r = h.model.restrict(&p, &allowed);
     unsafe { core::slice::from_raw_parts_mut(out, n) }.copy_from_slice(&r[..n]);
     0
+}
+
+/// The one language of the comma-separated `candidates` spoken in mono 16 kHz audio (see `Model::detect`), for
+/// `tinyasr_session_new` / `tinyasr_file_new`: its code, NUL-terminated, in `lang_out` (`lang_len` bytes), its
+/// probability in `p_out` (may be NULL). NULL or empty `candidates`: every language of the model. 1: found; 0: no
+/// speech, or no candidate the model knows; -1: a NULL pointer, `candidates` not UTF-8, or `lang_out` too small.
+/// `lang_out` is an empty string unless 1.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tinylid_detect(
+    h: *const Handle,
+    audio: *const f32,
+    n: usize,
+    candidates: *const core::ffi::c_char,
+    lang_out: *mut core::ffi::c_char,
+    lang_len: usize,
+    p_out: *mut f32,
+) -> i32 {
+    if lang_out.is_null() || lang_len == 0 {
+        return -1;
+    }
+    unsafe { *lang_out = 0 };
+    let Some(h) = (unsafe { h.as_ref() }) else { return -1 };
+    if audio.is_null() {
+        return -1;
+    }
+    let audio = unsafe { core::slice::from_raw_parts(audio, n) };
+    let list = if candidates.is_null() { Ok("") } else { unsafe { core::ffi::CStr::from_ptr(candidates) }.to_str() };
+    let Ok(list) = list else { return -1 };
+    let list: Vec<&str> = list.split(',').map(str::trim).filter(|c| !c.is_empty()).collect();
+    let Some((lang, p)) = h.model.detect(audio, &list) else { return 0 };
+    if lang.len() >= lang_len {
+        return -1;
+    }
+    unsafe {
+        core::ptr::copy_nonoverlapping(lang.as_ptr(), lang_out as *mut u8, lang.len());
+        *lang_out.add(lang.len()) = 0;
+        if !p_out.is_null() {
+            *p_out = p;
+        }
+    }
+    1
 }
 
 /// Whisper log-mel (n_mels x 3000, channel-major) of the first 30 s, for running Ear-style models.

@@ -194,7 +194,7 @@ pub unsafe extern "C" fn tinyasr_batch_next(
     let Some(emit) = emit else {
         return c"Missing text receiver".as_ptr();
     };
-    let Some(lang) = model.asr.lang_index(&batch.language) else {
+    let Ok(lang) = model.one_lang(&batch.language) else {
         return put(&mut batch.buffer, "Unsupported language");
     };
     let samples = unsafe { samples(pcm, n) };
@@ -288,8 +288,13 @@ pub unsafe extern "C" fn tinyasr_probe_language(
     if !x.iter().any(|s| s.abs() > 0.0001) {
         return ptr::null();
     }
-    let languages = crate::allowed(m, &[]);
-    let (tokens, code) = m.with_threads(|| m.full(x, &languages, 1, false));
+    let languages = super::candidates(m, "");
+    let Some((tokens, code)) = m.with_threads(|| {
+        let (front, frames) = m.asr.prepare_full_audio(x)?;
+        Some(m.asr.best_language(&front, frames, &languages, 1, false))
+    }) else {
+        return ptr::null();
+    };
     let Some(code) = code.filter(|_| tokens.iter().filter(|t| t.id != 12).count() >= 3) else {
         return ptr::null();
     };

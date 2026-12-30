@@ -2,16 +2,17 @@
 import argparse
 import gzip
 import hashlib
+import json
 from pathlib import Path
 import tempfile
 from urllib.request import urlopen
 
 
-REVISION = '890dcd172bbcb04db72b5539b44c519a920670a4'
+CATALOG = json.loads((Path(__file__).resolve().parents[1] / 'ThirdParty/TinyASRGPU/checkpoint.json').read_text())
+REVISION = CATALOG['revision']
+BUNDLED = next(pack for pack in CATALOG['models'] if pack['name'] == 'en-ru-uk.tzf')
 ASSETS = (
-    ('en-ru-uk.tzf', 33_400_935,
-     '5215d4e6c90b9c119f1267862d83833ba5b6ea9c28c5df4ebefe4265e26f2f53',
-     38_257_705, '78ab8bfdf294829dcc804ec9403283bb9ce4e69483ea59812c49ea5934b7ee69'),
+    (BUNDLED['name'], BUNDLED['gzipSize'], BUNDLED['gzipSha256'], BUNDLED['size'], BUNDLED['sha256']),
     ('silero_vad.onnx', 1_936_861,
      '4f4fd094f7d05a852d037c5c190c91fd2c0b87047f4f788da63ad7322e7fbc13',
      2_204_103, 'f6f4407b41e05e277e7f5cfd9b9ae957b1dfe763c6076a934734c0b448e09b31'),

@@ -1,5 +1,5 @@
 //! Kaldi features for the offline encoder. Adapted from dkaraush/tinyasr
-//! (GPL-3.0-or-later), see NOTICE.md. Each window sees 25 ms of reflected
+//! (Apache-2.0), see NOTICE.md. Each window sees 25 ms of reflected
 //! audio and produces 80 log-mel bands. The standard advance is 10 ms.
 
 use wide::f32x4;

@@ -173,6 +173,24 @@ def check_live(base, fixture):
         assert (wav.getframerate(), wav.getnchannels(), wav.getsampwidth()) == (16000, 1, 2)
         pcm = wav.readframes(wav.getnframes())
 
+    # The private C ABI must accept a session without a language. Upstream
+    # single-language constructors now reject an empty language tag.
+    with Client(base, query="model=tinyasr") as automatic:
+        automatic.socket.settimeout(60)
+        assert automatic.receive()["type"] == "ready"
+        for offset in range(0, len(pcm), 6400):
+            automatic.send(2, pcm[offset:offset + 6400])
+            time.sleep(0.04)
+        automatic.send(1, b'{"type":"finish"}')
+        committed = []
+        while (frame := automatic.receive())["type"] != "end":
+            assert frame["type"] == "transcript", frame
+            for event in frame["events"]:
+                if event["type"] == "commit":
+                    committed.extend(word["text"] for word in event["words"])
+        automatic.expect_close_and_eof()
+        assert "your country" in " ".join(committed).lower(), committed
+
     with Client(base, origin=base) as client:
         assert client.receive() == {"type": "ready", "sample_rate": 16000, "encoding": "pcm_s16le", "channels": 1}
         start = time.monotonic()

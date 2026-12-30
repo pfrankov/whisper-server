@@ -521,8 +521,9 @@ bash scripts/build_tinyasr.sh
 - The model becomes selectable in the menu and is listed in `GET /v1/models`
 
 ## License
-The combined app with TinyASR is distributed under [GPL-3.0-or-later](ThirdParty/TinyASR/LICENSE).
-Existing WhisperServer code remains available separately under the [MIT license](LICENSE).
-See [component notices and corresponding source](docs/distribution-licensing.md) for what applies to each part.
+WhisperServer is [MIT-licensed](LICENSE). The bundled [TinyASR](ThirdParty/TinyASR/UPSTREAM)
+and [TinyASR GPU](ThirdParty/TinyASRGPU/UPSTREAM) engines and TinyASR model files use
+[Apache 2.0](ThirdParty/TinyASR/LICENSE). See [component notices and source archives](docs/distribution-licensing.md)
+for third-party models, data and libraries.
 
 For development, see the [testing guide](TESTING.md) and [platform boundaries](docs/portability.md).

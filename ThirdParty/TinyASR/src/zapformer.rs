@@ -3,15 +3,14 @@
 //! Shares the TZF weight format, SIMD `Linear` / `gemm` kernels, Fbank front-end, and TDT + LSTM
 //! decoder/joiner with Zipformer2. Activations are row-major `t x channels`.
 
-use alloc::format;
 use alloc::vec;
 use alloc::vec::Vec;
 
 #[cfg(not(feature = "std"))]
 use crate::compat::{F32Ext, F64Ext};
-use crate::kernels::{Linear, Packed, QuantF, Weight, exp, gemm, gemm_into, ln, map, sigmoid};
+use crate::kernels::{Linear, Packed, Quant, QuantF, Weight, exp, gemm, gemm_attn_qk, gemm_attn_wv, ln, map, sigmoid, sigmoid_inplace};
 use crate::model::{Data, R, SHAPE, Tensors};
-use crate::pool::{copy, give, zeros};
+use crate::pool::{any, copy, give, zeros};
 
 const FW: usize = 19; // frequency width after the 3 front-end 3x3 convolutions
 const C3: usize = 128; // channels out of conv.5 / into ConvNeXt
@@ -24,11 +23,23 @@ fn softplus(x: f32) -> f32 {
 
 /// Swash(x) = 0.25 * softplus(4*x - 1.0) - 0.08 * x - 0.07831542175, in place.
 fn swash(x: &mut [f32]) {
+    #[cfg(any(target_arch = "aarch64", all(target_arch = "wasm32", target_feature = "simd128")))]
+    let x = {
+        let n = x.len() / 4 * 4;
+        crate::kernels::swash4(&mut x[..n]);
+        &mut x[n..]
+    };
     map(x, |v| 0.25 * softplus(4.0 * v - 1.0) - 0.08 * v - 0.078_315_42);
 }
 
 /// SiLU(x) = x * sigmoid(x), in place.
 fn silu(x: &mut [f32]) {
+    #[cfg(any(target_arch = "aarch64", all(target_arch = "wasm32", target_feature = "simd128")))]
+    let x = {
+        let n = x.len() / 4 * 4;
+        crate::kernels::silu4(&mut x[..n]);
+        &mut x[n..]
+    };
     map(x, |v| v * sigmoid(v));
 }
 
@@ -49,17 +60,46 @@ fn transpose_2d(x: &[f32], rows: usize, cols: usize) -> Vec<f32> {
     y
 }
 
-/// Depthwise tap accumulation: `a[c] = bias[c] + sum_k w_k[c] * x_k[c]`.
-fn taps<'a>(a: &mut [f32], b: Option<&[f32]>, it: impl Iterator<Item = (&'a [f32], &'a [f32])>) {
-    match b {
-        Some(bias) => a.copy_from_slice(bias),
-        None => a.fill(0.0),
-    }
-    for (w, x) in it {
-        for ((o, &wi), &xi) in a.iter_mut().zip(w).zip(x) {
-            *o += wi * xi;
+/// Depthwise tap accumulation: `a[c] = bias[c] + sum_k w_k[c] * x_k[c]`, register-blocked in chunks of 64/16 channels.
+#[inline(always)]
+fn taps<'a>(a: &mut [f32], b: Option<&[f32]>, it: impl Iterator<Item = (&'a [f32], &'a [f32])> + Clone) {
+    #[inline(always)]
+    fn block<'a, const B: usize>(out: &mut [f32], init: Option<&[f32]>, c0: usize, it: impl Iterator<Item = (&'a [f32], &'a [f32])>) {
+        let mut acc: [f32; B] = match init {
+            Some(bias) => bias[c0..c0 + B].try_into().unwrap(),
+            None => [0.0; B],
+        };
+        for (w, x) in it {
+            let (w, x): (&[f32; B], &[f32; B]) = (w[c0..c0 + B].try_into().unwrap(), x[c0..c0 + B].try_into().unwrap());
+            for l in 0..B {
+                acc[l] += w[l] * x[l];
+            }
         }
+        out[c0..c0 + B].copy_from_slice(&acc);
     }
+    crate::kernels::vector(#[inline(always)] || {
+        let d = a.len();
+        let mut c0 = 0;
+        while c0 + 64 <= d {
+            block::<64>(a, b, c0, it.clone());
+            c0 += 64;
+        }
+        while c0 + 16 <= d {
+            block::<16>(a, b, c0, it.clone());
+            c0 += 16;
+        }
+        if c0 < d {
+            match b {
+                Some(bias) => a[c0..].copy_from_slice(&bias[c0..]),
+                None => a[c0..].fill(0.0),
+            }
+            for (w, x) in it {
+                for ((o, &wi), &xi) in a[c0..].iter_mut().zip(&w[c0..]).zip(&x[c0..]) {
+                    *o += wi * xi;
+                }
+            }
+        }
+    });
 }
 
 // ---------------------------------------------------------------------------------------------- norms
@@ -71,8 +111,8 @@ struct RmsNorm {
 
 impl RmsNorm {
     fn load(w: &mut Tensors, k: &str) -> R<Self> {
-        let scale = w.scalar(&format!("{k}.scale"))?;
-        let eps = w.scalar(&format!("{k}.eps"))?;
+        let scale = w.scalar(&crate::compat::cat2(k, ".scale"))?;
+        let eps = w.scalar(&crate::compat::cat2(k, ".eps"))?;
         if !scale.is_finite() || !eps.is_finite() {
             return Err(SHAPE);
         }
@@ -82,10 +122,7 @@ impl RmsNorm {
     fn apply(&self, x: &mut [f32], d: usize) {
         let inv_d = 1.0 / d as f32;
         for row in x.chunks_exact_mut(d) {
-            let mut s = 0.0f32;
-            for &v in row.iter() {
-                s += v * v;
-            }
+            let s = crate::kernels::sum_sq(row);
             let mult = self.scale / (s * inv_d + self.eps2).sqrt();
             for v in row.iter_mut() {
                 *v *= mult;
@@ -103,10 +140,10 @@ struct CausalSeqNorm {
 
 impl CausalSeqNorm {
     fn load(w: &mut Tensors, k: &str) -> R<Self> {
-        let scale = w.scalar(&format!("{k}.scale"))?;
-        let offset = w.scalar(&format!("{k}.offset"))?;
-        let ballast_rms = w.scalar(&format!("{k}.ballast_rms"))?;
-        let bf_raw = w.scalar(&format!("{k}.ballast_frames"))?;
+        let scale = w.scalar(&crate::compat::cat2(k, ".scale"))?;
+        let offset = w.scalar(&crate::compat::cat2(k, ".offset"))?;
+        let ballast_rms = w.scalar(&crate::compat::cat2(k, ".ballast_rms"))?;
+        let bf_raw = w.scalar(&crate::compat::cat2(k, ".ballast_frames"))?;
         if !scale.is_finite() || !offset.is_finite() || !ballast_rms.is_finite() || !bf_raw.is_finite() {
             return Err(SHAPE);
         }
@@ -119,10 +156,7 @@ impl CausalSeqNorm {
         let inv_d = 1.0 / d as f32;
         let mut run = self.ballast_sum;
         for (t, row) in x.chunks_exact_mut(d).enumerate() {
-            let mut s = 0.0f32;
-            for &v in row.iter() {
-                s += v * v;
-            }
+            let s = crate::kernels::sum_sq(row);
             run += s * inv_d;
             let len = self.ballast_frames + (t + 1) as f32;
             let mult = self.scale * (len / run.max(1e-12)).sqrt() + self.offset;
@@ -193,6 +227,7 @@ fn conv3_swash<const CIN: usize>(
 }
 
 impl ZapEmbed {
+    #[cold]
     fn load(w: &mut Tensors, d0: usize) -> R<Self> {
         let (od, odata) = w.take("encoder_embed.out.weight")?;
         let ok = FW * C3;
@@ -294,27 +329,28 @@ fn angular_freq_basis(t: usize) -> Vec<f32> {
     let n_lags = 2 * t - 1;
     let nf2 = 2 * NUM_FREQS;
     let mut basis = vec![0.0f32; n_lags * nf2];
-    for idx in 0..n_lags {
-        let dt = (idx as isize - (t as isize - 1)) as f64;
-        let row = &mut basis[idx * nf2..(idx + 1) * nf2];
-        if dt == 0.0 {
-            for k in 0..NUM_FREQS {
-                row[k] = 1.0;
-                row[NUM_FREQS + k] = 0.0;
-            }
-        } else {
-            let t2 = dt * dt;
-            for k in 0..NUM_FREQS {
-                let c = freqs[k];
-                let ang = c * dt;
-                let ang_r = (c - wr[k]) * dt;
-                let ang_l = (c + wl[k]) * dt;
-                let inv_sf = 1.0 / sf[k];
-                let re = ((ang.cos() - ang_r.cos()) / (wr[k] * t2) + (ang.cos() - ang_l.cos()) / (wl[k] * t2)) * inv_sf;
-                let im = ((ang.sin() - ang_r.sin()) / (wr[k] * t2) + (ang.sin() - ang_l.sin()) / (wl[k] * t2)) * inv_sf;
-                row[k] = re as f32;
-                row[NUM_FREQS + k] = im as f32;
-            }
+    let zero_idx = t - 1;
+    for k in 0..NUM_FREQS {
+        basis[zero_idx * nf2 + k] = 1.0;
+    }
+    // Exact symmetry: re(-dt) = re(dt), im(-dt) = -im(dt) -> half the cos/sin evaluations.
+    for d in 1..t {
+        let dt = d as f64;
+        let t2 = dt * dt;
+        let pos_off = (zero_idx + d) * nf2;
+        let neg_off = (zero_idx - d) * nf2;
+        for k in 0..NUM_FREQS {
+            let c = freqs[k];
+            let ang = c * dt;
+            let ang_r = (c - wr[k]) * dt;
+            let ang_l = (c + wl[k]) * dt;
+            let inv_sf = 1.0 / sf[k];
+            let re = (((ang.cos() - ang_r.cos()) / (wr[k] * t2) + (ang.cos() - ang_l.cos()) / (wl[k] * t2)) * inv_sf) as f32;
+            let im = (((ang.sin() - ang_r.sin()) / (wr[k] * t2) + (ang.sin() - ang_l.sin()) / (wl[k] * t2)) * inv_sf) as f32;
+            basis[pos_off + k] = re;
+            basis[pos_off + NUM_FREQS + k] = im;
+            basis[neg_off + k] = re;
+            basis[neg_off + NUM_FREQS + k] = -im;
         }
     }
     basis
@@ -329,8 +365,8 @@ struct ZapFfn {
 
 impl ZapFfn {
     fn load(w: &mut Tensors, p: &str, dim: usize) -> R<Self> {
-        let in_proj = w.linear(&format!("{p}.in_proj"), true, None, dim)?;
-        let out_proj = w.linear(&format!("{p}.out_proj"), true, Some(dim), in_proj.n())?;
+        let in_proj = w.linear(&crate::compat::cat2(p, ".in_proj"), true, None, dim)?;
+        let out_proj = w.linear(&crate::compat::cat2(p, ".out_proj"), true, Some(dim), in_proj.n())?;
         Ok(Self { in_proj, out_proj })
     }
 
@@ -355,10 +391,10 @@ struct ZapConv {
 impl ZapConv {
     fn load(w: &mut Tensors, p: &str, dim: usize, kernel: usize) -> R<Self> {
         Ok(Self {
-            in_proj: w.linear(&format!("{p}.in_proj"), true, Some(2 * dim), dim)?,
-            dw_w: transpose_2d(&w.vec(&format!("{p}.depthwise_conv.weight"), dim * kernel)?, dim, kernel),
-            wm_w: w.vec(&format!("{p}.weighted_mean.weights"), dim)?,
-            out_proj: w.linear(&format!("{p}.out_proj"), true, Some(dim), dim)?,
+            in_proj: w.linear(&crate::compat::cat2(p, ".in_proj"), true, Some(2 * dim), dim)?,
+            dw_w: transpose_2d(&w.vec(&crate::compat::cat2(p, ".depthwise_conv.weight"), dim * kernel)?, dim, kernel),
+            wm_w: w.vec(&crate::compat::cat2(p, ".weighted_mean.weights"), dim)?,
+            out_proj: w.linear(&crate::compat::cat2(p, ".out_proj"), true, Some(dim), dim)?,
             dim,
             kernel,
         })
@@ -376,21 +412,19 @@ impl ZapConv {
         let xy = self.in_proj.apply(&xs, t);
         give(xs);
 
-        // Split (x_part, y_gate) and compute causal cumsum for weighted_mean
-        let mut x_part = zeros(t * d);
-        let mut y_gate = zeros(t * d);
+        // Split (x_part, y_gate) and vectorize sigmoid on y_gate
+        let mut x_part = any(t * d);
+        let mut y_gate = any(t * d);
         for i in 0..t {
             let src = &xy[i * 2 * d..(i + 1) * 2 * d];
             x_part[i * d..(i + 1) * d].copy_from_slice(&src[..d]);
-            let yg = &mut y_gate[i * d..(i + 1) * d];
-            for c in 0..d {
-                yg[c] = sigmoid(src[d + c]);
-            }
+            y_gate[i * d..(i + 1) * d].copy_from_slice(&src[d..2 * d]);
         }
         give(xy);
+        sigmoid_inplace(&mut y_gate);
 
         // Causal depthwise conv1d + causal weighted mean, then multiply by y_gate
-        let mut h = zeros(t * d);
+        let mut h = any(t * d);
         let mut cumsum = vec![0.0f32; d];
         for i in 0..t {
             let cur = &x_part[i * d..(i + 1) * d];
@@ -441,12 +475,12 @@ impl ZapAttn {
     fn load(w: &mut Tensors, p: &str, dim: usize, heads: usize, qd: usize, pd: usize, vd: usize) -> R<Self> {
         let nf2 = 2 * NUM_FREQS;
         Ok(Self {
-            in_norm: RmsNorm::load(w, &format!("{p}.in_norm"))?,
-            qkp_in_proj: w.linear(&format!("{p}.qkp_in_proj"), true, Some(heads * (2 * qd + pd)), dim)?,
-            rel_w: w.vec(&format!("{p}.rel_pos.weight"), heads * pd * nf2)?,
-            vg_in_proj: w.linear(&format!("{p}.vg_in_proj"), true, Some(3 * heads * vd), dim)?,
-            wm_w: w.vec(&format!("{p}.weighted_mean.weights"), heads * vd)?,
-            out_proj: w.linear(&format!("{p}.out_proj"), true, Some(dim), heads * vd)?,
+            in_norm: RmsNorm::load(w, &crate::compat::cat2(p, ".in_norm"))?,
+            qkp_in_proj: w.linear(&crate::compat::cat2(p, ".qkp_in_proj"), true, Some(heads * (2 * qd + pd)), dim)?,
+            rel_w: w.vec(&crate::compat::cat2(p, ".rel_pos.weight"), heads * pd * nf2)?,
+            vg_in_proj: w.linear(&crate::compat::cat2(p, ".vg_in_proj"), true, Some(3 * heads * vd), dim)?,
+            wm_w: w.vec(&crate::compat::cat2(p, ".weighted_mean.weights"), heads * vd)?,
+            out_proj: w.linear(&crate::compat::cat2(p, ".out_proj"), true, Some(dim), heads * vd)?,
             heads,
             qd,
             pd,
@@ -460,7 +494,7 @@ impl ZapAttn {
         x_vg: &[f32],
         t: usize,
         dim: usize,
-        basis: &[f32], // (2*t - 1) x (2*NUM_FREQS)
+        basis_p: &Packed, // packed (2*t - 1) x (2*NUM_FREQS)
         chunk_s: usize, // 0 = full context, >0 = chunk size at this stack's rate
         left_chunks: usize,
     ) -> Vec<f32> {
@@ -468,7 +502,6 @@ impl ZapAttn {
         let qdim = h * qd;
         let vdim = h * vd;
         let qkp_dim = 2 * qdim + h * pd;
-        let nf2 = 2 * NUM_FREQS;
         let n_lags = 2 * t - 1;
 
         let mut xq = copy(x_qkp);
@@ -477,27 +510,29 @@ impl ZapAttn {
         give(xq);
 
         // Precompute rel_w_basis = rel_w @ basis.T: (h * pd) x n_lags
-        // gemm(a (m x k), m, Packed(n x k), None) -> (m x n)
-        let basis_p = Packed::from_rows(basis, n_lags, nf2);
-        let rwb = gemm(&self.rel_w, h * pd, &basis_p, None);
+        let rwb = gemm(&self.rel_w, h * pd, basis_p, None);
 
-        // Value & gates: vg_in_proj(x_vg) -> (t x 3*vdim)
+        // Value & gates: vg_in_proj(x_vg) -> (t x 3*vdim), vectorized sigmoid
         let vg = self.vg_in_proj.apply(x_vg, t);
-        let mut v_all = zeros(t * vdim);
-        let mut g_out = zeros(t * vdim);
+        let mut v_all = any(t * vdim);
+        let mut g_in = any(t * vdim);
+        let mut g_out = any(t * vdim);
         for i in 0..t {
             let src = &vg[i * 3 * vdim..(i + 1) * 3 * vdim];
-            let vd_dst = &mut v_all[i * vdim..(i + 1) * vdim];
-            let go_dst = &mut g_out[i * vdim..(i + 1) * vdim];
-            for c in 0..vdim {
-                vd_dst[c] = src[c] * sigmoid(src[vdim + c]);
-                go_dst[c] = sigmoid(src[2 * vdim + c]);
-            }
+            v_all[i * vdim..(i + 1) * vdim].copy_from_slice(&src[..vdim]);
+            g_in[i * vdim..(i + 1) * vdim].copy_from_slice(&src[vdim..2 * vdim]);
+            g_out[i * vdim..(i + 1) * vdim].copy_from_slice(&src[2 * vdim..3 * vdim]);
         }
         give(vg);
+        sigmoid_inplace(&mut g_in);
+        sigmoid_inplace(&mut g_out);
+        for (v, &g) in v_all.iter_mut().zip(&g_in) {
+            *v *= g;
+        }
+        give(g_in);
 
         // Causal weighted mean over gated v_all
-        let mut wm = zeros(t * vdim);
+        let mut wm = any(t * vdim);
         let mut cumsum = vec![0.0f32; vdim];
         for i in 0..t {
             let vrow = &v_all[i * vdim..(i + 1) * vdim];
@@ -511,36 +546,28 @@ impl ZapAttn {
 
         // Per-head Q, K*scale, P, V -> attention -> out_v (t x vdim)
         let k_scale = 1.0 / (qd as f32).sqrt();
-        let mut out_v = zeros(t * vdim);
+        let mut out_v = any(t * vdim);
 
-        // Process heads (can run in parallel over heads via par::for_each if desired; each head is independent!)
-        let mut head_outs = vec![vec![0.0f32; t * vd]; h];
-        crate::par::chunks_mut(&mut head_outs, 1, h * t * t * (qd + vd), |hi, slice| {
-            let out_h = &mut slice[0];
-            let mut qh = zeros(t * qd);
-            let mut kh = zeros(t * qd);
-            let mut ph = zeros(t * pd);
-            let mut vh = zeros(t * vd);
+        let mut head_outs = any(h * t * vd);
+        crate::par::chunks_mut(&mut head_outs, t * vd, h * t * t * (qd + vd), |hi, out_h| {
+            let mut qh = any(t * qd);
+            let mut ph = any(t * pd);
             for i in 0..t {
                 let row = &qkp[i * qkp_dim..(i + 1) * qkp_dim];
-                qh[i * qd..(i + 1) * qd].copy_from_slice(&row[hi * qd..(hi + 1) * qd]);
-                let ks = &row[qdim + hi * qd..qdim + (hi + 1) * qd];
-                let kd = &mut kh[i * qd..(i + 1) * qd];
+                let qs = &row[hi * qd..(hi + 1) * qd];
+                let qd_dst = &mut qh[i * qd..(i + 1) * qd];
                 for c in 0..qd {
-                    kd[c] = ks[c] * k_scale;
+                    qd_dst[c] = qs[c] * k_scale;
                 }
                 ph[i * pd..(i + 1) * pd].copy_from_slice(&row[2 * qdim + hi * pd..2 * qdim + (hi + 1) * pd]);
-                vh[i * vd..(i + 1) * vd].copy_from_slice(&v_all[i * vdim + hi * vd..i * vdim + (hi + 1) * vd]);
             }
 
-            // scores = qh @ kh^T: (t x t)
-            let kh_p = Packed::from_rows(&kh, t, qd);
-            let mut scores = gemm(&qh, t, &kh_p, None);
+            // scores = (qh * k_scale) @ kh^T: (t x t)
+            let mut scores = gemm_attn_qk(&qh, t, &qkp, t, qd, qkp_dim, qdim + hi * qd);
 
-            // pos_all = ph @ rwb_h: ph is (t x pd), rwb_h is (pd x n_lags) -> transpose rwb_h to (n_lags x pd)
+            // pos_all = ph @ rwb_h: ph is (t x pd), rwb_h is (pd x n_lags)
             let rwb_h = &rwb[hi * pd * n_lags..(hi + 1) * pd * n_lags];
-            let rwb_ht = transpose_2d(rwb_h, pd, n_lags);
-            let rwb_p = Packed::from_rows(&rwb_ht, n_lags, pd);
+            let rwb_p = Packed::from_cols(rwb_h, pd, n_lags);
             let pos_all = gemm(&ph, t, &rwb_p, None);
 
             // Add strided pos_scores, apply chunk mask if streaming, softmax each row
@@ -554,43 +581,33 @@ impl ZapAttn {
                 } else {
                     (0, t)
                 };
-                let mut mx = f32::NEG_INFINITY;
-                for j in 0..t {
-                    let mut v = srow[j] + prow[j];
-                    if j < lo_j || j >= hi_j {
-                        v = -1000.0;
+                if lo_j == 0 && hi_j == t {
+                    for j in 0..t {
+                        srow[j] += prow[j];
                     }
-                    srow[j] = v;
-                    if v > mx {
-                        mx = v;
+                } else {
+                    for j in 0..t {
+                        srow[j] = if j < lo_j || j >= hi_j { -1000.0 } else { srow[j] + prow[j] };
                     }
                 }
-                let mut sum = 0.0f32;
-                for j in 0..t {
-                    let e = exp(srow[j] - mx);
-                    srow[j] = e;
-                    sum += e;
-                }
-                let inv = 1.0 / sum;
-                for j in 0..t {
-                    srow[j] *= inv;
-                }
+                crate::kernels::softmax_inplace(srow);
             }
 
-            // out_h = scores (t x t) @ vh (t x vd) -> gemm needs vh^T (vd x t)
-            let vht = transpose_2d(&vh, t, vd);
-            let vht_p = Packed::from_rows(&vht, vd, t);
-            gemm_into(&scores, t, &vht_p, None, out_h);
+            // out_h = scores (t x t) @ vh (t x vd)
+            let oh = gemm_attn_wv(&scores, t, t, &v_all, vd, vdim, hi * vd);
+            out_h.copy_from_slice(&oh);
+            give(oh);
 
-            [qh, kh, ph, vh, scores, pos_all].into_iter().for_each(give);
+            [qh, ph, scores, pos_all].into_iter().for_each(give);
         });
 
         for hi in 0..h {
-            let oh = &head_outs[hi];
+            let oh = &head_outs[hi * t * vd..(hi + 1) * t * vd];
             for i in 0..t {
                 out_v[i * vdim + hi * vd..i * vdim + (hi + 1) * vd].copy_from_slice(&oh[i * vd..(i + 1) * vd]);
             }
         }
+        give(head_outs);
         give(qkp);
         give(rwb);
         give(v_all);
@@ -621,7 +638,7 @@ impl ZapLayer {
         src: &mut [f32],
         t: usize,
         dim: usize,
-        basis: &[f32],
+        basis_p: &Packed,
         chunk_s: usize,
         left_chunks: usize,
     ) {
@@ -633,7 +650,7 @@ impl ZapLayer {
         give(f1);
 
         // self_attn(src_pre_ff1 = src_orig, src)
-        let sa = self.attn.forward(&src_orig, src, t, dim, basis, chunk_s, left_chunks);
+        let sa = self.attn.forward(&src_orig, src, t, dim, basis_p, chunk_s, left_chunks);
         add(src, &sa);
         give(sa);
 
@@ -690,8 +707,9 @@ impl ZapStack {
         }
 
         let basis = angular_freq_basis(t);
+        let basis_p = Packed::from_rows(&basis, 2 * t - 1, 2 * NUM_FREQS);
         for (l, layer) in self.layers.iter().enumerate() {
-            layer.forward(&mut src, t, dim, &basis, chunk_s, left_chunks);
+            layer.forward(&mut src, t, dim, &basis_p, chunk_s, left_chunks);
             let rl = self.residual_scales[l + 1];
             for (b, &s) in bypass.iter_mut().zip(&src) {
                 *b += rl * s;
@@ -720,6 +738,7 @@ pub struct ZapEncoder {
 }
 
 impl ZapEncoder {
+    #[cold]
     pub(crate) fn load(w: &mut Tensors) -> R<Self> {
         let ns = w.c("n_stacks", 1, 16)?;
         let d0 = w.c("encoder_dim.0", 4, 4096)?;
@@ -733,7 +752,7 @@ impl ZapEncoder {
         let mut stacks = Vec::with_capacity(ns);
         let mut ds_max = 1usize;
         for s in 0..ns {
-            let g = |w: &Tensors, k: &str, lo, hi| w.c(&format!("{k}.{s}"), lo, hi);
+            let g = |w: &Tensors, k: &str, lo, hi| w.c(&crate::compat::cat_idx(&crate::compat::cat2(k, "."), s, ""), lo, hi);
             let dim = g(w, "encoder_dim", 4, 4096)?;
             let nl = g(w, "num_encoder_layers", 1, 64)?;
             let ds = g(w, "downsampling_factor", 1, 64)?;
@@ -744,38 +763,50 @@ impl ZapEncoder {
             let kernel = g(w, "cnn_module_kernel", 0, 255)?;
             ds_max = ds_max.max(ds);
 
-            let base = format!("encoder.encoders.{s}");
+            let base = crate::compat::cat_idx("encoder.encoders.", s, "");
             let full_dim = d0.checked_mul(ds).ok_or(SHAPE)?;
             // Load proj.weight once as f32 (or dequantized) and pack BOTH proj and proj_t
-            let (pd_dims, pdata) = w.take(&format!("{base}.proj.weight"))?;
+            let (pd_dims, pdata) = w.take(&crate::compat::cat2(&base, ".proj.weight"))?;
             if pd_dims.first() != Some(&dim) || pd_dims[1..].iter().product::<usize>() != full_dim {
                 return Err(SHAPE);
             }
-            let pw_f32 = pdata.f32(&pd_dims);
-            let pwt_f32 = transpose_2d(&pw_f32, dim, full_dim);
-            let proj = Linear { w: Weight::F32(Packed::from_rows(&pw_f32, dim, full_dim)), b: None };
-            let proj_t = Linear { w: Weight::F32(Packed::from_rows(&pwt_f32, full_dim, dim)), b: None };
+            let (proj, proj_t) = match pdata {
+                Data::Int(q) if q.row == full_dim && q.group % 16 == 0 => {
+                    let proj_w = Weight::Int(Quant::new(dim, full_dim, q.group, q.bits == 4, |j, p| q.code(j, p), |j, c| q.scale(j, c * q.group)));
+                    let pw_f32 = Data::Int(q).f32(&pd_dims);
+                    let pwt_f32 = transpose_2d(&pw_f32, dim, full_dim);
+                    (Linear { w: proj_w, b: None }, Linear { w: Weight::F32(Packed::from_rows(&pwt_f32, full_dim, dim)), b: None })
+                }
+                data => {
+                    let pw_f32 = data.f32(&pd_dims);
+                    let pwt_f32 = transpose_2d(&pw_f32, dim, full_dim);
+                    (
+                        Linear { w: Weight::F32(Packed::from_rows(&pw_f32, dim, full_dim)), b: None },
+                        Linear { w: Weight::F32(Packed::from_rows(&pwt_f32, full_dim, dim)), b: None },
+                    )
+                }
+            };
 
-            let input_scale = w.scalar(&format!("{base}.input_scale"))?;
+            let input_scale = w.scalar(&crate::compat::cat2(&base, ".input_scale"))?;
             if !input_scale.is_finite() {
                 return Err(SHAPE);
             }
-            let residual_scales = w.vec(&format!("{base}.residual_scales"), nl + 1)?;
+            let residual_scales = w.vec(&crate::compat::cat2(&base, ".residual_scales"), nl + 1)?;
 
             let mut layers = Vec::with_capacity(nl);
             for l in 0..nl {
-                let p = format!("{base}.layers.{l}");
-                let ff1 = ZapFfn::load(w, &format!("{p}.feed_forward1"), dim)?;
-                let attn = ZapAttn::load(w, &format!("{p}.self_attn"), dim, heads, qd, pd, vd)?;
+                let p = crate::compat::cat_idx(&crate::compat::cat2(&base, ".layers."), l, "");
+                let ff1 = ZapFfn::load(w, &crate::compat::cat2(&p, ".feed_forward1"), dim)?;
+                let attn = ZapAttn::load(w, &crate::compat::cat2(&p, ".self_attn"), dim, heads, qd, pd, vd)?;
                 let (conv, ff2) = if kernel > 0 {
                     (
-                        Some(ZapConv::load(w, &format!("{p}.conv_module"), dim, kernel)?),
-                        Some(ZapFfn::load(w, &format!("{p}.feed_forward2"), dim)?),
+                        Some(ZapConv::load(w, &crate::compat::cat2(&p, ".conv_module"), dim, kernel)?),
+                        Some(ZapFfn::load(w, &crate::compat::cat2(&p, ".feed_forward2"), dim)?),
                     )
                 } else {
                     (None, None)
                 };
-                let norm = CausalSeqNorm::load(w, &format!("{p}.norm"))?;
+                let norm = CausalSeqNorm::load(w, &crate::compat::cat2(&p, ".norm"))?;
                 layers.push(ZapLayer { ff1, attn, conv, ff2, norm });
             }
 

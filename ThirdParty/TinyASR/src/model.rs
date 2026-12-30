@@ -1,3 +1,4 @@
+// Modified for WhisperServer ABI 11. See UPSTREAM.
 //! Zipformer2 (icefall, causal) encoder, stateless RNN-T decoder and joiner.
 //!
 //! Activations are row-major `t x channels`. One set of weights runs both ways:
@@ -7,6 +8,7 @@
 //!   carrying the attention keys/values, the nonlinear-attention input and the convolution tails between chunks,
 //!   as icefall's `streaming_forward` and the sherpa-onnx export do.
 
+use alloc::borrow::Cow;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
 use alloc::vec;
@@ -16,15 +18,58 @@ use alloc::vec::Vec;
 use crate::compat::F32Ext;
 use crate::fbank::{BINS, Fbank};
 use crate::pool::{copy, give, zeros};
-use crate::kernels::{Linear, Packed, Quant, QuantF, Weight, exp, gemm, ln, sigmoid, tanh};
-use alloc::format;
+use crate::kernels::{Linear, Packed, Quant, QuantF, Weight, exp, gemm_attn_qk, gemm_attn_wv, ln, sigmoid, tanh};
 
 // ---------------------------------------------------------------------------------------------- weights
+
+enum Source<'a> {
+    Bytes(&'a [u8]),
+    #[cfg(feature = "std")]
+    File(std::fs::File),
+}
+
+impl<'a> Source<'a> {
+    fn read_slice(&mut self, off: u64, len: usize) -> R<Cow<'a, [u8]>> {
+        match self {
+            Source::Bytes(b) => {
+                let s = off as usize;
+                let e = s.checked_add(len).ok_or(TRUNCATED)?;
+                Ok(Cow::Borrowed(b.get(s..e).ok_or(TRUNCATED)?))
+            }
+            #[cfg(feature = "std")]
+            Source::File(f) => {
+                use std::io::{Read, Seek, SeekFrom};
+                f.seek(SeekFrom::Start(off)).map_err(|_| TRUNCATED)?;
+                let mut buf = vec![0u8; len];
+                f.read_exact(&mut buf).map_err(|_| TRUNCATED)?;
+                Ok(Cow::Owned(buf))
+            }
+        }
+    }
+}
+
+enum TensorMeta {
+    F32 {
+        off: u64,
+        len: usize,
+    },
+    Int {
+        bits: u8,
+        group: usize,
+        row: usize,
+        raw_off: u64,
+        raw_len: usize,
+        scale_off: u64,
+        scale_len: usize,
+        st: u8,
+    },
+}
 
 pub struct Tensors<'a> {
     pub(crate) cfg: BTreeMap<String, i32>,
     pub(crate) text: BTreeMap<String, String>, // TZF3: text settings (language codes and rules)
-    t: BTreeMap<String, (Vec<usize>, Data<'a>)>,
+    t: BTreeMap<String, (Vec<usize>, TensorMeta)>,
+    src: Source<'a>,
     pub pieces: Vec<String>,
 }
 
@@ -36,11 +81,11 @@ pub(crate) enum Data<'a> {
 
 /// Integer codes, still as in the file (read where needed, never unpacked whole).
 pub(crate) struct Ints<'a> {
-    bits: u8,
-    group: usize,
-    row: usize, // padded row length (multiple of group)
+    pub(crate) bits: u8,
+    pub(crate) group: usize,
+    pub(crate) row: usize, // padded row length (multiple of group)
     scale: Vec<f32>,
-    raw: &'a [u8], // rows x row codes: int8, or int4 offset by 8, two per byte (low nibble first)
+    raw: Cow<'a, [u8]>, // rows x row codes: int8, or int4 offset by 8, two per byte (low nibble first)
 }
 
 impl Ints<'_> {
@@ -125,35 +170,102 @@ const MISSING: &str = "model file: a tensor is missing (corrupted or wrong versi
 pub(crate) const SHAPE: &str = "model file: a tensor has an unexpected shape (corrupted or wrong version?)";
 const SETTING: &str = "model file: a setting is missing or out of range (corrupted or wrong version?)";
 
-struct Rd<'a> {
-    b: &'a [u8],
-    p: usize,
+enum Cursor<'a> {
+    Bytes(&'a [u8], usize),
+    #[cfg(feature = "std")]
+    File(std::io::BufReader<std::fs::File>, u64, u64),
 }
 
-impl<'a> Rd<'a> {
-    fn take(&mut self, n: usize) -> R<&'a [u8]> {
-        let end = self.p.checked_add(n).ok_or(TRUNCATED)?;
-        let s = self.b.get(self.p..end).ok_or(TRUNCATED)?;
-        self.p = end;
-        Ok(s)
+impl<'a> Cursor<'a> {
+    fn pos(&self) -> u64 {
+        match self {
+            Cursor::Bytes(_, p) => *p as u64,
+            #[cfg(feature = "std")]
+            Cursor::File(_, p, _) => *p,
+        }
     }
-    fn align4(&mut self) {
-        self.p = self.p.saturating_add((4 - self.p % 4) % 4);
+    fn read_exact(&mut self, dst: &mut [u8]) -> R<()> {
+        match self {
+            Cursor::Bytes(b, p) => {
+                let end = p.checked_add(dst.len()).ok_or(TRUNCATED)?;
+                dst.copy_from_slice(b.get(*p..end).ok_or(TRUNCATED)?);
+                *p = end;
+                Ok(())
+            }
+            #[cfg(feature = "std")]
+            Cursor::File(r, p, len) => {
+                use std::io::Read;
+                let end = p.checked_add(dst.len() as u64).ok_or(TRUNCATED)?;
+                if end > *len {
+                    return Err(TRUNCATED);
+                }
+                r.read_exact(dst).map_err(|_| TRUNCATED)?;
+                *p = end;
+                Ok(())
+            }
+        }
+    }
+    fn skip(&mut self, n: usize) -> R<u64> {
+        let start = self.pos();
+        match self {
+            Cursor::Bytes(b, p) => {
+                let end = p.checked_add(n).ok_or(TRUNCATED)?;
+                if end > b.len() {
+                    return Err(TRUNCATED);
+                }
+                *p = end;
+            }
+            #[cfg(feature = "std")]
+            Cursor::File(r, p, len) => {
+                let end = p.checked_add(n as u64).ok_or(TRUNCATED)?;
+                if end > *len {
+                    return Err(TRUNCATED);
+                }
+                r.seek_relative(n as i64).map_err(|_| TRUNCATED)?;
+                *p = end;
+            }
+        }
+        Ok(start)
+    }
+    fn align4(&mut self) -> R<()> {
+        let pad = ((4 - (self.pos() % 4)) % 4) as usize;
+        if pad != 0 {
+            let _ = self.skip(pad)?;
+        }
+        Ok(())
     }
     fn u8(&mut self) -> R<u8> {
-        Ok(self.take(1)?[0])
+        let mut b = [0u8; 1];
+        self.read_exact(&mut b)?;
+        Ok(b[0])
     }
     fn u16(&mut self) -> R<usize> {
-        let s = self.take(2)?;
-        Ok(u16::from_le_bytes([s[0], s[1]]) as usize)
+        let mut b = [0u8; 2];
+        self.read_exact(&mut b)?;
+        Ok(u16::from_le_bytes(b) as usize)
     }
     fn u32(&mut self) -> R<usize> {
-        let s = self.take(4)?;
-        Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]) as usize)
+        let mut b = [0u8; 4];
+        self.read_exact(&mut b)?;
+        Ok(u32::from_le_bytes(b) as usize)
+    }
+    fn i32(&mut self) -> R<i32> {
+        let mut b = [0u8; 4];
+        self.read_exact(&mut b)?;
+        Ok(i32::from_le_bytes(b))
     }
     fn str(&mut self) -> R<String> {
         let n = self.u16()?;
-        core::str::from_utf8(self.take(n)?).map(String::from).map_err(|_| "model file: bad utf-8")
+        let mut buf = vec![0u8; n];
+        self.read_exact(&mut buf)?;
+        String::from_utf8(buf).map_err(|_| "model file: bad utf-8")
+    }
+    fn into_source(self) -> Source<'a> {
+        match self {
+            Cursor::Bytes(b, _) => Source::Bytes(b),
+            #[cfg(feature = "std")]
+            Cursor::File(r, _, _) => Source::File(r.into_inner()),
+        }
     }
 }
 
@@ -161,9 +273,23 @@ impl<'a> Tensors<'a> {
     /// The `.tzf` file written by `export_tzf.py` (TZF1: f32) or `export_tzf2.py` (TZF2: integer weights; TZF3: as
     /// TZF2 plus text settings after the integer ones). Every size is checked against the file, so a corrupted file is
     /// an error here, never a crash.
+    #[cold]
     pub fn parse(b: &'a [u8]) -> R<Tensors<'a>> {
-        let mut r = Rd { b, p: 0 };
-        let (v2, v3) = match r.take(4)? {
+        Self::parse_cursor(Cursor::Bytes(b, 0))
+    }
+
+    #[cfg(feature = "std")]
+    #[cold]
+    pub fn parse_file(file: std::fs::File) -> R<Tensors<'static>> {
+        let len = file.metadata().map_err(|_| "model file: cannot stat")?.len();
+        Tensors::parse_cursor(Cursor::File(std::io::BufReader::with_capacity(64 * 1024, file), 0, len))
+    }
+
+    #[cold]
+    fn parse_cursor(mut r: Cursor<'a>) -> R<Tensors<'a>> {
+        let mut magic = [0u8; 4];
+        r.read_exact(&mut magic)?;
+        let (v2, v3) = match &magic {
             b"TZF1" => (false, false),
             b"TZF2" => (true, false),
             // TZF4 (tinyasr 4): TZF3 + lang_dec (a version 3 library refuses it); TZF5 (tinyasr 5): may set
@@ -178,8 +304,8 @@ impl<'a> Tensors<'a> {
         let mut cfg = BTreeMap::new();
         for _ in 0..r.u32()? {
             let k = r.str()?;
-            let v = r.take(4)?;
-            cfg.insert(k, i32::from_le_bytes([v[0], v[1], v[2], v[3]]));
+            let v = r.i32()?;
+            cfg.insert(k, v);
         }
         let mut text = BTreeMap::new();
         if v3 {
@@ -196,36 +322,34 @@ impl<'a> Tensors<'a> {
             let dims = (0..nd).map(|_| r.u32()).collect::<R<Vec<_>>>()?;
             let n = dims.iter().try_fold(1usize, |a, &d| a.checked_mul(d)).ok_or(BAD)?;
             if !integer {
-                r.align4();
-                let raw = r.take(n.checked_mul(4).ok_or(BAD)?)?;
-                let v = raw.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
-                t.insert(k, (dims, Data::F32(v)));
+                r.align4()?;
+                let len = n.checked_mul(4).ok_or(BAD)?;
+                let off = r.skip(len)?;
+                t.insert(k, (dims, TensorMeta::F32 { off, len }));
                 continue;
             }
             let (bits, group, st) = (r.u8()?, r.u32()?, r.u8()?);
             if dims.is_empty() || n == 0 || group == 0 {
                 return Err(BAD);
             }
-            r.align4();
+            r.align4()?;
             let rows = dims[0];
             let row = (n / rows).div_ceil(group).checked_mul(group).ok_or(BAD)?;
             let total = rows.checked_mul(row).ok_or(BAD)?;
-            let raw = match bits {
-                8 => r.take(total)?,
-                4 => r.take(total.div_ceil(2))?,
+            let raw_len = match bits {
+                8 => total,
+                4 => total.div_ceil(2),
                 _ => return Err("model file: unsupported integer width"),
             };
-            r.align4();
+            let raw_off = r.skip(raw_len)?;
+            r.align4()?;
             let ns = total / group;
-            let scale = if st == 1 {
-                r.take(ns.checked_mul(2).ok_or(BAD)?)?.chunks_exact(2).map(|c| f16(u16::from_le_bytes([c[0], c[1]]))).collect()
-            } else {
-                r.take(ns.checked_mul(4).ok_or(BAD)?)?.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
-            };
-            t.insert(k, (dims, Data::Int(Ints { bits, group, row, scale, raw })));
+            let scale_len = ns.checked_mul(if st == 1 { 2 } else { 4 }).ok_or(BAD)?;
+            let scale_off = r.skip(scale_len)?;
+            t.insert(k, (dims, TensorMeta::Int { bits, group, row, raw_off, raw_len, scale_off, scale_len, st }));
         }
         let pieces = (0..r.u32()?).map(|_| r.str()).collect::<R<Vec<_>>>()?;
-        Ok(Tensors { cfg, text, t, pieces })
+        Ok(Tensors { cfg, text, t, src: r.into_source(), pieces })
     }
 
     /// A setting, which must lie in lo..=hi.
@@ -235,7 +359,7 @@ impl<'a> Tensors<'a> {
     }
 
     fn get(&mut self, k: &str) -> R<(Vec<usize>, Vec<f32>)> {
-        let (d, v) = self.t.remove(k).ok_or(MISSING)?;
+        let (d, v) = self.take(k)?;
         let v = v.f32(&d); // integer tensors always have a row dimension (parse)
         Ok((d, v))
     }
@@ -256,9 +380,27 @@ impl<'a> Tensors<'a> {
         Ok(self.vec(k, 1)?[0])
     }
 
-    /// The tensor itself (f32 or integer codes), removed.
+    /// The tensor itself (f32 or integer codes), removed and read from the backing source.
     pub(crate) fn take(&mut self, k: &str) -> R<(Vec<usize>, Data<'a>)> {
-        self.t.remove(k).ok_or(MISSING)
+        let (dims, meta) = self.t.remove(k).ok_or(MISSING)?;
+        let data = match meta {
+            TensorMeta::F32 { off, len } => {
+                let raw = self.src.read_slice(off, len)?;
+                let v = raw.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+                Data::F32(v)
+            }
+            TensorMeta::Int { bits, group, row, raw_off, raw_len, scale_off, scale_len, st } => {
+                let raw = self.src.read_slice(raw_off, raw_len)?;
+                let sraw = self.src.read_slice(scale_off, scale_len)?;
+                let scale = if st == 1 {
+                    sraw.chunks_exact(2).map(|c| f16(u16::from_le_bytes([c[0], c[1]]))).collect()
+                } else {
+                    sraw.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
+                };
+                Data::Int(Ints { bits, group, row, scale, raw })
+            }
+        };
+        Ok((dims, data))
     }
 
     pub(crate) fn has(&self, k: &str) -> bool {
@@ -268,8 +410,8 @@ impl<'a> Tensors<'a> {
     /// `k`.weight (n x kk; n None: any n >= 1) and, with `bias`, `k`.bias (n). Integer weights stay integer (`Quant`)
     /// when the groups tile the row exactly; otherwise f32.
     pub(crate) fn linear(&mut self, k: &str, bias: bool, n: Option<usize>, kk: usize) -> R<Linear> {
-        let b = if bias { Some(alloc::format!("{k}.bias")) } else { None };
-        self.linear_named(&alloc::format!("{k}.weight"), b.as_deref(), n, kk)
+        let b = if bias { Some(crate::compat::cat2(k, ".bias")) } else { None };
+        self.linear_named(&crate::compat::cat2(k, ".weight"), b.as_deref(), n, kk)
     }
 
     /// A 3x3 convolution `k` (cout x cin x 3 x 3, with bias) as a Linear over im2col rows with tap-major columns:
@@ -277,11 +419,11 @@ impl<'a> Tensors<'a> {
     /// spans the row (the reordering keeps every group's set of weights); otherwise f32.
     pub(crate) fn conv_linear(&mut self, k: &str, cout: usize, cin: usize) -> R<Linear> {
         let kk = 9 * cin;
-        let (d, data) = self.take(&alloc::format!("{k}.weight"))?;
+        let (d, data) = self.take(&crate::compat::cat2(k, ".weight"))?;
         if d.first() != Some(&cout) || d[1..].iter().product::<usize>() != kk {
             return Err(SHAPE);
         }
-        let b = Some(self.vec(&alloc::format!("{k}.bias"), cout)?);
+        let b = Some(self.vec(&crate::compat::cat2(k, ".bias"), cout)?);
         let perm = |p: usize| (p % cin) * 9 + p / cin;
         let w = match data {
             Data::Int(q) if q.row == kk && q.group == kk && kk % 16 == 0 => {
@@ -297,8 +439,9 @@ impl<'a> Tensors<'a> {
     }
 
     /// As `linear`, for tensors not named X.weight / X.bias (the LSTM's weight_ih_l0 ...).
+    #[cold]
     fn linear_named(&mut self, name: &str, bias: Option<&str>, n: Option<usize>, kk: usize) -> R<Linear> {
-        let (d, data) = self.t.remove(name).ok_or(MISSING)?;
+        let (d, data) = self.take(name)?;
         let rows = *d.first().ok_or(SHAPE)?;
         let cols: usize = d[1..].iter().product();
         if rows == 0 || n.is_some_and(|n| n != rows) || cols != kk || kk == 0 {
@@ -337,7 +480,7 @@ fn swoosh_r(x: &mut [f32]) {
 
 /// softplus(v - shift) - 0.08 v - c, in place.
 fn swoosh(x: &mut [f32], shift: f32, c: f32) {
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", all(target_arch = "wasm32", target_feature = "simd128")))]
     let x = {
         let n = x.len() / 4 * 4;
         crate::kernels::swoosh4(&mut x[..n], shift, c);
@@ -354,12 +497,13 @@ struct BiasNorm {
 
 impl BiasNorm {
     fn load(w: &mut Tensors, k: &str, dim: usize) -> R<BiasNorm> {
-        Ok(BiasNorm { bias: w.vec(&alloc::format!("{k}.bias"), dim)?, scale: exp(w.scalar(&alloc::format!("{k}.log_scale"))?) })
+        Ok(BiasNorm { bias: w.vec(&crate::compat::cat2(k, ".bias"), dim)?, scale: exp(w.scalar(&crate::compat::cat2(k, ".log_scale"))?) })
     }
     fn apply(&self, x: &mut [f32]) {
         let d = self.bias.len();
+        let inv_d = 1.0 / d as f32;
         for r in x.chunks_exact_mut(d) {
-            let ms = r.iter().zip(&self.bias).map(|(v, b)| (v - b) * (v - b)).sum::<f32>() / d as f32;
+            let ms = crate::kernels::sum_diff_sq(r, &self.bias) * inv_d;
             let s = self.scale / ms.sqrt();
             r.iter_mut().for_each(|v| *v *= s);
         }
@@ -468,16 +612,14 @@ impl AttnWeights {
         let mut out = zeros(h * t * tk);
         // heads: one task each
         crate::par::chunks_mut(&mut out, t * tk, h * t * tk * (qd + pd), |hh, out| {
-            let (mut qh, mut kh, mut pt) = (zeros(t * qd), zeros(tk * qd), zeros(pd * np));
+            let (mut qh, mut pt) = (zeros(t * qd), zeros(pd * np));
             // content scores: Q_h (t x qd) K_h^T, as one product
             for i in 0..t {
                 qh[i * qd..(i + 1) * qd].copy_from_slice(&y[i * w + hh * qd..i * w + (hh + 1) * qd]);
             }
-            for j in 0..tk {
-                kh[j * qd..(j + 1) * qd].copy_from_slice(&k[j * qdim + hh * qd..j * qdim + (hh + 1) * qd]);
-            }
-            // into this head's rows of the weights (no copy of its own)
-            crate::kernels::gemm_into(&qh, t, &Packed::from_rows(&kh, tk, qd), None, out);
+            let sc = gemm_attn_qk(&qh, t, &k, tk, qd, qdim, hh * qd);
+            out.copy_from_slice(&sc);
+            give(sc);
             // position scores: query i, key j sees relative position row n = t - 1 - i + j; with P_h transposed
             // (pd x np) each query adds pd contiguous runs
             for n in 0..np {
@@ -497,13 +639,9 @@ impl AttnWeights {
                         *r = -1000.0;
                     }
                 }
-                let m = row.iter().cloned().fold(f32::MIN, f32::max);
-                crate::kernels::map(row, |v| exp(v - m));
-                let s = row.iter().fold(0.0, |s, v| s + v);
-                let inv = 1.0 / s;
-                row.iter_mut().for_each(|v| *v *= inv);
+                crate::kernels::softmax_inplace(row);
             }
-            [qh, kh, pt].into_iter().for_each(give);
+            [qh, pt].into_iter().for_each(give);
         });
         [y, k, p].into_iter().for_each(give);
         out
@@ -575,16 +713,7 @@ fn weighted(wts: &[f32], heads: usize, t: usize, tk: usize, v: &[f32], d: usize)
     let mut out = zeros(t * heads * d);
     // heads: one task each
     let per_head = crate::par::map(heads, heads * t * tk * d, |hh| {
-        // values of this head, transposed (d x tk): the right-hand matrix of W_h (t x tk) V_h
-        let mut vt = zeros(d * tk);
-        for j in 0..tk {
-            for c in 0..d {
-                vt[c * tk + j] = v[j * vd + hh * d + c];
-            }
-        }
-        let o = gemm(&wts[hh * t * tk..(hh + 1) * t * tk], t, &Packed::from_rows(&vt, d, tk), None);
-        give(vt);
-        o
+        gemm_attn_wv(&wts[hh * t * tk..(hh + 1) * t * tk], t, tk, v, d, vd, hh * d)
     });
     for (hh, o) in per_head.iter().enumerate() {
         for i in 0..t {
@@ -708,9 +837,27 @@ impl Conv {
                 let (l, r) = if t < k { (Some(i), Some(k - t + i)) } else { ((i < k).then_some(i), (i >= t - k).then(|| i - (t - k))) };
                 let row = |j: Option<usize>, half: usize| j.map(|j| &self.scale[(half * k + j) * d..(half * k + j + 1) * d]);
                 let (le, re) = (row(l, 0), row(r, 1));
-                for c in 0..d {
-                    let (le, re) = (le.map_or(0.0, |v| v[c]), re.map_or(0.0, |v| v[c]));
-                    a[c] += b[c] * (1.0 + le + re);
+                match (le, re) {
+                    (None, None) => {
+                        for c in 0..d {
+                            a[c] += b[c];
+                        }
+                    }
+                    (Some(le), None) => {
+                        for c in 0..d {
+                            a[c] += b[c] * (1.0 + le[c]);
+                        }
+                    }
+                    (None, Some(re)) => {
+                        for c in 0..d {
+                            a[c] += b[c] * (1.0 + re[c]);
+                        }
+                    }
+                    (Some(le), Some(re)) => {
+                        for c in 0..d {
+                            a[c] += b[c] * (1.0 + le[c] + re[c]);
+                        }
+                    }
                 }
             }
             swoosh_r(&mut yo);
@@ -1102,10 +1249,25 @@ enum Emb {
 impl Emb {
     /// The embedding of token `id` (f32).
     fn row(&self, id: u32) -> Vec<f32> {
+        let d = match self {
+            Emb::F32(_, d) | Emb::I8 { d, .. } => *d,
+        };
+        let mut out = vec![0.0; d];
+        self.row_into(id, &mut out);
+        out
+    }
+
+    /// Writes the embedding of token `id` into `out[..d]`.
+    fn row_into(&self, id: u32, out: &mut [f32]) {
         let id = id as usize;
         match self {
-            Emb::F32(v, d) => v[id * d..(id + 1) * d].to_vec(),
-            Emb::I8 { q, s, d } => q[id * d..(id + 1) * d].iter().map(|&c| c as f32 * s[id]).collect(),
+            Emb::F32(v, d) => out[..*d].copy_from_slice(&v[id * d..(id + 1) * d]),
+            Emb::I8 { q, s, d } => {
+                let sc = s[id];
+                for (o, &c) in out[..*d].iter_mut().zip(&q[id * d..(id + 1) * d]) {
+                    *o = c as f32 * sc;
+                }
+            }
         }
     }
 }
@@ -1142,13 +1304,14 @@ impl IhCache {
 /// Most zero-duration tokens on one frame in TDT greedy before it is forced on (the server scorer's max_sym).
 const TDT_MAX_SYM: usize = 5;
 
-/// One beam-search hypothesis: decoder state, total log-probability, tokens.
+/// One beam-search hypothesis: decoder state, total log-probability, tokens, context graph state.
 #[derive(Clone)]
 pub struct Hyp {
     dec: Decoding,
     logp: f32,
     toks: Vec<Token>,
     pending: bool, // TDT beam: the last token is not yet in `dec` (advanced only if the hypothesis survives pruning)
+    ctx: u16,      // Aho-Corasick context biasing state (0 when unused)
 }
 
 struct DecConv2 {
@@ -1224,7 +1387,7 @@ pub enum Units {
 
 impl LangInfo {
     pub(crate) fn new(code: &str) -> LangInfo {
-        LangInfo { code: code.into(), code0: format!("{code}\0"), full_stop: '.', quotes: None, own: String::new(), units: Units::Word,
+        LangInfo { code: code.into(), code0: crate::compat::cat2(code, "\0"), full_stop: '.', quotes: None, own: String::new(), units: Units::Word,
                    ends: String::new(), trim: String::new() }
     }
 }
@@ -1234,7 +1397,7 @@ impl LangInfo {
 fn legacy_langs(w: &Tensors, n: usize) -> R<Vec<LangInfo>> {
     const V2: [&str; 9] = ["en", "ru", "uk", "es", "it", "pt", "uz", "fa", "km"];
     let codes: Vec<&str> = if w.cfg.contains_key("lang.0") {
-        (0..n).map(|k| w.c(&format!("lang.{k}"), 0, V2.len() - 1).map(|i| V2[i])).collect::<R<_>>()?
+        (0..n).map(|k| w.c(&crate::compat::cat_idx("lang.", k, ""), 0, V2.len() - 1).map(|i| V2[i])).collect::<R<_>>()?
     } else {
         match n {
             3 => vec!["en", "ru", "uk"],
@@ -1257,41 +1420,38 @@ fn legacy_langs(w: &Tensors, n: usize) -> R<Vec<LangInfo>> {
 }
 
 /// The languages of a TZF3 file: every rule from its text settings.
+#[cold]
 fn file_langs(w: &Tensors, n: usize) -> R<Vec<LangInfo>> {
-    let one = |k: usize, key: &str| w.text.get(&format!("lang.{k}.{key}")).and_then(|s| s.chars().next());
+    let one = |k: usize, key: &str| w.text.get(&crate::compat::cat2(&crate::compat::cat_idx("lang.", k, "."), key)).and_then(|s| s.chars().next());
     (0..n)
         .map(|k| {
-            let code = w.text.get(&format!("lang.{k}")).filter(|c| !c.is_empty()).ok_or(SETTING)?;
+            let code = w.text.get(&crate::compat::cat_idx("lang.", k, "")).filter(|c| !c.is_empty()).ok_or(SETTING)?;
             let mut l = LangInfo::new(code);
             l.full_stop = one(k, "full_stop").unwrap_or('.');
-            l.quotes = w.text.get(&format!("lang.{k}.quotes")).and_then(|q| {
+            l.quotes = w.text.get(&crate::compat::cat_idx("lang.", k, ".quotes")).and_then(|q| {
                 let mut c = q.chars();
                 Some((c.next()?, c.next()?))
             });
-            l.own = w.text.get(&format!("lang.{k}.own")).cloned().unwrap_or_default();
+            l.own = w.text.get(&crate::compat::cat_idx("lang.", k, ".own")).cloned().unwrap_or_default();
             // Khmer files (en-km) set only the TZF3 syllable flag; a TZF6 file names its units
-            if w.cfg.get(&format!("lang.{k}.syllables")).is_some_and(|&v| v != 0) {
+            if w.cfg.get(&crate::compat::cat_idx("lang.", k, ".syllables")).is_some_and(|&v| v != 0) {
                 l.units = Units::Khmer;
             }
-            match w.text.get(&format!("lang.{k}.units")).map(String::as_str) {
+            match w.text.get(&crate::compat::cat_idx("lang.", k, ".units")).map(String::as_str) {
                 Some("char") => l.units = Units::Char,
                 Some("khmer") => l.units = Units::Khmer,
                 Some("word") => l.units = Units::Word,
                 Some(_) => return Err("model file: unknown lang.K.units"),
                 None => {}
             }
-            l.ends = w.text.get(&format!("lang.{k}.ends")).cloned().unwrap_or_default();
-            l.trim = w.text.get(&format!("lang.{k}.trim")).cloned().unwrap_or_default();
+            l.ends = w.text.get(&crate::compat::cat_idx("lang.", k, ".ends")).cloned().unwrap_or_default();
+            l.trim = w.text.get(&crate::compat::cat_idx("lang.", k, ".trim")).cloned().unwrap_or_default();
             Ok(l)
         })
         .collect()
 }
 
 impl Model {
-    /// The place of the language with this code (any case) among the model's (None: the model has no such language).
-    pub fn lang_index(&self, code: &str) -> Option<usize> {
-        self.langs.iter().position(|l| l.code.eq_ignore_ascii_case(code))
-    }
 }
 
 /// Most tokens emitted on one encoder frame in greedy search (from the MAX_SYMBOLS env var in std builds).
@@ -1310,8 +1470,22 @@ impl Model {
     /// The recognizer from its .tzf file. Every shape the model runs with is checked here against the settings and
     /// the other tensors, so a corrupted file or one for another version of the library is an error, never a crash
     /// later.
+    #[cold]
     pub fn from_bytes(b: &[u8]) -> Result<Model, &'static str> {
-        let mut w = Tensors::parse(b)?;
+        Self::from_tensors(Tensors::parse(b)?)
+    }
+
+    /// Load a `.tzf` model directly from disk, reading one tensor at a time (~1 MiB scratch buffer)
+    /// instead of holding the full raw file in RAM alongside the packed model.
+    #[cfg(feature = "std")]
+    #[cold]
+    pub fn from_file(path: &std::path::Path) -> Result<Model, &'static str> {
+        let file = std::fs::File::open(path).map_err(|_| "model file: cannot open")?;
+        Self::from_tensors(Tensors::parse_file(file)?)
+    }
+
+    #[cold]
+    fn from_tensors(mut w: Tensors<'_>) -> Result<Model, &'static str> {
         let left = w.c("left_context", 0, 1024)?;
         let chunk = w.c("chunk", 1, 512)?;
         let context = w.c("context", 1, 16)?;
@@ -1325,7 +1499,7 @@ impl Model {
             let pos_dim = w.c("pos_dim", 2, 1024)?;
             let mut stacks: Vec<Stack> = Vec::new();
             for s in 0..ns {
-            let g = |w: &Tensors, k: &str, lo, hi| w.c(&format!("{k}.{s}"), lo, hi);
+            let g = |w: &Tensors, k: &str, lo, hi| w.c(&crate::compat::cat_idx(&crate::compat::cat2(k, "."), s, ""), lo, hi);
             let dim = g(&w, "encoder_dim", 4, 4096)?;
             let nl = g(&w, "num_encoder_layers", 1, 64)?;
             let ds = g(&w, "downsampling_factor", 1, 64)?;
@@ -1335,17 +1509,19 @@ impl Model {
             let kernel = g(&w, "cnn_module_kernel", 1, 255)?;
             let half = kernel / 2 + 1;
             let hid = 3 * dim / 4;
-            let base = if ds == 1 { format!("encoder.encoders.{s}") } else { format!("encoder.encoders.{s}.encoder") };
+            let base = crate::compat::cat_idx("encoder.encoders.", s, if ds == 1 { "" } else { ".encoder" });
             let mut layers: Vec<Layer> = Vec::new();
             for l in 0..nl {
-                let p = format!("{base}.layers.{l}");
+                let p = crate::compat::cat_idx(&crate::compat::cat2(&base, ".layers."), l, "");
                 let ff = |w: &mut Tensors, n: &str| -> R<FeedForward> {
-                    let inp = w.linear(&format!("{p}.{n}.in_proj"), true, None, dim)?;
-                    let out = w.linear(&format!("{p}.{n}.out_proj"), true, Some(dim), inp.n())?;
+                    let pn = crate::compat::cat3(&p, ".", n);
+                    let inp = w.linear(&crate::compat::cat2(&pn, ".in_proj"), true, None, dim)?;
+                    let out = w.linear(&crate::compat::cat2(&pn, ".out_proj"), true, Some(dim), inp.n())?;
                     Ok(FeedForward { inp, out })
                 };
                 let conv = |w: &mut Tensors, n: &str| -> R<Conv> {
-                    let q = |x: &str| format!("{p}.{n}.{x}");
+                    let pn = crate::compat::cat3(&p, ".", n);
+                    let q = |x: &str| crate::compat::cat3(&pn, ".", x);
                     let sc = w.vec(&q("depthwise_conv.chunkwise_conv_scale"), 2 * dim * kernel)?;
                     let (l, r) = sc.split_at(dim * kernel);
                     let mut scale = transpose(l, dim, kernel);
@@ -1363,17 +1539,18 @@ impl Model {
                     })
                 };
                 let sa = |w: &mut Tensors, n: &str| -> R<SelfAttn> {
-                    let inp = w.linear(&format!("{p}.{n}.in_proj"), true, None, dim)?;
+                    let pn = crate::compat::cat3(&p, ".", n);
+                    let inp = w.linear(&crate::compat::cat2(&pn, ".in_proj"), true, None, dim)?;
                     if inp.n() % heads != 0 {
                         return Err(SHAPE);
                     }
-                    let out = w.linear(&format!("{p}.{n}.out_proj"), true, Some(dim), inp.n())?;
+                    let out = w.linear(&crate::compat::cat2(&pn, ".out_proj"), true, Some(dim), inp.n())?;
                     Ok(SelfAttn { inp, out, heads })
                 };
                 let layer = Layer {
                     attn: AttnWeights {
-                        in_proj: w.linear(&format!("{p}.self_attn_weights.in_proj"), true, Some(2 * heads * qd + heads * pd), dim)?,
-                        pos: w.linear(&format!("{p}.self_attn_weights.linear_pos"), false, Some(heads * pd), pos_dim)?,
+                        in_proj: w.linear(&crate::compat::cat2(&p, ".self_attn_weights.in_proj"), true, Some(2 * heads * qd + heads * pd), dim)?,
+                        pos: w.linear(&crate::compat::cat2(&p, ".self_attn_weights.linear_pos"), false, Some(heads * pd), pos_dim)?,
                         heads,
                         qd,
                         pd,
@@ -1382,17 +1559,17 @@ impl Model {
                     ff2: ff(&mut w, "feed_forward2")?,
                     ff3: ff(&mut w, "feed_forward3")?,
                     nonlin: NonlinAttn {
-                        inp: w.linear(&format!("{p}.nonlin_attention.in_proj"), true, Some(3 * hid), dim)?,
-                        out: w.linear(&format!("{p}.nonlin_attention.out_proj"), true, Some(dim), hid)?,
+                        inp: w.linear(&crate::compat::cat2(&p, ".nonlin_attention.in_proj"), true, Some(3 * hid), dim)?,
+                        out: w.linear(&crate::compat::cat2(&p, ".nonlin_attention.out_proj"), true, Some(dim), hid)?,
                         hid,
                     },
                     sa1: sa(&mut w, "self_attn1")?,
                     sa2: sa(&mut w, "self_attn2")?,
                     conv1: conv(&mut w, "conv_module1")?,
                     conv2: conv(&mut w, "conv_module2")?,
-                    norm: BiasNorm::load(&mut w, &format!("{p}.norm"), dim)?,
-                    bypass: w.vec(&format!("{p}.bypass.bypass_scale"), dim)?,
-                    bypass_mid: w.vec(&format!("{p}.bypass_mid.bypass_scale"), dim)?,
+                    norm: BiasNorm::load(&mut w, &crate::compat::cat2(&p, ".norm"), dim)?,
+                    bypass: w.vec(&crate::compat::cat2(&p, ".bypass.bypass_scale"), dim)?,
+                    bypass_mid: w.vec(&crate::compat::cat2(&p, ".bypass_mid.bypass_scale"), dim)?,
                 };
                 // the streaming state of every layer is laid out as layer 0's
                 if let Some(l0) = layers.first() {
@@ -1405,7 +1582,7 @@ impl Model {
             let (down, combine) = if ds == 1 {
                 (vec![], vec![])
             } else {
-                (softmax(&w.vec(&format!("encoder.encoders.{s}.downsample.bias"), ds)?), w.vec(&format!("encoder.encoders.{s}.out_combiner.bypass_scale"), dim)?)
+                (softmax(&w.vec(&crate::compat::cat_idx("encoder.encoders.", s, ".downsample.bias"), ds)?), w.vec(&crate::compat::cat_idx("encoder.encoders.", s, ".out_combiner.bypass_scale"), dim)?)
             };
             stacks.push(Stack { layers, dim, ds, down, combine });
         }
@@ -1474,7 +1651,25 @@ impl Model {
         } else {
             context
         };
-        let dec_conv = w.vec("decoder.conv.weight", dec_dim * 4 * k1)?;
+        let dec_conv_raw = w.vec("decoder.conv.weight", dec_dim * 4 * k1)?;
+        // Pack dec_conv into ((g * k1 + k) * 4 + i) * 4 + (o % 4) when dec_dim % 4 == 0 for fast NEON 4x4 grouped conv.
+        let dec_conv = if dec_dim % 4 == 0 {
+            let ng = dec_dim / 4;
+            let mut packed = vec![0.0f32; ng * k1 * 16];
+            for g in 0..ng {
+                for l in 0..4 {
+                    let o = g * 4 + l;
+                    for i in 0..4 {
+                        for k in 0..k1 {
+                            packed[(g * k1 + k) * 16 + i * 4 + l] = dec_conv_raw[(o * 4 + i) * k1 + k];
+                        }
+                    }
+                }
+            }
+            packed
+        } else {
+            dec_conv_raw
+        };
         let dec_conv2 = if dec_conv2_k > 1 {
             let dw_w = w.vec("decoder.conv2_dw.weight", dec_dim * dec_conv2_k)?;
             let dw_b = w.vec("decoder.conv2_dw.bias", dec_dim)?;
@@ -1692,11 +1887,39 @@ impl Model {
             return;
         }
         let d = self.dec_dim;
-        let mut ys: Vec<f32> = Vec::with_capacity(n * d);
-        for (dec, &id) in decs.iter_mut().zip(ids) {
-            dec.ctx.push(id);
-            ys.extend(self.decoder_y(&dec.ctx));
-        }
+        let mut ys: Vec<f32> = if let Some(c2) = &self.dec_conv2 {
+            // Batch c2.lin_in and c2.lin_out across all `n` hypotheses instead of running m=1 per hypothesis.
+            let mut dws = vec![0.0f32; n * d];
+            let mut last_h1s = vec![0.0f32; n * d];
+            for (b, (dec, &id)) in decs.iter_mut().zip(ids).enumerate() {
+                dec.ctx.push(id);
+                self.decoder_conv2_pre(&dec.ctx, c2, &mut dws[b * d..(b + 1) * d], &mut last_h1s[b * d..(b + 1) * d]);
+            }
+            let vg = c2.lin_in.apply(&dws, n);
+            let half = d / 2;
+            let mut mids = vec![0.0f32; n * half];
+            for b in 0..n {
+                let vgr = &vg[b * d..(b + 1) * d];
+                let mr = &mut mids[b * half..(b + 1) * half];
+                for j in 0..half {
+                    let g = vgr[half + j];
+                    mr[j] = vgr[j] * (g * sigmoid(g));
+                }
+            }
+            let res = c2.lin_out.apply(&mids, n);
+            let gate = c2.gate;
+            for o in 0..n * d {
+                last_h1s[o] += gate * res[o];
+            }
+            last_h1s
+        } else {
+            let mut ys = Vec::with_capacity(n * d);
+            for (dec, &id) in decs.iter_mut().zip(ids) {
+                dec.ctx.push(id);
+                ys.extend(self.decoder_y(&dec.ctx));
+            }
+            ys
+        };
         if let Some(l) = &self.lstm {
             let hn = l.hidden;
             let mut hp = Vec::with_capacity(n * hn);
@@ -1791,15 +2014,23 @@ impl Model {
     }
 
 
-    /// Decoder output before the joiner's projection (dec_dim), for the last `context` tokens of `ctx`.
-    fn decoder_y(&self, ctx: &[u32]) -> Vec<f32> {
+    /// Computes the first grouped conv + depthwise conv2 stage of `decoder_y` for one context,
+    /// writing `dw[..d]` and `last_h1[..d]`.
+    fn decoder_conv2_pre(&self, ctx: &[u32], c2: &DecConv2, dw: &mut [f32], last_h1: &mut [f32]) {
         let d = self.dec_dim;
         let c = self.context;
-        let rows: Vec<Vec<f32>> = ctx[ctx.len() - c..].iter().map(|&tok| self.dec_emb.row(tok)).collect();
-        if let Some(c2) = &self.dec_conv2 {
-            let k2 = c2.k2;
-            let k1 = c + 1 - k2;
-            let mut h1 = vec![0.0f32; k2 * d];
+        let k2 = c2.k2;
+        let k1 = c + 1 - k2;
+        let mut rows = vec![0.0f32; c * d];
+        for (idx, &tok) in ctx[ctx.len() - c..].iter().enumerate() {
+            self.dec_emb.row_into(tok, &mut rows[idx * d..(idx + 1) * d]);
+        }
+        let mut h1 = vec![0.0f32; k2 * d];
+        if d % 4 == 0 {
+            for t in 0..k2 {
+                crate::kernels::dec_conv_g4(&self.dec_conv, &rows[t * d..(t + k1) * d], d, k1, &mut h1[t * d..(t + 1) * d]);
+            }
+        } else {
             for t in 0..k2 {
                 let h1_t = &mut h1[t * d..(t + 1) * d];
                 for o in 0..d {
@@ -1807,20 +2038,31 @@ impl Model {
                     let mut a = 0.0;
                     for i in 0..4 {
                         for k in 0..k1 {
-                            a += self.dec_conv[(o * 4 + i) * k1 + k] * rows[t + k][g * 4 + i];
+                            a += self.dec_conv[(o * 4 + i) * k1 + k] * rows[(t + k) * d + g * 4 + i];
                         }
                     }
                     h1_t[o] = a.max(0.0);
                 }
             }
-            let mut dw = vec![0.0f32; d];
-            for o in 0..d {
-                let mut a = c2.dw_b[o];
-                for t in 0..k2 {
-                    a += c2.dw_w[o * k2 + t] * h1[t * d + o];
-                }
-                dw[o] = a;
+        }
+        for o in 0..d {
+            let mut a = c2.dw_b[o];
+            for t in 0..k2 {
+                a += c2.dw_w[o * k2 + t] * h1[t * d + o];
             }
+            dw[o] = a;
+        }
+        last_h1.copy_from_slice(&h1[(k2 - 1) * d..k2 * d]);
+    }
+
+    /// Decoder output before the joiner's projection (dec_dim), for the last `context` tokens of `ctx`.
+    fn decoder_y(&self, ctx: &[u32]) -> Vec<f32> {
+        let d = self.dec_dim;
+        let c = self.context;
+        if let Some(c2) = &self.dec_conv2 {
+            let mut dw = vec![0.0f32; d];
+            let mut y = vec![0.0f32; d];
+            self.decoder_conv2_pre(ctx, c2, &mut dw, &mut y);
             let vg = c2.lin_in.apply(&dw, 1);
             let half = d / 2;
             let mut mid = vec![0.0f32; half];
@@ -1829,23 +2071,29 @@ impl Model {
                 mid[j] = vg[j] * (g * sigmoid(g));
             }
             let res = c2.lin_out.apply(&mid, 1);
-            let last_h1 = &h1[(k2 - 1) * d..k2 * d];
-            let mut y = vec![0.0f32; d];
             for o in 0..d {
-                y[o] = last_h1[o] + c2.gate * res[o];
+                y[o] += c2.gate * res[o];
             }
             return y;
         }
+        let mut rows = vec![0.0f32; c * d];
+        for (idx, &tok) in ctx[ctx.len() - c..].iter().enumerate() {
+            self.dec_emb.row_into(tok, &mut rows[idx * d..(idx + 1) * d]);
+        }
         let mut y = vec![0.0; d];
-        for o in 0..d {
-            let g = o / 4;
-            let mut a = 0.0;
-            for i in 0..4 {
-                for (k, row) in rows.iter().enumerate() {
-                    a += self.dec_conv[(o * 4 + i) * c + k] * row[g * 4 + i];
+        if d % 4 == 0 {
+            crate::kernels::dec_conv_g4(&self.dec_conv, &rows, d, c, &mut y);
+        } else {
+            for o in 0..d {
+                let g = o / 4;
+                let mut a = 0.0;
+                for i in 0..4 {
+                    for k in 0..c {
+                        a += self.dec_conv[(o * 4 + i) * c + k] * rows[k * d + g * 4 + i];
+                    }
                 }
+                y[o] = a.max(0.0);
             }
-            y[o] = a.max(0.0);
         }
         y
     }
@@ -1880,18 +2128,41 @@ impl Model {
         toks
     }
 
+    /// Build a per-language context biasing graph from raw prioritized text sources `(text, weight)`.
+    pub fn build_context(&self, lang: usize, sources: &[(&str, f32)], score: f32) -> Option<crate::context::ContextGraph> {
+        let (_, ids) = self.joiner.out.get(lang)?;
+        crate::context::ContextGraph::from_sources(&self.pieces, ids, sources, score)
+    }
+
+    /// Build a per-language context biasing graph from explicit hotword phrases.
+    pub fn build_context_phrases(&self, lang: usize, phrases: &[&str], score: f32) -> Option<crate::context::ContextGraph> {
+        let (_, ids) = self.joiner.out.get(lang)?;
+        crate::context::ContextGraph::from_phrases(&self.pieces, ids, phrases, score)
+    }
+
     /// modified_beam_search (icefall beam_search.py): per frame, every hypothesis is extended by its log-softmax over the
     /// language's tokens; the `beam` best (hypothesis, token) pairs survive, blank keeping the text; at most one token
     /// per frame; hypotheses with the same tokens are merged (log-add). Continues from `hyps`.
-    fn beam_rnnt(&self, enc: &[f32], t: usize, lang: usize, hyps: &mut Vec<Hyp>, frame0: u32, beam: usize) {
+    fn beam_rnnt(
+        &self,
+        enc: &[f32],
+        t: usize,
+        lang: usize,
+        hyps: &mut Vec<Hyp>,
+        frame0: u32,
+        beam: usize,
+        ctx: Option<&crate::context::ContextGraph>,
+    ) {
         for h in hyps.iter_mut() {
             self.ensure_lang(&mut h.dec, lang);
         }
         let ep = self.joiner.enc.apply(enc, t);
         let mut ihc = IhCache::default();
         let (out, ids) = &self.joiner.out[lang];
+        let mut cand: Vec<(f32, usize, usize, f32)> = Vec::with_capacity(beam + 1); // (score, hyp, output index, token logp)
+        let mut pend: Vec<u32> = Vec::with_capacity(beam);
         for i in 0..t {
-            let mut cand: Vec<(f32, usize, usize, f32)> = Vec::new(); // (score, hyp, output index, token logp)
+            cand.clear();
             let nh = hyps.len();
             let hrows = self.joint_rows(&ep, i, &hyps.iter().map(|h| &h.dec).collect::<Vec<_>>());
             let lg = out.apply(&hrows, nh);
@@ -1901,18 +2172,32 @@ impl Model {
                 let m = logit.iter().cloned().fold(f32::MIN, f32::max);
                 let lse = crate::kernels::log_sum_exp(logit, m);
                 for (k, &v) in logit.iter().enumerate() {
-                    cand.push((hy.logp + v - lse, hi, k, v - lse));
+                    let mut score = hy.logp + v - lse;
+                    if let Some(cg) = ctx {
+                        let id = ids[k];
+                        if id != 0 {
+                            score += cg.delta(hy.ctx, id);
+                        }
+                    }
+                    if cand.len() < beam || score.total_cmp(&cand.last().unwrap().0).is_gt() {
+                        let pos = cand.iter().position(|c| score.total_cmp(&c.0).is_gt()).unwrap_or(cand.len());
+                        cand.insert(pos, (score, hi, k, v - lse));
+                        if cand.len() > beam {
+                            cand.pop();
+                        }
+                    }
                 }
             }
-            let n = beam.min(cand.len());
-            cand.select_nth_unstable_by(n - 1, |a, b| b.0.total_cmp(&a.0));
-            cand.truncate(n);
+            let n = cand.len();
             let mut next: Vec<Hyp> = Vec::with_capacity(n);
             for &(score, hi, k, lp) in &cand {
                 let id = ids[k];
                 let mut hy = hyps[hi].clone();
                 hy.logp = score;
                 if id != 0 {
+                    if let Some(cg) = ctx {
+                        hy.ctx = cg.step(hy.ctx, id).0;
+                    }
                     hy.toks.push(Token { id, frame: frame0 + i as u32, logp: lp });
                     hy.pending = true;
                 }
@@ -1923,21 +2208,31 @@ impl Model {
                     next.push(hy);
                 }
             }
-            let pend: Vec<u32> = next.iter().filter(|h| h.pending).map(|h| h.toks.last().unwrap().id).collect();
+            pend.clear();
+            pend.extend(next.iter().filter(|h| h.pending).map(|h| h.toks.last().unwrap().id));
             let mut decs: Vec<&mut Decoding> = next.iter_mut().filter(|h| h.pending).map(|h| { h.pending = false; &mut h.dec }).collect();
             self.advance_batch(&mut decs, &pend, &mut ihc);
             *hyps = next;
         }
     }
 
-    fn beam_tdt(&self, dur: &Linear, enc: &[f32], t: usize, lang: usize, beam: usize) -> Vec<Token> {
+    fn beam_tdt(
+        &self,
+        dur: &Linear,
+        enc: &[f32],
+        t: usize,
+        lang: usize,
+        beam: usize,
+        ctx: Option<&crate::context::ContextGraph>,
+    ) -> Vec<Token> {
         let ep = self.joiner.enc.apply(enc, t);
         let mut ihc = IhCache::default();
         let (out, ids) = &self.joiner.out[lang];
-        let lsm = |v: &[f32]| {
+        let lsm_into = |v: &[f32], dst: &mut Vec<f32>| {
             let m = v.iter().cloned().fold(f32::MIN, f32::max);
             let lse = crate::kernels::log_sum_exp(v, m);
-            v.iter().map(|x| x - lse).collect::<Vec<f32>>()
+            dst.clear();
+            dst.extend(v.iter().map(|x| x - lse));
         };
         let same = |a: &Hyp, b: &Hyp| a.toks.len() == b.toks.len() && a.toks.iter().zip(&b.toks).all(|(x, y)| x.id == y.id);
         // merge `hy` into `list` (log-add on equal text)
@@ -1954,6 +2249,11 @@ impl Model {
         if t == 0 {
             return Vec::new();
         }
+        let mut lt: Vec<f32> = Vec::new();
+        let mut ld: Vec<f32> = Vec::new();
+        let mut pend: Vec<u32> = Vec::with_capacity(beam);
+        let mut top: Vec<(f32, usize)> = Vec::with_capacity(beam + 1);
+        let mut cand: Vec<(f32, usize, usize)> = Vec::with_capacity(beam + 1);
         buckets[0] = self.start_beam(lang);
         for i in 0..t {
             let mut cur = core::mem::take(&mut buckets[i]);
@@ -1961,10 +2261,20 @@ impl Model {
                 if cur.is_empty() {
                     break;
                 }
-                cur.sort_by(|a, b| b.logp.total_cmp(&a.logp));
-                cur.truncate(beam);
+                let keep = beam.min(cur.len());
+                for j in 0..keep {
+                    let mut best = j;
+                    for m in j + 1..cur.len() {
+                        if cur[m].logp.total_cmp(&cur[best].logp).is_gt() {
+                            best = m;
+                        }
+                    }
+                    cur.swap(j, best);
+                }
+                cur.truncate(keep);
                 {  // decoder step for the survivors only, as one batch
-                    let pend: Vec<u32> = cur.iter().filter(|h| h.pending).map(|h| h.toks.last().unwrap().id).collect();
+                    pend.clear();
+                    pend.extend(cur.iter().filter(|h| h.pending).map(|h| h.toks.last().unwrap().id));
                     let mut decs: Vec<&mut Decoding> = cur.iter_mut().filter(|h| h.pending).map(|h| { h.pending = false; &mut h.dec }).collect();
                     self.advance_batch(&mut decs, &pend, &mut ihc);
                 }
@@ -1975,28 +2285,50 @@ impl Model {
                 let ldall = dur.apply(&hrows, nh);
                 let (vn, dn) = (lgall.len() / nh, ldall.len() / nh);
                 for (hi, hy) in cur.iter().enumerate() {
-                    let lt = lsm(&lgall[hi * vn..(hi + 1) * vn]);
-                    let ld = lsm(&ldall[hi * dn..(hi + 1) * dn]);
+                    lsm_into(&lgall[hi * vn..(hi + 1) * vn], &mut lt);
+                    lsm_into(&ldall[hi * dn..(hi + 1) * dn], &mut ld);
                     // this hypothesis' best `beam` (token, duration) pairs
-                    let mut cand: Vec<(f32, usize, usize)> = Vec::new();
-                    let mut order: Vec<usize> = (0..lt.len()).collect();
-                    let kk = beam.min(order.len());
-                    order.select_nth_unstable_by(kk - 1, |a, b| lt[*b].total_cmp(&lt[*a]));
-                    for &k in &order[..kk] {
+                    let kk = beam.min(lt.len());
+                    top.clear();
+                    for (idx, &val) in lt.iter().enumerate() {
+                        let biased = if let Some(cg) = ctx {
+                            let id = ids[idx];
+                            if id != 0 { val + cg.delta(hy.ctx, id) } else { val }
+                        } else {
+                            val
+                        };
+                        if top.len() < kk || biased > top.last().unwrap().0 {
+                            let pos = top.iter().position(|&(v, _)| biased > v).unwrap_or(top.len());
+                            top.insert(pos, (biased, idx));
+                            if top.len() > kk {
+                                top.pop();
+                            }
+                        }
+                    }
+                    cand.clear();
+                    for &(biased, k) in &top {
                         for (d, &l) in ld.iter().enumerate() {
                             if ids[k] == 0 && d == 0 {
                                 continue;
                             }
-                            cand.push((hy.logp + lt[k] + l, k, d));
+                            let score = hy.logp + biased + l;
+                            if cand.len() < beam || score.total_cmp(&cand.last().unwrap().0).is_gt() {
+                                let pos = cand.iter().position(|c| score.total_cmp(&c.0).is_gt()).unwrap_or(cand.len());
+                                cand.insert(pos, (score, k, d));
+                                if cand.len() > beam {
+                                    cand.pop();
+                                }
+                            }
                         }
                     }
-                    let n = beam.min(cand.len());
-                    cand.select_nth_unstable_by(n - 1, |a, b| b.0.total_cmp(&a.0));
-                    for &(score, k, d) in &cand[..n] {
+                    for &(score, k, d) in &cand {
                         let id = ids[k];
                         let mut nh = hy.clone();
                         nh.logp = score;
                         if id != 0 {
+                            if let Some(cg) = ctx {
+                                nh.ctx = cg.step(nh.ctx, id).0;
+                            }
                             nh.toks.push(Token { id, frame: i as u32, logp: lt[k] });
                             nh.pending = true;
                         }
@@ -2020,11 +2352,16 @@ impl Model {
                 if i + 1 >= t { push(&mut done, hy) } else { push(&mut buckets[i + 1], hy) }
             }
         }
+        if let Some(cg) = ctx {
+            for h in &mut done {
+                h.logp += cg.finalize(h.ctx);
+            }
+        }
         Model::best(&done)
     }
 
     fn start_beam(&self, lang: usize) -> Vec<Hyp> {
-        vec![Hyp { dec: Decoding::new(self, lang), logp: 0.0, toks: Vec::new(), pending: false }]
+        vec![Hyp { dec: Decoding::new(self, lang), logp: 0.0, toks: Vec::new(), pending: false, ctx: 0 }]
     }
 
     fn best(hyps: &[Hyp]) -> Vec<Token> {
@@ -2077,9 +2414,9 @@ impl Model {
     /// this thread alone (the encoder still on all): its steps are small, and the other threads sleep through it
     /// instead of spinning between them (live re-decodes on a phone: ~10% fewer cycles, words ~7 ms later). The same
     /// results either way.
-    pub fn full(&self, audio: &[f32], lang: usize, beam: usize, serial_dec: bool) -> Vec<Token> {
+    pub fn full(&self, audio: &[f32], lang: usize, beam: usize, serial_dec: bool, ctx: Option<&crate::context::ContextGraph>) -> Vec<Token> {
         match self.encode_audio(audio, lang) {
-            Some((enc, te)) => self.search(&enc, te, lang, beam, serial_dec),
+            Some((enc, te)) => self.search(&enc, te, lang, beam, serial_dec, ctx),
             None => Vec::new(),
         }
     }
@@ -2089,9 +2426,26 @@ impl Model {
         (t >= 16).then(|| self.frontend(&Fbank::new().frames(audio, 0, t), t))
     }
 
-    pub(crate) fn full_from_frontend(&self, front: &[f32], tc: usize, lang: usize, beam: usize, serial_dec: bool) -> Vec<Token> {
-        let (enc, te) = self.encode_conditioned(copy(front), tc, lang);
-        self.search(&enc, te, lang, beam, serial_dec)
+    /// WhisperServer shares the frontend among language candidates. Keep the
+    /// first candidate on ties and retain the current language on silence.
+    pub(crate) fn best_language(
+        &self, front: &[f32], frames: usize, candidates: &[usize], beam: usize, serial: bool,
+    ) -> (Vec<Token>, Option<usize>) {
+        let mut winner = (Vec::new(), None);
+        let mut highest = f32::NEG_INFINITY;
+        for &lang in candidates {
+            let (encoded, steps) = self.encode_conditioned(copy(front), frames, lang);
+            let tokens = self.search(&encoded, steps, lang, beam, serial, None);
+            if tokens.is_empty() {
+                continue;
+            }
+            let mean = tokens.iter().map(|token| token.logp).sum::<f32>() / tokens.len() as f32;
+            if mean > highest {
+                highest = mean;
+                winner = (tokens, Some(lang));
+            }
+        }
+        winner
     }
 
     /// The full-context encoder output of `audio` (frames at 25 Hz x 512, their count); None if it is too short.
@@ -2112,14 +2466,19 @@ impl Model {
     }
 
     /// The decoding of an encoder output (`te` frames): beam search, or greedy for `beam` 1.
-    pub fn search(&self, enc: &[f32], te: usize, lang: usize, beam: usize, serial_dec: bool) -> Vec<Token> {
+    pub fn search(&self, enc: &[f32], te: usize, lang: usize, beam: usize, serial_dec: bool, ctx: Option<&crate::context::ContextGraph>) -> Vec<Token> {
         let search = || {
             if beam > 1 {
                 if let Some(dur) = &self.dur {
-                    return self.beam_tdt(dur, enc, te, lang, beam);
+                    return self.beam_tdt(dur, enc, te, lang, beam, ctx);
                 }
                 let mut hyps = self.start_beam(lang);
-                self.beam_rnnt(enc, te, lang, &mut hyps, 0, beam);
+                self.beam_rnnt(enc, te, lang, &mut hyps, 0, beam, ctx);
+                if let Some(cg) = ctx {
+                    for h in &mut hyps {
+                        h.logp += cg.finalize(h.ctx);
+                    }
+                }
                 return Model::best(&hyps);
             }
             let mut dec = Decoding::new(self, lang);

@@ -8,7 +8,7 @@ pub(crate) use libm_shim::{F32Ext, F64Ext};
 
 #[cfg(not(feature = "std"))]
 mod libm_shim {
-    #![allow(unsafe_code)]
+    #![allow(unsafe_code, dead_code)]
 
     unsafe extern "C" {
         fn sqrtf(x: f32) -> f32;
@@ -104,4 +104,52 @@ mod libm_shim {
             unsafe { ceil(self) }
         }
     }
+}
+
+/// Lightweight string concatenation helpers so `no_std` builds don't pull in `core::fmt`.
+#[inline(never)]
+pub(crate) fn cat2(a: &str, b: &str) -> alloc::string::String {
+    let mut s = alloc::string::String::with_capacity(a.len() + b.len());
+    s.push_str(a);
+    s.push_str(b);
+    s
+}
+
+#[inline(never)]
+pub(crate) fn cat3(a: &str, b: &str, c: &str) -> alloc::string::String {
+    let mut s = alloc::string::String::with_capacity(a.len() + b.len() + c.len());
+    s.push_str(a);
+    s.push_str(b);
+    s.push_str(c);
+    s
+}
+
+#[inline(never)]
+pub(crate) fn cat_idx(a: &str, mut i: usize, b: &str) -> alloc::string::String {
+    let mut buf = [0u8; 20];
+    let mut p = 20;
+    loop {
+        p -= 1;
+        buf[p] = b'0' + (i % 10) as u8;
+        i /= 10;
+        if i == 0 {
+            break;
+        }
+    }
+    let digits = &buf[p..];
+    let mut s = alloc::string::String::with_capacity(a.len() + digits.len() + b.len());
+    s.push_str(a);
+    for &d in digits {
+        s.push(d as char);
+    }
+    s.push_str(b);
+    s
+}
+
+#[inline(never)]
+pub(crate) fn cat_char(a: &str, c: char) -> alloc::string::String {
+    let mut s = alloc::string::String::with_capacity(a.len() + c.len_utf8());
+    s.push_str(a);
+    s.push(c);
+    s
 }
