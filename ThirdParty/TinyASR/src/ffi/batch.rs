@@ -326,3 +326,159 @@ mod tests {
         assert_eq!(consumed, 0);
     }
 }
+
+#[cfg(test)]
+mod english_checkpoint_integration {
+    use super::*;
+    use std::{ffi::CStr, path::PathBuf};
+    fn fixture() -> Vec<f32> {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../jfk.wav");
+        let bytes = std::fs::read(path).unwrap();
+        let data = bytes.windows(4).position(|w| w == b"data").unwrap() + 8;
+        bytes[data..].chunks_exact(2)
+            .map(|w| i16::from_le_bytes([w[0], w[1]]) as f32 / 32768.).collect()
+    }
+    fn contains_speech(text: &str) {
+        let lower = text.to_ascii_lowercase();
+        assert!(lower.contains("your country") && lower.contains("ask"), "unexpected text: {text}");
+        assert!(text.chars().any(|c| matches!(c, '.' | ',' | '?' | '!')), "no punctuation: {text}");
+        assert!(![".?", ".!", "?.", "!."].iter().any(|bad| text.contains(bad)),
+            "duplicated sentence punctuation: {text}");
+    }
+
+    #[test]
+    #[ignore = "requires pinned en.tzf and silero_vad.onnx in TINYASR_TEST_MODELS_DIR"]
+    fn dedicated_english_file_and_live_abi() {
+        let root = PathBuf::from(std::env::var_os("TINYASR_TEST_MODELS_DIR").unwrap());
+        let raw = std::fs::read(root.join("en.tzf")).unwrap();
+        let vad = std::fs::read(root.join("silero_vad.onnx")).unwrap();
+        let pcm = fixture();
+        let old = std::fs::read(root.join("en-ru-uk.tzf")).unwrap();
+        let legacy = Models::load(crate::Files { asr: &old, vad: &vad }).unwrap();
+        assert!(legacy.asr.pnc.is_none());
+        assert_eq!(super::super::candidates(&legacy, "ru"), vec![1]);
+        assert_eq!(super::super::candidates(&legacy, "uk"), vec![2]);
+        drop(legacy);
+        let mut error = [0i8; 1024];
+        // SAFETY: all arrays and callback state outlive the native calls.
+        unsafe {
+            let model = crate::ffi::tinyasr_load(raw.as_ptr(), raw.len(), vad.as_ptr(), vad.len(),
+                error.as_mut_ptr(), error.len());
+            assert!(!model.is_null(), "{}", CStr::from_ptr(error.as_ptr()).to_string_lossy());
+            assert_eq!(super::super::candidates(&*model, "en"), vec![0]);
+            assert!((*model).asr.pnc.is_some());
+            // A forced CAP boundary suppresses final punctuation; an
+            // unfinished EOF preserves the original ellipsis contract.
+            let words = || ["it", "was", "a", "wonderful", "night"].into_iter().enumerate()
+                .map(|(i, text)| crate::Word { text: text.into(), start: i as f32 * 0.2,
+                    end: i as f32 * 0.2 + 0.1, join: false }).collect::<Vec<_>>();
+            let cues = |row: &[crate::Word]| row.iter().map(|w| (w.start, w.end)).collect::<Vec<_>>();
+            let probe: Vec<_> = ["mr", "smith", "went", "home", "he", "slept"].into_iter()
+                .map(|w| crate::text::W { w: w.into(), ..Default::default() }).collect();
+            let ends = (*model).pnc_sentence_ends(0, &probe);
+            assert_eq!(ends.len(), probe.len());
+            assert!(!ends[0] && !ends[ends.len() - 1], "abbreviation or open last word became a cut");
+            let mut forced = words();
+            let original_cues = cues(&forced);
+            (*model).restore_words(0, &mut forced, crate::PncBoundary::Open, 0., true);
+            assert_eq!(cues(&forced), original_cues);
+            assert!(!crate::text::is_end(&forced.last().unwrap().text, &(&*model).asr.langs[0]));
+            let mut unfinished = words();
+            (*model).restore_words(0, &mut unfinished, crate::PncBoundary::Unfinished, 0., true);
+            assert_eq!(cues(&unfinished), original_cues);
+            let final_word = &unfinished.last().unwrap().text;
+            assert!(final_word.ends_with("...") || final_word.ends_with('…'), "unfinished: {final_word}");
+            let lexical = |text: &str| text.split(|c: char| !c.is_alphanumeric())
+                .filter(|w| !w.is_empty()).map(str::to_ascii_lowercase).collect::<Vec<_>>();
+            let mut reference = Vec::new();
+            for profile in [1, 0] {
+                let batch = tinyasr_batch_new(raw.as_ptr(), raw.len(), c"en".as_ptr(), c"cpu".as_ptr(),
+                    profile, error.as_mut_ptr(), error.len());
+                assert!(!batch.is_null(), "{}", CStr::from_ptr(error.as_ptr()).to_string_lossy());
+                assert!(tinyasr_batch_begin(batch, c"".as_ptr(), 0).is_null());
+                extern "C" fn emit(context: *mut c_void, row: *const TextRow) -> i32 {
+                    // SAFETY: native engine lends a valid row; state is exclusive.
+                    let row = unsafe { &*row };
+                    let out = unsafe { &mut *(context as *mut String) };
+                    let bytes = unsafe { core::slice::from_raw_parts(row.bytes, row.length) };
+                    let Ok(text) = core::str::from_utf8(bytes) else { return 1; };
+                    if !(row.start >= 0. && row.end >= row.start) { return 1; }
+                    if row.count > 0 {
+                        let words = unsafe { core::slice::from_raw_parts(row.words, row.count) };
+                        let mut previous = 0;
+                        let mut end = row.start;
+                        for word in words {
+                            if !(previous <= word.from && word.from < word.to && word.to <= text.len()
+                                && text.is_char_boundary(word.from) && text.is_char_boundary(word.to)
+                                && word.start + 1e-4 >= end && word.end >= word.start && word.end <= row.end + 1e-4)
+                            { return 1; }
+                            previous = word.to;
+                            end = word.end;
+                        }
+                    }
+                    if !out.is_empty() { out.push(' '); }
+                    out.push_str(text);
+                    0
+                }
+                let mut out = String::new();
+                let mut consumed = 0;
+                let failure = tinyasr_batch_next(batch, model, pcm.as_ptr(), pcm.len(), 0,
+                    (&mut out as *mut String).cast(), None, Some(emit), &mut consumed);
+                assert!(failure.is_null(), "{}", if failure.is_null() { "".into() }
+                    else { CStr::from_ptr(failure).to_string_lossy() });
+                assert_eq!(consumed, pcm.len());
+                contains_speech(&out);
+                if reference.is_empty() { reference = lexical(&out); }
+                else { assert_eq!(lexical(&out), reference); }
+                eprintln!("profile={profile} {out}");
+                tinyasr_batch_free(batch);
+            }
+            let file = crate::ffi::tinyasr_file_new(model, pcm.as_ptr(), pcm.len(), c"en".as_ptr(), 4);
+            assert!(!file.is_null());
+            let mut native = Vec::new();
+            loop {
+                let piece = crate::ffi::tinyasr_file_next(file);
+                if piece.is_null() { break; }
+                let row: serde_json::Value = serde_json::from_slice(CStr::from_ptr(piece).to_bytes()).unwrap();
+                for word in row.as_array().unwrap() {
+                    native.push(word["text"].as_str().unwrap().to_string());
+                }
+            }
+            crate::ffi::tinyasr_file_free(file);
+            let native = native.join(" ");
+            contains_speech(&native);
+            assert_eq!(lexical(&native), reference);
+            eprintln!("native file {native}");
+            let session = crate::ffi::tinyasr_session_new(model, c"en".as_ptr(), ptr::null(), None, 4, 0);
+            assert!(!session.is_null());
+            assert_eq!(CStr::from_ptr(crate::ffi::tinyasr_session_lang(session)).to_str().unwrap(), "en-US");
+            let mut committed = Vec::new();
+            let mut collect = |raw: *const c_char| {
+                let mut count = 0;
+                assert!(!raw.is_null());
+                let json: serde_json::Value = serde_json::from_slice(CStr::from_ptr(raw).to_bytes()).unwrap();
+                for event in json.as_array().unwrap() {
+                    if event["type"] == "commit" {
+                        for word in event["words"].as_array().unwrap() {
+                            committed.push(word["text"].as_str().unwrap().to_string());
+                            count += 1;
+                        }
+                    }
+                }
+                count
+            };
+            let mut early = 0;
+            for part in pcm.chunks(4096) {
+                early += collect(crate::ffi::tinyasr_session_push(session, part.as_ptr(), part.len()));
+            }
+            collect(crate::ffi::tinyasr_session_finish(session));
+            assert!(early > 0, "live session did not commit any words before EOF");
+            let out = committed.join(" ");
+            contains_speech(&out);
+            assert_eq!(lexical(&out), reference);
+            eprintln!("live {out}");
+            crate::ffi::tinyasr_session_free(session);
+            crate::ffi::tinyasr_free(model);
+        }
+    }
+}

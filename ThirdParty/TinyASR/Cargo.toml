@@ -10,10 +10,11 @@ crate-type = ["rlib", "staticlib"]
 
 [features]
 default = ["std"]
-std = []
+std = ["tinyasr-upstream/std"]
 c-api = ["std", "dep:tinyasr-gpu", "dep:flate2", "dep:serde_json"]
 
 [dependencies]
+tinyasr-upstream = { package = "tinyasr", version = "=0.2.0", default-features = false }
 flate2 = { version = "1.1", optional = true }
 serde_json = { version = "1", optional = true }
 tinyasr-gpu = { path = "../TinyASRGPU", optional = true }

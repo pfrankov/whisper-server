@@ -12,7 +12,7 @@ and [optional TinyASR speaker updates](tinyasr.md#live-speaker-labels).
 2. Send `session.update` with the following shape and read `session.updated`.
    Use a **local** model ID available for live audio in `GET /v1/models`.
    Cohere Nano and Nemotron download missing assets automatically on the first audio append.
-   TinyASR bundles English, Russian and Ukrainian and can fetch another selected language pack. GigaAM requires its running local worker.
+   TinyASR bundles dedicated English and the original English/Russian/Ukrainian model. Explicit English uses the new model; the automatic multilingual live session keeps the original shared model. Other selected language packs download on demand. GigaAM requires its running local worker.
    Only the format shown is supported;
    the format may be omitted to use the same default.
 3. Send `input_audio_buffer.append` JSON text messages with an `audio` string

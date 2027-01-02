@@ -24,7 +24,9 @@ The build produces `.build/headless/whisper-server` and an adjacent `TinyASRMode
 On macOS this also produces `default.metallib` and `ggml-tensor.metallib`.
 Keep them together on the same platform with the Swift runtime installed, or pass
 `--models /absolute/path/to/TinyASRModels` to either command. The directory must contain
-`en-ru-uk.tzf` and `silero_vad.onnx`. Set `TINYASR_ASSETS_DIR` at build time to stage an
+`en-ru-uk.tzf` and `silero_vad.onnx`; new archives also include `en.tzf` for offline English.
+If it is absent from an older installation, the first online English request downloads and verifies the archive.
+Set `TINYASR_ASSETS_DIR` at build time to stage an
 existing copy. Keep the cache when upgrading to [the original Whisper Turbo weights](model-storage.md#upgrading-whisper-large-v3-turbo). The server verifies TinyASR at startup for the live routes. Whisper and
 Parakeet use a separate file model cache in the same directory. At most one of these
 larger models is resident at a time. On first use the process downloads missing weights
@@ -62,7 +64,7 @@ The default model is TinyASR. It chooses native CPU processing for short clips a
 | TinyASR speaker estimation | Metal | Vulkan |
 | TinyASR live and short clips in Auto, Nemotron English, Nemotron Multilingual and GigaAM | CPU | CPU |
 
-TinyASR reuses acoustic projections when its draft and five-path review receive the same samples and gain. Quality uses the CPU for preprocessing and context ranking. Fast can compute the English, Russian and Ukrainian features on CUDA. The optional sherpa-onnx speaker worker for other models uses the CPU. A host without a usable hardware adapter can run TinyASR on CPU. Inspect the file backend after recognition in `/v1/audio/transcriptions/status`.
+TinyASR reuses acoustic projections when its draft and five-path review receive the same samples and gain. Quality uses the CPU for preprocessing and context ranking. The compact Fast path computes Russian and Ukrainian features on CUDA. Dedicated English keeps the full 10 ms feature grid. The optional sherpa-onnx speaker worker for other models uses the CPU. A host without a usable hardware adapter can run TinyASR on CPU. Inspect the file backend after recognition in `/v1/audio/transcriptions/status`.
 
 The TinyASR CUDA path loads the driver, [NVRTC](https://docs.nvidia.com/cuda/nvrtc/index.html) and [cuBLAS](https://docs.nvidia.com/cuda/cublas/index.html) at runtime. You can compile it without a CUDA SDK. The backend flag selects only TinyASR file recognition. [Measure your recording](tinyasr.md#measure-your-recording)
 

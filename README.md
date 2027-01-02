@@ -7,9 +7,9 @@ Mac menu bar or run the [command-line server](#command-line-server-on-linux-and-
 [Console builds](#command-line-server-on-linux-and-macos) ·
 [Watch the demo with sound](https://github.com/pfrankov/whisper-server/releases/latest)
 
-<a href="https://github.com/pfrankov/whisper-server/releases/latest"><img src="docs/media/file-transcription.gif" width="640" height="360" alt="One hour of English speech on Apple M4 Pro and RTX 4090, followed by a local transcription from the Mac menu and Terminal."></a>
+<a href="https://github.com/pfrankov/whisper-server/releases/latest"><img src="docs/media/file-transcription.gif" width="640" height="360" alt="Previous multilingual TinyASR checkpoint benchmark on Apple M4 Pro and RTX 4090, followed by a local transcription demo."></a>
 
-### One hour of English speech
+### Previous TinyASR checkpoint: one hour of English speech
 
 | Device | TinyASR Fast | TinyASR Quality · default |
 |---|---:|---:|
@@ -17,11 +17,11 @@ Mac menu bar or run the [command-line server](#command-line-server-on-linux-and-
 | RTX 4090 · CUDA | **146 ms** · **24,650×** · 8.91% | 1.326 s · 2,714× · **4.09%** |
 
 Each cell shows time, speed relative to real time and word error rate (WER).
-The WhisperServer CLI transcribed the same hour of *White Nights* on both GPUs. [Run the benchmark](docs/tinyasr.md#measure-your-recording) · [English and Russian results](docs/tinyasr-runs.csv)
+These historical measurements and the demo above use the original multilingual model and compact Fast profile. The dedicated TinyASR 0.2.0 English model runs the full feature grid; new WhisperServer hardware measurements are pending. [Run the benchmark](docs/tinyasr.md#measure-your-recording) · [English and Russian results](docs/tinyasr-runs.csv)
 
 ### Try it in Terminal
 
-1. Open WhisperServer on your Mac. Click the waveform in the menu bar and choose **Select Model → TinyASR**. English, Russian and Ukrainian are included.
+1. Open WhisperServer on your Mac. Click the waveform in the menu bar and choose **Select Model → TinyASR**. The dedicated TinyASR 0.2.0 English model and the original Russian/Ukrainian model are included.
 2. [Download and unzip the repository](https://github.com/pfrankov/whisper-server/archive/refs/heads/main.zip). Open Terminal in the folder containing `jfk.wav` and run the sample command.
 
 ```sh

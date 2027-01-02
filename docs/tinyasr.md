@@ -103,7 +103,7 @@ Named speaker references are available on uploaded files. The [OpenAI Realtime s
 
 ## Language selection and storage
 
-The [catalog](https://github.com/pfrankov/whisper-server/blob/main/ThirdParty/TinyASRGPU/checkpoint.json) covers 94 language and script codes in 37 packs. The bundled pack includes English, Russian and Ukrainian. With no language hint, file recognition uses TinyLID and the bundled recognizer to choose among those three. Specify `language` for other languages. For several candidate languages use `languages[]` in place of `language`. Language variants sharing a pack use the same download. A language list guides file recognition. Live sessions take a single language code or use the bundled multilingual mode.
+The [catalog](https://github.com/pfrankov/whisper-server/blob/main/ThirdParty/TinyASRGPU/checkpoint.json) covers 94 language and script codes in 38 packs. New releases bundle the dedicated English checkpoint (TinyASR 0.2.0) and the original English/Russian/Ukrainian checkpoint. With no language hint, file recognition uses TinyLID and chooses English, Russian or Ukrainian; English files use the dedicated checkpoint. Specify `language` for other languages. For several candidate languages use `languages[]` in place of `language`. Language variants sharing a pack use the same download. A language list guides file recognition. Explicit English live sessions use the dedicated model and restore punctuation on committed text. Automatic multilingual live sessions retain the original shared checkpoint so they can revise the language during an utterance without changing models. The public model IDs and language codes are unchanged.
 
 ```sh
 curl -fsS http://localhost:12017/v1/audio/transcriptions \
@@ -114,7 +114,7 @@ curl -fsS http://localhost:12017/v1/audio/transcriptions \
 curl -fsS 'http://localhost:12017/v1/audio/transcriptions/status?model=tinyasr&language=de&diarize=true'
 ```
 
-The console stores optional packs and speaker models in `--models` or the adjacent `TinyASRModels` directory. The desktop app uses `TinyASRModels` inside its Application Support directory. Language archives are verified against the pinned compressed and uncompressed SHA-256 digests. Status is read-only. Run the wanted combination online once before using `--offline`.
+The console stores optional packs and speaker models in `--models` or the adjacent `TinyASRModels` directory. The desktop app uses `TinyASRModels` inside its Application Support directory. Language archives are verified against the pinned compressed and uncompressed SHA-256 digests. Status is read-only. The packaged English model works offline; other optional checkpoints are automatically downloaded on first use and then reused.
 
 ## How files run
 
@@ -122,7 +122,7 @@ TinyASR finds quiet cuts up to 20 seconds apart. Russian and Ukrainian use a 200
 
 **Quality** makes a second set of cuts up to 24 seconds apart. The two searches share an encoder result whenever the samples and gain match. TinyASR aligns the words, checks disputed boundaries and ranks candidates using evidence from this recording. On CUDA, the CPU prepares review features while the GPU decodes the draft.
 
-**Fast** uses a single greedy path. English, Russian and Ukrainian use overlapping 25 ms analysis frames at most 20 ms apart. Other speech packs use their native 10 ms frame advance. The compact CUDA encoder transfers audio while processing the preceding group, extracts features on the GPU and uses FP16 matrices with FP32 accumulation.
+**Fast** uses a single greedy path. Russian and Ukrainian use overlapping 25 ms analysis frames at most 20 ms apart. The new English checkpoint and other speech packs use their native 10 ms frame advance. The compact CUDA encoder transfers audio while processing the preceding group, extracts features on the GPU and uses FP16 matrices with FP32 accumulation.
 
 File SSE commits text in groups. Quality reviews the first boundary before sending a delta. A CUDA Fast group can contain up to 256 windows, so a short recording may finish before the first text arrives. Completed deltas stay fixed. The live microphone decoder has its own state.
 
@@ -144,7 +144,7 @@ done
 
 The CLI warms each model once and measures 1–9 complete transcriptions from decoded samples to text. It checks that every transcript and device match the warm-up. The JSON shows the median in seconds (`median_s`) and audio duration divided by that median (`realtime_x`). Model loading, container decoding, speaker analysis and writing output are outside the timer. CUDA also reports `encoder_s`, `greedy_s`, `beam_s` and their sum (`model_s`). Only `realtime_x` measures the whole recognizer.
 
-The demo uses [three timed CLI runs per profile](tinyasr-runs.csv) on a MacBook Pro with an M4 Pro (Metal) and an RTX 4090 PC (Linux CLI under WSL2, CUDA). Both received the same mono PCM16 WAV at 16 kHz. The table shows the median recognition time. WER counts substitutions, omissions and insertions relative to the original text. Lower is better.
+The historical demo used the previous multilingual checkpoint for English and [three timed CLI runs per profile](tinyasr-runs.csv) on a MacBook Pro with an M4 Pro (Metal) and an RTX 4090 PC (Linux CLI under WSL2, CUDA). Both received the same mono PCM16 WAV at 16 kHz. The table shows the median recognition time. WER counts substitutions, omissions and insertions relative to the original text. Lower is better.
 
 To reproduce the demo, [prepare the two recordings](https://github.com/pfrankov/tinyasr-gpu/blob/main/docs/demo-native.md#time-tinyasr-alone) and use `en-16.wav` or `ru-16.wav` with the matching language. The reference books are used only for scoring.
 
@@ -172,7 +172,7 @@ The CUDA response reports `"device":"gpu"` and `"backend":"cuda"`. Query the mod
 
 ## Verify the catalog
 
-Run `./scripts/build_headless.sh --test` for the bundled file and live paths. To exercise every pack, use a checkout of [the pinned TinyASR revision](https://github.com/dkaraush/tinyasr/tree/ded454fb883c967cbb970a866170ada4b7f85fc9) with the model blobs available.
+Run `./scripts/build_headless.sh --test` for the bundled file and live paths. To exercise every pack, use a checkout of [the pinned TinyASR revision](https://github.com/dkaraush/tinyasr/tree/1aeee83863b9fd795a8b994965d379735dfdab67) with the model blobs available.
 
 ```sh
 python3 scripts/test_tinyasr_packs.py .build/headless/whisper-server \

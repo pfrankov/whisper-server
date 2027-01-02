@@ -3,6 +3,7 @@
 #[cfg(target_os = "macos")]
 mod accelerate;
 mod beam;
+mod punctuation;
 pub(crate) use beam::Beam;
 pub(crate) mod context;
 #[cfg(feature = "gpu")]
@@ -242,6 +243,7 @@ impl Conv2 {
 
 pub struct Decoder {
     hint_locale: &'static str,
+    pub(crate) punctuation: Option<tinyasr::tpnc::Tpnc>,
     pub(crate) hints: context::Context,
     pub(crate) beam: Beam,
     pieces: Vec<String>,
@@ -360,6 +362,7 @@ impl Decoder {
         let logits = Matrix::load(&mut t, "joiner.output_linear").select(&ids);
         Self {
             hint_locale,
+            punctuation: None,
             hints: context::Context::default(),
             beam: Beam::Greedy,
             pieces,
@@ -454,7 +457,7 @@ impl Decoder {
         mut saved: Option<&mut History>,
     ) -> Result<Decoded, &'static str> {
         if self.beam.refines() {
-            return self.refine(ep);
+            return self.refine(ep).map(|p| self.punctuate(p));
         }
         if ep.is_empty() || !ep.len().is_multiple_of(D) || !ep.iter().all(|v| v.is_finite()) {
             return Err("Invalid encoder output");
@@ -522,7 +525,7 @@ impl Decoder {
             }
             t += step;
         }
-        Ok(result.finish())
+        Ok(self.punctuate(result.finish()))
     }
 }
 
@@ -574,6 +577,7 @@ mod tests {
         };
         Decoder {
             hint_locale: "ru",
+            punctuation: None,
             hints: Default::default(),
             beam: Beam::Greedy,
             pieces,

@@ -64,9 +64,9 @@ unsafe fn put_err(e: &str, err: *mut c_char, err_len: usize) {
 /// Resolve ABI 11 language lists in checkpoint order. This also defines
 /// priority when two decodes tie. A missing list selects the whole pack.
 fn candidates(m: &Models, list: &str) -> Vec<usize> {
-    let mut selected: Vec<_> = m.asr.langs.iter().enumerate().filter_map(|(i, language)| {
-        list.split(',').any(|item| language.code.eq_ignore_ascii_case(item.trim())).then_some(i)
-    }).collect();
+    let mut selected: Vec<_> = list.split(',').filter_map(|item| m.one_lang(item.trim()).ok()).collect();
+    selected.sort_unstable();
+    selected.dedup();
     if selected.is_empty() {
         selected.extend(0..m.asr.langs.len());
     }

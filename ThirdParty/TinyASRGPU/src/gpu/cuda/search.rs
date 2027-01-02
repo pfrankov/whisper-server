@@ -219,10 +219,6 @@ impl Cuda {
                 clock.totals.greedy += seconds;
             }
         }
-        output
-            .chunks_exact(stride)
-            .zip(ranges)
-            .map(|(records, range)| decoder.render(records, (range[1] & 0xffff) as usize))
-            .collect()
+        decoder.render_batch(&output, &ranges, stride)
     }
 }

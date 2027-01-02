@@ -1,5 +1,5 @@
 {
-  "revision": "ded454fb883c967cbb970a866170ada4b7f85fc9",
+  "revision": "1aeee83863b9fd795a8b994965d379735dfdab67",
   "models": [
     {
       "name": "am.tzf",
@@ -101,9 +101,18 @@
       "gzipSha256": "3c967ecf85208ef859f8610084df306b844f01a82f072aeda1413f960774d590"
     },
     {
+      "name": "en.tzf",
+      "languages": [
+        "en"
+      ],
+      "size": 39890767,
+      "sha256": "23bdcaa1fa8d67162e9445edf5940ab615dd761c69729337292efb5453e732bb",
+      "gzipSize": 35370459,
+      "gzipSha256": "90099a89382206519d84202a902d818cac6779187932e2b1f4571c48ba314574"
+    },
+    {
       "name": "en-ru-uk.tzf",
       "languages": [
-        "en",
         "ru",
         "uk"
       ],

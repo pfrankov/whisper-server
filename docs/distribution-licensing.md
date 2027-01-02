@@ -7,9 +7,9 @@ The [TinyASR runtime](../ThirdParty/TinyASR/UPSTREAM) and the
 notices and attributions with the app and CLI. Earlier releases retain the
 notices shipped with them.
 
-[TinyASR’s license](https://github.com/dkaraush/tinyasr/blob/ded454fb883c967cbb970a866170ada4b7f85fc9/README.md#license)
+[TinyASR’s license](https://github.com/dkaraush/tinyasr/blob/1aeee83863b9fd795a8b994965d379735dfdab67/README.md#license)
 also covers the model files in its repository. The [model catalog](../ThirdParty/TinyASRGPU/checkpoint.json)
-pins the revision for the bundled en/ru/uk model, language detector and optional packs.
+pins the revision for the dedicated English checkpoint, unchanged original en/ru/uk model, language detector and optional packs. The embedded English punctuation model is executed by the pinned Apache-2.0 TinyASR 0.2.0 crate.
 See the [model credits](../ThirdParty/TinyASR/README.md#license) for ESPnet’s YODAS v3 and kotib.ai.
 Keep the separate [Silero VAD MIT notice](../ThirdParty/SileroVAD/LICENSE). The
 [resource staging script](../scripts/prepare_tinyasr_assets.py) verifies both compressed
@@ -47,8 +47,8 @@ weights are not bundled in the app or the Corresponding Source archive.
 The native file decoder and speaker analysis use the [pinned TinyASR GPU sources](../ThirdParty/TinyASRGPU/UPSTREAM).
 The binary packages include the [engine notices](../ThirdParty/TinyASRGPU/NOTICE.md).
 The native CPU and streaming implementation uses [WhisperServer’s TinyASR ABI 11](../ThirdParty/TinyASR/UPSTREAM).
-The [language identification checkpoint](https://github.com/dkaraush/tinyasr/blob/ded454fb883c967cbb970a866170ada4b7f85fc9/models/tinylid.bin.gz)
-and word filters are verified at build time. The filters are separate CC BY-SA 4.0 adaptations of
+The [language identification checkpoint](https://github.com/dkaraush/tinyasr/blob/1aeee83863b9fd795a8b994965d379735dfdab67/models/tinylid.bin.gz)
+(unchanged verified content) and word filters are verified at build time. The filters are separate CC BY-SA 4.0 adaptations of
 Robyn Speer's wordfreq 3.1.1. See [credits](../ThirdParty/TinyASRGPU/ranking/README.md) and the
 [reproduction script](../ThirdParty/TinyASRGPU/ranking/build.py). The source ZIP includes the exact
 data, Cargo.lock and all corresponding Rust crate sources. The binary packages ship the dependency notices, including those for ICU4X case mapping and word segmentation.

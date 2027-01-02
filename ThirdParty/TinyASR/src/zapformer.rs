@@ -825,7 +825,7 @@ impl ZapEncoder {
     /// Encode fbank features `(t x 80)` -> `(t_out x enc_dim)`.
     /// `chunk_size == 0` runs full-context; `chunk_size > 0` runs causal chunked streaming with `left_frames`.
     pub fn encode(&self, feats: &[f32], t: usize, lang_vec: &[f32], chunk_size: usize, left_frames: usize) -> (Vec<f32>, usize) {
-        if t < 7 || feats.len() < t * 80 || lang_vec.len() != self.d0 {
+        if t < 9 || feats.len() < t * 80 || lang_vec.len() != self.d0 {
             return (Vec::new(), 0);
         }
         let (mut e, tc) = self.embed.forward(feats, t);

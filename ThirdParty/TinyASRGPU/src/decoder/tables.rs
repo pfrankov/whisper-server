@@ -131,7 +131,38 @@ impl Decoder {
         table
     }
 
+    #[cfg(any(target_arch = "wasm32", test))]
     pub(crate) fn render(&self, records: &[u32], frames: usize) -> Result<Decoded, String> {
+        self.render_raw(records, frames).map(|p| self.punctuate(p))
+    }
+
+    pub(crate) fn render_batch(
+        &self,
+        records: &[u32],
+        ranges: &[[u32; 2]],
+        stride: usize,
+    ) -> Result<Vec<Decoded>, String> {
+        if ranges.len().checked_mul(stride) != Some(records.len()) || stride == 0 {
+            return Err("Invalid GPU token batch size".into());
+        }
+        let blocks = ranges.iter().zip(records.chunks_exact(stride));
+        #[cfg(target_arch = "wasm32")]
+        return blocks
+            .map(|(span, tokens)| self.render(tokens, (span[1] & 0xffff) as usize))
+            .collect();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            // Decode token IDs first, then format independent windows with
+            // the same read-only formatter, including every beam alternative.
+            let mut rows: Vec<_> = blocks
+                .map(|(span, tokens)| self.render_raw(tokens, (span[1] & 0xffff) as usize))
+                .collect::<Result<_, _>>()?;
+            self.punctuate_batch(&mut rows);
+            Ok(rows)
+        }
+    }
+
+    fn render_raw(&self, records: &[u32], frames: usize) -> Result<Decoded, String> {
         let header = *records.first().ok_or("Missing GPU search header")?;
         let count = header >> 16;
         if count as usize >= self.beam.width() {
@@ -199,6 +230,27 @@ impl Decoder {
 mod tests {
     use super::*;
     use crate::decoder::{Lstm, Matrix, tests::model};
+
+    #[test]
+    fn batch_render_keeps_original_window_order_and_rejects_bad_layout() {
+        let d = model();
+        let data = [2, (8 << 25) | 1, 2, (15 << 25) | 2];
+        let ranges = [[0, 1], [512, (1 << 16) | 1]];
+        let rows = d.render_batch(&data, &ranges, 2).unwrap();
+        assert_eq!(rows.len(), 2);
+        for (i, (span, row)) in ranges.iter().zip(&rows).enumerate() {
+            let single = d
+                .render(&data[i * 2..i * 2 + 2], (span[1] & 0xffff) as usize)
+                .unwrap();
+            assert_eq!(row.text, single.text);
+            assert_eq!(row.frames, single.frames);
+            assert_eq!(row.margins, single.margins);
+            assert_eq!(row.substitutions, single.substitutions);
+        }
+        assert!(d.render_batch(&data, &ranges, 0).is_err());
+        assert!(d.render_batch(&data, &ranges, 1).is_err());
+        assert!(d.render_batch(&data[..3], &ranges, 2).is_err());
+    }
 
     #[test]
     fn reject_a_vocabulary_that_can_overwrite_frame_bits() {

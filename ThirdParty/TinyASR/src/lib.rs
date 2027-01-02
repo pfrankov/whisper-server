@@ -135,6 +135,26 @@ pub enum Event {
     Eou { at: f32, p: f32 },
 }
 
+/// Presentation of a committed acoustic boundary. A bounded mid-sentence
+/// cut is not an end of utterance; EOF may be unfinished.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PncBoundary {
+    Complete,
+    Open,
+    Unfinished,
+    Unknown,
+}
+impl PncBoundary {
+    fn options(self, silence: f32) -> tinyasr_upstream::tpnc::TpncOptions {
+        tinyasr_upstream::tpnc::TpncOptions {
+            is_eou: match self { Self::Complete => Some(true), Self::Open | Self::Unfinished => Some(false), Self::Unknown => None },
+            streaming: matches!(self, Self::Open | Self::Unfinished),
+            trailing_silence_s: if self == Self::Complete { silence } else { 0. },
+            ..Default::default()
+        }
+    }
+}
+
 /// The model files, as bytes.
 pub struct Files<'a> {
     /// The recognizer (.tzf, uncompressed). If it has no end-of-turn head (`eou_head.*`, v5.6 on), a sentence ends
@@ -239,6 +259,82 @@ impl Models {
     /// The code of the model's `k`-th language.
     fn code(&self, k: usize) -> &str {
         &self.asr.langs[k].code
+    }
+
+    fn punctuation(&self, lang: usize) -> Option<&tinyasr_upstream::tpnc::Tpnc> {
+        self.asr.pnc.as_ref().filter(|model| model.applies_to(self.code(lang)))
+    }
+
+    fn pnc_sentence_ends(&self, lang: usize, words: &[text::W]) -> Vec<bool> {
+        let Some(model) = self.punctuation(lang) else { return Vec::new(); };
+        if words.len() < 2 { return vec![false; words.len()]; }
+        let mut probe: Vec<_> = words.iter().map(|w| tinyasr_upstream::Word {
+            text: w.w.clone(), start: 0., end: 0., join: w.join,
+        }).collect();
+        let mut options = PncBoundary::Open.options(0.);
+        options.emit_quotes = false;
+        model.apply_words_with_options(&mut probe, options);
+        // Keep the original raw-word indexing and exclude the open last
+        // word. Honorifics and common abbreviation dots are not sentences.
+        probe.iter().enumerate().map(|(i, w)| {
+            let tail = w.text.trim_end_matches(['"', '\'', ')', ']']);
+            let abbreviation = matches!(tail.to_ascii_lowercase().as_str(),
+                "mr." | "mrs." | "ms." | "dr." | "prof." | "sr." | "jr." | "st." | "vs." | "etc." | "e.g." | "i.e." | "u.s." | "u.k." | "a.m." | "p.m.");
+            i + 1 < words.len() && !abbreviation && text::is_end(&w.text, &self.asr.langs[lang])
+        }).collect()
+    }
+
+    fn pnc_eou(&self, lang: usize, words: &[text::W], probability: f32) -> PncBoundary {
+        if probability > 0.5 { return PncBoundary::Complete; }
+        if probability <= 0.20 { return PncBoundary::Unfinished; }
+        // The raw English acoustic output is unpunctuated. Resolve only
+        // the ambiguous EOU range with a neutral punctuation probe.
+        let Some(model) = self.punctuation(lang) else { return PncBoundary::Unfinished; };
+        let mut probe: Vec<_> = words.iter().map(|w| tinyasr_upstream::Word {
+            text: w.w.clone(), start: 0., end: 0., join: w.join,
+        }).collect();
+        let mut options = PncBoundary::Unknown.options(0.);
+        options.emit_quotes = false;
+        model.apply_words_with_options(&mut probe, options);
+        if probe.iter().rev().find(|w| !w.text.is_empty())
+            .is_some_and(|w| text::is_end(&w.text, &self.asr.langs[lang])) {
+            PncBoundary::Complete
+        } else {
+            PncBoundary::Unfinished
+        }
+    }
+
+    fn restore_words(&self, lang: usize, words: &mut Vec<Word>, boundary: PncBoundary,
+                     silence: f32, starts_sentence: bool) {
+        let Some(model) = self.punctuation(lang) else { return; };
+        let language = &self.asr.langs[lang];
+        let mut input: Vec<_> = words.iter().map(|w| tinyasr_upstream::Word {
+            text: w.text.clone(), start: w.start, end: w.end, join: w.join,
+        }).collect();
+        model.apply_words_with_options(&mut input, boundary.options(silence));
+        for (word, formatted) in words.iter_mut().zip(input) {
+            // The formatter adds presentation, not acoustic evidence.
+            let lexical = |c: char| !c.is_whitespace() && !matches!(c, ',' | '.' | '?' | '!' | ':' | '—' | '"');
+            let a = word.text.chars().filter(|&c| lexical(c)).flat_map(char::to_lowercase);
+            let b = formatted.text.chars().filter(|&c| lexical(c)).flat_map(char::to_lowercase);
+            if a.eq(b) { word.text = formatted.text; }
+        }
+        words.retain(|w| !w.text.is_empty());
+        if starts_sentence {
+            if let Some(first) = words.iter_mut().find(|w| w.text.chars().any(|c| c.is_alphanumeric())) {
+                let mut alpha = first.text.chars().skip_while(|c| !c.is_alphanumeric());
+                if alpha.next().is_some_and(|c| c.is_lowercase()) && !alpha.any(|c| c.is_uppercase()) {
+                    first.text = text::cap(&first.text);
+                }
+            }
+        }
+        if let Some(last) = words.last_mut() {
+            if boundary == PncBoundary::Unfinished && session::open_end(&last.text, language) {
+                last.text = session::close(&last.text, false, language);
+            } else if boundary == PncBoundary::Complete && !text::is_end(&last.text, language) {
+                last.text = compat::cat_char(text::trim_trail(&last.text, language), text::end_mark(language));
+            }
+        }
     }
 
     /// Streaming chunk of the recognizer (ms).

@@ -16,18 +16,36 @@ from prepare_tinyasr_assets import ASSETS, REVISION, prepare
 
 # The exact Apache 2.0 text shipped by the pinned TinyASR release.
 APACHE_SHA256 = 'cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30'
+# The native ABI implementation retains the previous reviewed source base.
+# TZF8 and the embedded formatter are a separately reviewed adaptation.
+TINYASR_NATIVE_BASE = 'ded454fb883c967cbb970a866170ada4b7f85fc9'
+TINYASR_PNC = '0.2.0'
+TINYASR_PNC_SHA = '7a0cfc01e26b2181615c656d724995c92ce12b193ab7099814110a23196ff119'
 
 
 def check_tinyasr_notices(project):
     for name in ('TinyASR', 'TinyASRGPU'):
         path = project / 'ThirdParty' / name
-        package = tomllib.loads((path / 'Cargo.toml').read_text())['package']
-        _, revision, license_id = (path / 'UPSTREAM').read_text().splitlines()[:3]
-        if name == 'TinyASR' and revision != REVISION:
-            raise RuntimeError('TinyASR sources and models must use the same reviewed revision')
+        manifest = tomllib.loads((path / 'Cargo.toml').read_text())
+        package = manifest['package']
+        lines = (path / 'UPSTREAM').read_text().splitlines()
+        _, revision, license_id = lines[:3]
+        if name == 'TinyASR':
+            if (revision != TINYASR_NATIVE_BASE
+                    or lines[3:5] != [f'model_revision: {REVISION}', f'pnc_crate: tinyasr {TINYASR_PNC}']):
+                raise RuntimeError('TinyASR source base and checkpoint adaptation must use reviewed revisions')
+            formatter = manifest['dependencies'].get('tinyasr-upstream', {})
+            if formatter.get('package') != 'tinyasr' or formatter.get('version') != f'={TINYASR_PNC}':
+                raise RuntimeError('Unreviewed native TinyASR punctuation dependency')
+        elif manifest['dependencies'].get('tinyasr') != f'={TINYASR_PNC}':
+            raise RuntimeError('Unreviewed GPU TinyASR punctuation dependency')
         if (package['license'] != license_id or license_id != 'Apache-2.0'
                 or hashlib.sha256((path / 'LICENSE').read_bytes()).hexdigest() != APACHE_SHA256):
             raise RuntimeError(f'{name} is missing its reviewed Apache 2.0 license or metadata')
+    lock = tomllib.loads((project / 'ThirdParty/Cargo.lock').read_text())['package']
+    formatter = [p for p in lock if p['name'] == 'tinyasr' and p['version'] == TINYASR_PNC]
+    if len(formatter) != 1 or formatter[0].get('checksum') != TINYASR_PNC_SHA:
+        raise RuntimeError('TinyASR formatter lockfile differs from the reviewed registry artifact')
 
 
 # Neither package's top-level license describes the vendored copy of BoringSSL.

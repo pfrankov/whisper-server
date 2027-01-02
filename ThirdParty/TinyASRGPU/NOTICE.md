@@ -1,21 +1,21 @@
 # Sources and licensing
 
 TinyASR GPU is distributed under the [Apache License 2.0](LICENSE).
-WhisperServer uses a modified native subset of [TinyASR GPU](https://github.com/pfrankov/tinyasr-gpu/tree/fe53f0834897ca59267ac3c0936faa53778f04cd).
-See [UPSTREAM](UPSTREAM) for the changes and the [project notices](https://github.com/pfrankov/tinyasr-gpu/blob/fe53f0834897ca59267ac3c0936faa53778f04cd/NOTICE.md) for the complete upstream distribution.
+WhisperServer uses a modified native subset of [TinyASR GPU](https://github.com/pfrankov/tinyasr-gpu/tree/e7c26b0dd50bb255ddb0cd7a82a0fe13871da18b).
+See [UPSTREAM](UPSTREAM) for the changes and the [project notices](https://github.com/pfrankov/tinyasr-gpu/blob/e7c26b0dd50bb255ddb0cd7a82a0fe13871da18b/NOTICE.md) for the complete upstream distribution.
 Third-party models, data and other components retain the terms listed below.
 
 ## Recognizer and models
 
 The native engine uses the Zipformer2 and Zapformer checkpoints
-from [dkaraush/tinyasr](https://github.com/dkaraush/tinyasr/tree/ded454fb883c967cbb970a866170ada4b7f85fc9).
-The [upstream license](https://github.com/dkaraush/tinyasr/blob/ded454fb883c967cbb970a866170ada4b7f85fc9/README.md#license)
+from [dkaraush/tinyasr](https://github.com/dkaraush/tinyasr/tree/1aeee83863b9fd795a8b994965d379735dfdab67).
+The [upstream license](https://github.com/dkaraush/tinyasr/blob/1aeee83863b9fd795a8b994965d379735dfdab67/README.md#license)
 covers the library and the files in its models directory under Apache 2.0.
 
 TinyASR was trained primarily on [YODAS v3](https://huggingface.co/datasets/espnet/yodas3)
 by ESPnet ([CC BY 3.0](https://creativecommons.org/licenses/by/3.0/)).
 See the dataset card for individual recording credits. [kotib.ai](https://kotib.ai/)
-contributed data collection and evaluation for the Uzbek model. Upstream uses
+contributed data collection and evaluation for the Uzbek model. Embedded English punctuation uses the Apache-2.0 TinyASR 0.2.0 crate. Upstream uses
 [Silero VAD](https://github.com/snakers4/silero-vad) under MIT.
 
 On 2026-12-16 we adapted the [filter bank](https://github.com/dkaraush/tinyasr/blob/fe093cb214523821999dc66caca0a5ba0d87c07e/src/fbank.rs)
@@ -28,7 +28,7 @@ implementations, adapted for packed weights, WGSL and WASM. The timestamp calcul
 
 The Russian implementation also draws on Pavel Frankov’s
 [tinyasr-cuda-ru port](https://github.com/pfrankov/tinyasr-gpu/blob/fe53f0834897ca59267ac3c0936faa53778f04cd/native/NOTICE.md).
-WhisperServer bundles the English, Russian and Ukrainian checkpoint.
+WhisperServer bundles the dedicated English checkpoint and the original English/Russian/Ukrainian checkpoint.
 Other language and speaker models are optional downloads.
 
 ## Word ranking

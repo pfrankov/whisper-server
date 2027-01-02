@@ -71,6 +71,7 @@ pub struct Tensors<'a> {
     t: BTreeMap<String, (Vec<usize>, TensorMeta)>,
     src: Source<'a>,
     pub pieces: Vec<String>,
+    pnc_slice: Option<(u64, usize)>,
 }
 
 /// A tensor as stored: f32 values, or integer codes with one scale per `group` weights of a row (TZF2).
@@ -177,6 +178,13 @@ enum Cursor<'a> {
 }
 
 impl<'a> Cursor<'a> {
+    fn len(&self) -> u64 {
+        match self {
+            Cursor::Bytes(b, _) => b.len() as u64,
+            #[cfg(feature = "std")]
+            Cursor::File(_, _, len) => *len,
+        }
+    }
     fn pos(&self) -> u64 {
         match self {
             Cursor::Bytes(_, p) => *p as u64,
@@ -289,17 +297,18 @@ impl<'a> Tensors<'a> {
     fn parse_cursor(mut r: Cursor<'a>) -> R<Tensors<'a>> {
         let mut magic = [0u8; 4];
         r.read_exact(&mut magic)?;
-        let (v2, v3) = match &magic {
-            b"TZF1" => (false, false),
-            b"TZF2" => (true, false),
+        let (v2, v3, v8) = match &magic {
+            b"TZF1" => (false, false, false),
+            b"TZF2" => (true, false, false),
             // TZF4 (tinyasr 4): TZF3 + lang_dec (a version 3 library refuses it); TZF5 (tinyasr 5): may set
             // "first_block_all" = 0, which a version 4 library would ignore and decode wrongly, so it refuses TZF5;
             // TZF6 (tinyasr 6): the writing rules "lang.K.units" / "lang.K.ends" / "lang.K.trim" (Chinese: one unit per
             // character, 。？！ end a sentence), which a version 5 library would ignore (a sentence as one word);
             // TZF7 (tinyasr 7): optional VAD speech thresholds "vad_on" / "vad_off" (e.g. Arabic: ultra-soft 0.10 / 0.06),
             // which a version 6 library would ignore
-            b"TZF3" | b"TZF4" | b"TZF5" | b"TZF6" | b"TZF7" => (true, true),
-            _ => return Err("not a tinyasr model file (TZF1/TZF2/TZF3/TZF4/TZF5/TZF6/TZF7)"),
+            b"TZF3" | b"TZF4" | b"TZF5" | b"TZF6" | b"TZF7" => (true, true, false),
+            b"TZF8" => (true, true, true),
+            _ => return Err("not a tinyasr model file (TZF1/TZF2/TZF3/TZF4/TZF5/TZF6/TZF7/TZF8)"),
         };
         let mut cfg = BTreeMap::new();
         for _ in 0..r.u32()? {
@@ -349,7 +358,18 @@ impl<'a> Tensors<'a> {
             t.insert(k, (dims, TensorMeta::Int { bits, group, row, raw_off, raw_len, scale_off, scale_len, st }));
         }
         let pieces = (0..r.u32()?).map(|_| r.str()).collect::<R<Vec<_>>>()?;
-        Ok(Tensors { cfg, text, t, src: r.into_source(), pieces })
+        // TZF8 appends the verified embedded formatter after the pieces.
+        let pnc_slice = if v8 {
+            let n = r.u32()?;
+            let off = r.skip(n)?;
+            if r.pos() != r.len() {
+                return Err("model file: trailing bytes after TZF8 PnC section");
+            }
+            (n > 0).then_some((off, n))
+        } else {
+            None
+        };
+        Ok(Tensors { cfg, text, t, src: r.into_source(), pieces, pnc_slice })
     }
 
     /// A setting, which must lie in lo..=hi.
@@ -1324,6 +1344,7 @@ struct DecConv2 {
 }
 
 pub struct Model {
+    pub(crate) pnc: Option<tinyasr_upstream::tpnc::Tpnc>,
     head: Option<Head>,
     embed: Option<Embed>,
     stacks: Vec<Stack>,
@@ -1766,7 +1787,12 @@ impl Model {
         };
         let head = Head::load(&mut w, enc_dim, dec_dim)?;
         let (vad_on, vad_off) = vad_thresholds(&w.text)?;
+        let pnc = match w.pnc_slice {
+            Some((off, n)) => Some(tinyasr_upstream::tpnc::Tpnc::from_bytes(&w.src.read_slice(off, n)?)?),
+            None => None,
+        };
         Ok(Model {
+            pnc,
             head,
             embed,
             stacks,
@@ -2803,5 +2829,28 @@ mod tests {
         bad.extend_from_slice(&0u32.to_le_bytes()); // tensors
         bad.extend_from_slice(&0u32.to_le_bytes()); // pieces
         assert!(Model::from_bytes(&bad).is_err());
+    }
+}
+
+#[cfg(test)]
+mod tzf8_punctuation_tests {
+    use super::*;
+    #[test]
+    fn embedded_punctuation_length_is_exact() {
+        // Empty settings, text, tensors and pieces; only test the envelope.
+        let mut bytes = b"TZF8".to_vec();
+        bytes.extend([0; 16]);
+        assert!(Tensors::parse(&bytes).is_err());
+        bytes.extend(0u32.to_le_bytes());
+        assert!(Tensors::parse(&bytes).unwrap().pnc_slice.is_none());
+        bytes.push(0);
+        assert!(Tensors::parse(&bytes).is_err());
+        bytes.pop();
+        bytes[20..24].copy_from_slice(&2u32.to_le_bytes());
+        assert!(Tensors::parse(&bytes).is_err());
+        bytes.extend([1, 2]);
+        assert_eq!(Tensors::parse(&bytes).unwrap().pnc_slice, Some((24, 2)));
+        bytes.push(0);
+        assert!(Tensors::parse(&bytes).is_err());
     }
 }

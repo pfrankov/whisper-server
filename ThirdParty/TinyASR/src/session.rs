@@ -18,7 +18,7 @@ use crate::model::Token;
 use crate::compat::F64Ext;
 use crate::text::{W, balance_quotes, cap, end_mark, is_end, norm, show_quotes, spans, trim_trail, units, words};
 use crate::vad::{CHUNK, VadState};
-use crate::{Event, Models, Options, Word};
+use crate::{Event, Models, Options, PncBoundary, Word};
 
 pub(crate) const SR: i64 = 16000;
 /// 40 ms frames: the unit of all cuts and of the VAD flags.
@@ -212,8 +212,8 @@ impl<'m> Session<'m> {
             self.stream.finish();
         }
         self.redecode(true);
-        self.close_last();
-        self.commit(true);
+        let boundary = self.close_last();
+        self.commit(true, boundary);
         self.stoks.clear();
         self.display();
         if let Some(ref para) = self.m.para {
@@ -434,34 +434,52 @@ impl<'m> Session<'m> {
             self.heard = self.frames(a, b).1.iter().filter(|v| **v).count();
         }
         self.sure = open.iter().filter(|w| near(w, &prev)).cloned().collect();
-        let ends = open.iter().filter(|w| is_end(&w.w, &self.m.asr.langs[self.lang])).map(|w| (w.te, norm(&w.w))).collect();
+        let ends = if self.m.punctuation(self.lang).is_some() {
+            if open.len() >= 2 && (!self.opt.low_cpu || self.dec_len > CAP) {
+                let t0 = self.now();
+                let marks = self.m.pnc_sentence_ends(self.lang, &open);
+                if let (Some(a), Some(b)) = (t0, self.now()) {
+                    self.gap += mult * (b - a).max(0.) * SR as f64;
+                }
+                open.iter().zip(marks).filter(|(_, mark)| *mark).map(|(w, _)| (w.te, norm(&w.w))).collect()
+            } else { Vec::new() }
+        } else {
+            open.iter().filter(|w| is_end(&w.w, &self.m.asr.langs[self.lang]))
+                .map(|w| (w.te, norm(&w.w))).collect()
+        };
         self.prev_ends = core::mem::replace(&mut self.open_ends, ends);
         self.open = open;
         self.full_at = b * FR;
         self.full_dirty = false;
         self.ntok = self.stoks.len();
-        self.commit(false);
+        self.commit(false, PncBoundary::Unknown);
     }
 
     /// The first n open words are final; the open region restarts at sample `cut`, with `ctx` samples of left context.
-    fn freeze(&mut self, n: usize, cut: i64, ctx: i64) {
+    fn freeze(&mut self, n: usize, cut: i64, ctx: i64, boundary: PncBoundary) {
         if n == 0 {
             return;
         }
         let mut ws = self.open[..n].to_vec();
-        if self.ended {
+        if self.ended && self.m.punctuation(self.lang).is_none() {
             ws[0].w = cap(&ws[0].w);
         }
         let ws = balance_quotes(ws);
-        let words = self.out(&ws, ws.iter().map(|w| w.w.clone()), self.last_end);
+        let mut words = self.out(&ws, ws.iter().map(|w| w.w.clone()), self.last_end);
+        self.m.restore_words(self.lang, &mut words, boundary,
+            (self.quiet * FR) as f32 / SR as f32, self.ended);
         if let Some(w) = words.last() {
             self.last_end = w.end as f64;
         }
         if self.m.para.is_some() {
             self.committed.push(words.clone());
         }
+        self.ended = if self.m.punctuation(self.lang).is_some() {
+            words.last().is_some_and(|w| is_end(&w.text, &self.m.asr.langs[self.lang]))
+        } else {
+            is_end(&self.open[n - 1].w, &self.m.asr.langs[self.lang])
+        };
         self.ev.push(Event::Commit(words));
-        self.ended = is_end(&self.open[n - 1].w, &self.m.asr.langs[self.lang]);
         let start = n.saturating_sub(3);
         self.last_frozen = self.open[start..n].iter().map(|w| (w.te, norm(&w.w))).collect();
         let b = (cut as f64 / FR as f64).round() as i64 * FR;
@@ -471,30 +489,46 @@ impl<'m> Session<'m> {
         self.trim();
     }
 
-    fn commit(&mut self, all: bool) {
+    fn commit(&mut self, all: bool, boundary: PncBoundary) {
         let ws = &self.open;
         if all {
-            self.freeze(ws.len(), self.pos, 0);
+            self.freeze(ws.len(), self.pos, 0, boundary);
             return;
         }
         let at = |j: usize| ((ws[j].te + ws[j + 1].t) / 2.0 * SR as f64).round() as i64;
         // a sentence end that the next sentence has already followed, once the re-decode heard SURE of audio after it
         // and the one before wrote it there too (one over a short stretch can end a sentence at a pause that more
         // audio shows to go on; the open text is on screen either way)
-        if let Some(j) = (0..ws.len().saturating_sub(1)).rev().find(|&j| is_end(&ws[j].w, &self.m.asr.langs[self.lang])) {
-            let heard = (self.full_at as f64 / SR as f64 - ws[j].te) >= SURE;
-            if !heard || !self.prev_ends.iter().any(|(te, w)| (te - ws[j].te).abs() < 0.12 && *w == norm(&ws[j].w)) {
+        let pnc = self.m.punctuation(self.lang).is_some();
+        let marked = |j: usize| {
+            if pnc {
+                self.open_ends.iter().any(|(te, w)| (te - ws[j].te).abs() < 0.12 && *w == norm(&ws[j].w))
+            } else {
+                is_end(&ws[j].w, &self.m.asr.langs[self.lang])
+            }
+        };
+        let stable = |j: usize| {
+            (self.full_at as f64 / SR as f64 - ws[j].te) >= SURE
+                && self.prev_ends.iter().any(|(te, w)| (te - ws[j].te).abs() < 0.12 && *w == norm(&ws[j].w))
+        };
+        let mut candidates = (0..ws.len().saturating_sub(1)).rev().filter(|&j| marked(j));
+        if pnc && self.dec_len > CAP {
+            if let Some(j) = candidates.find(|&j| stable(j)) {
+                let cut = at(j);
+                self.freeze(j + 1, cut, SR, PncBoundary::Complete);
                 return;
             }
+        } else if let Some(j) = candidates.next() {
+            if !stable(j) { return; }
             let cut = at(j);
-            self.freeze(j + 1, cut, SR);
+            self.freeze(j + 1, cut, SR, PncBoundary::Complete);
             return;
         }
         // no dot: when the re-decoded audio passes CAP, cut at the longest pause between words
         if self.dec_len > CAP && ws.len() > 1 {
             if let Some(j) = longest_pause(ws) {
                 let cut = at(j);
-                self.freeze(j + 1, cut, CTX);
+                self.freeze(j + 1, cut, CTX, PncBoundary::Open);
             }
         }
     }
@@ -514,6 +548,7 @@ impl<'m> Session<'m> {
         self.spoke = false;
         self.unfinished = false;
         self.turn0 = self.pos;
+        let has_pnc = self.m.punctuation(self.lang).is_some();
         let Some(last) = self.open.last_mut() else {
             // nothing said (a noise the VAD took for speech): done with this audio, as in file mode; left in the open
             // region, it would be decoded again with the next sentence, and the model writes words on it
@@ -522,30 +557,37 @@ impl<'m> Session<'m> {
             self.trim();
             return;
         };
-        if !is_end(&last.w, &self.m.asr.langs[self.lang]) {
+        if !has_pnc && !is_end(&last.w, &self.m.asr.langs[self.lang]) {
             last.w = crate::compat::cat_char(trim_trail(&last.w, &self.m.asr.langs[self.lang]), end_mark(&self.m.asr.langs[self.lang]));
         }
-        self.freeze(self.open.len(), self.pos - FR, 0);
+        self.freeze(self.open.len(), self.pos - FR, 0, PncBoundary::Complete);
     }
 
     /// End of audio with the last sentence open: if it ends with no mark or a plain full stop, the end-of-turn head
     /// (on the turn with at least 0.24 s of silence after it, as it hears a pause) decides: the speaker had finished,
     /// a full stop (kept, or added); they were cut off mid-thought, "..." (the model writes a full stop on cut-off
     /// speech too: the audio it decodes ends in silence). ? ! and "..." stay. Without the head the text stays.
-    fn close_last(&mut self) {
+    fn close_last(&mut self) -> PncBoundary {
+        let fallback = if self.quiet >= PAD || !self.m.asr.has_head() {
+            PncBoundary::Complete
+        } else { PncBoundary::Unknown };
         let lang = &self.m.asr.langs[self.lang];
         if self.open.last().is_none_or(|w| !open_end(&w.w, lang)) {
-            return;
+            return fallback;
         }
         let eou_win = if self.opt.low_cpu { 10 * SR } else { 30 * SR };
         let from = self.aud0.max(self.turn0).max(self.pos - eou_win);
         let mut turn = self.audio(from, self.pos).to_vec();
         turn.resize(turn.len() + (PAD - self.quiet.min(PAD)) as usize * FR as usize, 0.0);
-        let Some(p) = self.m.eou(&turn, self.lang) else { return };
+        let Some(p) = self.m.eou(&turn, self.lang) else { return fallback };
         self.ev.push(Event::Eou { at: self.pos as f32 / SR as f32, p });
+        if self.m.punctuation(self.lang).is_some() {
+            return self.m.pnc_eou(self.lang, &self.open, p);
+        }
         if let Some(last) = self.open.last_mut() {
             last.w = close(&last.w, p > 0.5, &self.m.asr.langs[self.lang]);
         }
+        if p > 0.5 { PncBoundary::Complete } else { PncBoundary::Unfinished }
     }
 
     /// One 40 ms frame (the last one of the audio may be shorter; it is zero padded).

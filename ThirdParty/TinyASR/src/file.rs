@@ -18,7 +18,7 @@ use crate::model::Token;
 use crate::session::{CAP, FR, PAD, SR, close, compress, longest_pause, open_end};
 use crate::text::{W, balance_quotes, cap, end_mark, heard_until, is_end, show_quotes, spans, trim_trail, units, words};
 use crate::vad::{CHUNK, VadState};
-use crate::{Models, Word};
+use crate::{Models, PncBoundary, Word};
 
 /// Frames of silence that end a sentence.
 const LONG: usize = 75;
@@ -364,12 +364,17 @@ impl Transcription<'_> {
             if let (Some(t), Some(w)) = (heard, ws.last_mut()) {
                 heard_until(w, t);
             }
+            let has_pnc = self.m.punctuation(self.lang).is_some();
+            let mut boundary = if full { PncBoundary::Open } else { PncBoundary::Unknown };
             let (keep, next, ctx) = if !full || ws.len() < 2 {
                 // a sentence end or the end of the audio
                 if end {
-                    if let Some(last) = ws.last_mut() {
-                        if !is_end(&last.w, &self.m.asr.langs[self.lang]) {
-                            last.w = crate::compat::cat_char(trim_trail(&last.w, &self.m.asr.langs[self.lang]), end_mark(&self.m.asr.langs[self.lang]));
+                    boundary = PncBoundary::Complete;
+                    if !has_pnc {
+                        if let Some(last) = ws.last_mut() {
+                            if !is_end(&last.w, &self.m.asr.langs[self.lang]) {
+                                last.w = crate::compat::cat_char(trim_trail(&last.w, &self.m.asr.langs[self.lang]), end_mark(&self.m.asr.langs[self.lang]));
+                            }
                         }
                     }
                 } else if last && ws.last().is_some_and(|w| open_end(&w.w, &self.m.asr.langs[self.lang])) {
@@ -379,16 +384,32 @@ impl Transcription<'_> {
                     let from = self.open0.max(b.saturating_sub(750));
                     let mut turn = self.audio_slice(from, b).to_vec();
                     turn.resize(turn.len() + (PAD as usize - quiet.min(PAD as usize)) * FR as usize, 0.0);
-                    if let (Some(p), Some(w)) = (self.m.eou(&turn, self.lang), ws.last_mut()) {
-                        w.w = close(&w.w, p > 0.5, &self.m.asr.langs[self.lang]);
+                    if let Some(p) = self.m.eou(&turn, self.lang) {
+                        if has_pnc {
+                            boundary = self.m.pnc_eou(self.lang, &ws, p);
+                        } else if let Some(w) = ws.last_mut() {
+                            w.w = close(&w.w, p > 0.5, &self.m.asr.langs[self.lang]);
+                        }
+                    } else if quiet >= PAD as usize || !self.m.asr.has_head() {
+                        boundary = PncBoundary::Complete;
                     }
+                } else if last && (quiet >= PAD as usize || !self.m.asr.has_head()) {
+                    boundary = PncBoundary::Complete;
                 }
                 (ws.len(), b, 0)
-            } else if let Some(j) = (0..ws.len() - 1).rev().find(|&j| is_end(&ws[j].w, &self.m.asr.langs[self.lang])) {
-                (j + 1, cut(&ws, j), (SR / FR) as usize)
             } else {
-                let j = longest_pause(&ws).unwrap_or(ws.len() - 2);
-                (j + 1, cut(&ws, j), (4 * SR / FR) as usize)
+                let marks = if has_pnc { self.m.pnc_sentence_ends(self.lang, &ws) } else { Vec::new() };
+                let sentence = (0..ws.len() - 1).rev().find(|&j| {
+                    if has_pnc { marks[j] } else { is_end(&ws[j].w, &self.m.asr.langs[self.lang]) }
+                });
+                if let Some(j) = sentence {
+                    boundary = PncBoundary::Complete;
+                    (j + 1, cut(&ws, j), (SR / FR) as usize)
+                } else {
+                    boundary = PncBoundary::Open;
+                    let j = longest_pause(&ws).unwrap_or(ws.len() - 2);
+                    (j + 1, cut(&ws, j), (4 * SR / FR) as usize)
+                }
             };
             let next = next.max(self.open0 + 1);
             ws.truncate(keep);
@@ -400,10 +421,15 @@ impl Transcription<'_> {
                 continue;
             }
             let ended = is_end(&ws[ws.len() - 1].w, &self.m.asr.langs[self.lang]);
-            if self.ended {
+            if self.ended && self.m.punctuation(self.lang).is_none() {
                 ws[0].w = cap(&ws[0].w);
             }
-            let out = self.out(&balance_quotes(ws));
+            let mut out = self.out(&balance_quotes(ws));
+            self.m.restore_words(self.lang, &mut out, boundary,
+                quiet as f32 * FR as f32 / SR as f32, self.ended);
+            let ended = if self.m.punctuation(self.lang).is_some() {
+                out.last().is_some_and(|w| is_end(&w.text, &self.m.asr.langs[self.lang]))
+            } else { ended };
             self.open0 = next;
             self.ctx = ctx;
             self.eou_tried_to = 0;
