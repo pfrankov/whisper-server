@@ -1,6 +1,8 @@
 https://github.com/dkaraush/tinyasr
 ded454fb883c967cbb970a866170ada4b7f85fc9
 Apache-2.0
+model_revision: 1aeee83863b9fd795a8b994965d379735dfdab67
+pnc_crate: tinyasr 0.2.0
 
 Vendored Rust runtime and C headers from the Apache-licensed revision above.
 WhisperServer keeps its own ABI 11, including automatic language selection for
@@ -14,3 +16,5 @@ The local tinylid_bundled entry point uses the build-time verified language dete
 File profiles, borrowed UTF-8 rows, CUDA timing, progress and cancellation use the local ABI 11 extensions.
 The ARM i8mm kernel computes each worker's output index relative to its column block.
 Wider layers use their supplied bias without indexing the fixed zero-bias buffer.
+TZF8 parsing and English committed punctuation support are adapted from Apache-2.0 TinyASR
+1aeee83863b9fd795a8b994965d379735dfdab67; the formatter is the pinned tinyasr 0.2.0 crate.

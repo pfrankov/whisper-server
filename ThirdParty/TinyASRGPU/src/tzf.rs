@@ -1,4 +1,4 @@
-//! Read only catalogued TZF3–7 files. Verify the whole checkpoint for this
+//! Read only catalogued TZF3–8 files. Verify the whole checkpoint for this
 //! language before interpreting any lengths, metadata, shapes or vocabulary.
 use half::f16;
 use std::collections::{BTreeMap, BTreeSet};
@@ -100,8 +100,15 @@ impl<'a> Reader<'a> {
         let cfg: BTreeMap<_, _> = (0..r.count()).map(|_| (r.string(), r.count())).collect();
         let meta: BTreeMap<_, _> = (0..r.count()).map(|_| (r.string(), r.string())).collect();
         let n = cfg["n_langs"];
+        // Keep the public English code stable. TZF8 names the default
+        // English locale explicitly, while older models use `en`.
+        let checkpoint_code = if model.name == "en.tzf" && code == "en" {
+            "en-US"
+        } else {
+            code
+        };
         let slot = (0..n)
-            .find(|i| meta[format!("lang.{i}").as_str()] == code)
+            .find(|i| meta[format!("lang.{i}").as_str()] == checkpoint_code)
             .ok_or("Language missing from checkpoint")?;
         let own = |i: usize| {
             meta.get(format!("lang.{i}.own").as_str())
@@ -166,6 +173,26 @@ impl<'a> Reader<'a> {
             Payload::Float(self.aligned(n * 4))
         };
         Tensor { shape, payload }
+    }
+
+    // TZF8 embeds a self-contained punctuation model after the vocabulary.
+    // The pinned checkpoint has already passed the complete-file SHA-256.
+    pub(crate) fn punctuation(&mut self) -> Result<Option<tinyasr::tpnc::Tpnc>, &'static str> {
+        if &self.bytes[..4] != b"TZF8" {
+            return Ok(None);
+        }
+        let len = self.count();
+        let raw = self
+            .bytes
+            .get(self.pos..)
+            .ok_or("Missing TZF8 punctuation section")?;
+        if raw.len() != len {
+            return Err("Invalid TZF8 punctuation section length");
+        }
+        if len == 0 {
+            return Ok(None);
+        }
+        tinyasr::tpnc::Tpnc::from_bytes(raw).map(Some)
     }
 
     fn aligned(&mut self, len: usize) -> &'a [u8] {
@@ -397,7 +424,9 @@ mod language_tests {
 
     #[test]
     fn catalogue_maps_codes_to_one_package() {
-        assert_eq!(MODELS.len(), 37);
+        assert_eq!(MODELS.len(), 38);
+        assert_eq!(model_name("EN").unwrap(), "en.tzf");
+        assert_eq!(model_name("ru").unwrap(), "en-ru-uk.tzf");
         assert_eq!(MODELS.iter().map(|m| m.codes.len()).sum::<usize>(), 94);
         assert_eq!(model_name("ru"), model_name("UK"));
         assert_eq!(model_name("zh-Hant").unwrap(), "zh.tzf");

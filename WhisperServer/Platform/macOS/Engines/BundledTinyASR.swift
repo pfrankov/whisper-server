@@ -5,7 +5,8 @@ extension TinyASRService {
     private static let store = Store()
     static var resources: TinyASRResources {
         let base = URL.applicationSupportDirectory.appendingPathComponent(Bundle.main.bundleIdentifier ?? "WhisperServer")
-        return .init(directory: base.appendingPathComponent("TinyASRModels"), offline: OfflineQA.configuration != nil)
+        return .init(directory: base.appendingPathComponent("TinyASRModels"), offline: OfflineQA.configuration != nil,
+                     bundledDirectory: Bundle.main.resourceURL?.appendingPathComponent("TinyASRModels"))
     }
     static func bundledDecoder() async throws -> TinyASRDecoder { try await store.decoder() }
     static func fileBackend(for profile: TinyASRDecoder.Profile) async -> String? {

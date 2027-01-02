@@ -44,7 +44,7 @@ enum TinyASRService {
             sha: "f6f4407b41e05e277e7f5cfd9b9ae957b1dfe763c6076a934734c0b448e09b31"
         )
         return try await TinyASRDecoder(asr: recognizer, vad: vad, threads: threads,
-                                         resources: .init(directory: cache ?? directory, offline: offline),
+                                         resources: .init(directory: cache ?? directory, offline: offline, bundledDirectory: directory),
                                          fileBackend: fileBackend)
     }
 

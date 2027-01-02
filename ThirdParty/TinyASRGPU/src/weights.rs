@@ -176,13 +176,16 @@ impl Weights {
         let pieces = (0..reader.count())
             .map(|_| reader.string().to_string())
             .collect();
+        let punctuation = reader.punctuation()?;
+        let mut decoder = Decoder::load(dec, pieces, &language);
+        decoder.punctuation = punctuation;
         Ok((
             Self {
                 index,
                 packed,
                 constants: expanded,
             },
-            Decoder::load(dec, pieces, &language),
+            decoder,
         ))
     }
 }

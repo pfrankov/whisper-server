@@ -131,7 +131,7 @@ impl Engine {
         // The dense-frame models keep their original cadence. Only the
         // validated multilingual TDT pack uses the compact feature grid.
         let compact = profile == Profile::Fast
-            && matches!(language.to_ascii_lowercase().as_str(), "en" | "ru" | "uk");
+            && matches!(language.to_ascii_lowercase().as_str(), "ru" | "uk");
         Ok(Self {
             profile,
             compact,

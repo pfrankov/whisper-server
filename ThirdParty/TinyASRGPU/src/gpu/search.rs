@@ -359,10 +359,6 @@ impl Gpu {
         let mut spans = ranges.to_vec();
         let bytes = search.run(self, &mut spans, decoder).await?;
         let result = self.download::<u32>(bytes, scopes).await?;
-        spans
-            .iter()
-            .zip(result.chunks_exact(stride))
-            .map(|(span, tokens)| decoder.render(tokens, (span[1] & 0xffff) as usize))
-            .collect()
+        decoder.render_batch(&result, &spans, stride)
     }
 }

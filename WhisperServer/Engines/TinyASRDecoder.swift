@@ -167,8 +167,7 @@ final class TinyASRDecoder: @unchecked Sendable {
                     await self?.releaseIfIdle()
                 }
             }
-            if let current, current.name == pack.name,
-               let file = TinyASRResources.archives[pack.name], file.isVerified(in: root.resources.directory) {
+            if let current, current.name == pack.name, root.resources.cached(pack) {
                 return current.decoder
             }
             let data = try await root.resources.unpack(pack)

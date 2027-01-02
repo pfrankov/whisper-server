@@ -41,6 +41,12 @@ struct TinyASRResources: Sendable {
     static let codes = Dictionary(uniqueKeysWithValues: languages.map { ($0.lowercased(), $0) })
 
     static let archives = Dictionary(uniqueKeysWithValues: catalog.models.map { ($0.name, $0.makeArchive()) })
+    // The new offline distribution contains the dedicated English checkpoint
+    // alongside the original multilingual model. Older installs can fetch
+    // the same verified archive on the first English request.
+    static let offlineEnglish: ModelAsset? = catalog.models.first { $0.name == "en.tzf" }.map {
+        ModelAsset(filename: $0.name, bytes: $0.size, sha: $0.sha256)
+    }
 
     static let segmentation = ModelAsset(
         filename: "tinyasr-segmentation.onnx", bytes: 5_986_908,
@@ -55,6 +61,18 @@ struct TinyASRResources: Sendable {
 
     let directory: URL
     let offline: Bool
+    var bundledDirectory: URL? = nil
+
+    private func localEnglish(_ pack: Pack) -> (ModelAsset, URL)? {
+        guard pack.name == "en.tzf", let asset = Self.offlineEnglish,
+              let directory = bundledDirectory else { return nil }
+        return (asset, directory)
+    }
+
+    func cached(_ pack: Pack) -> Bool {
+        if let (asset, root) = localEnglish(pack), asset.isVerified(in: root) { return true }
+        return Self.archives[pack.name]?.isVerified(in: directory) == true
+    }
 
     func available(_ language: TinyASRDecoder.Language, speakers: Bool = false) -> Bool {
         func present(_ asset: ModelAsset) -> Bool {
@@ -63,6 +81,10 @@ struct TinyASRResources: Sendable {
         }
         if speakers && !(present(Self.segmentation) && present(Self.embedding)) { return false }
         guard let pack = language.pack, !pack.bundled else { return true }
+        if let (asset, root) = localEnglish(pack),
+           (try? root.appendingPathComponent(asset.filename).resourceValues(forKeys: [.fileSizeKey]).fileSize) == asset.bytes {
+            return true
+        }
         return Self.archives[pack.name].map(present) ?? false
     }
 
@@ -72,6 +94,7 @@ struct TinyASRResources: Sendable {
             else { return false }
         }
         guard let pack = language.pack, !pack.bundled else { return true }
+        if let (asset, root) = localEnglish(pack), await asset.present(in: root) { return true }
         guard let archive = Self.archives[pack.name] else { return false }
         return await archive.present(in: directory)
     }
@@ -89,6 +112,15 @@ struct TinyASRResources: Sendable {
     }
 
     func unpack(_ pack: Pack) async throws -> Data {
+        if let (asset, root) = localEnglish(pack), await asset.present(in: root) {
+            let raw = try Data(contentsOf: root.appendingPathComponent(asset.filename), options: .mappedIfSafe)
+            guard raw.count == pack.size,
+                  SHA256.hash(data: raw).map({ String(format: "%02x", $0) }).joined() == pack.sha256 else {
+                throw TinyASRDecoder.Failure.loading("TinyASR checkpoint verification failed")
+            }
+            try Task.checkCancellation()
+            return raw
+        }
         guard let archive = Self.archives[pack.name] else { throw TinyASRDecoder.Failure.invalidResponse }
         let gzip = try await data(archive)
         var raw = Data(count: pack.size)

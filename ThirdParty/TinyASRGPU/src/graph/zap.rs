@@ -38,7 +38,7 @@ impl Graph<'_> {
             rows,
             x.cols,
         );
-        for (i, (factor, count)) in [(1, 3), (2, 4), (4, 12), (2, 4)].into_iter().enumerate() {
+        for (i, factor) in [1, 2, 4, 2].into_iter().enumerate() {
             let p = format!("encoder.encoders.{i}");
             let folded = Tensor {
                 rows: rows / factor,
@@ -46,7 +46,11 @@ impl Graph<'_> {
                 ..full
             };
             let proj = self.linear(folded, &format!("{p}.proj"), Act::Plain, None);
-            let weights = self.w[&format!("{p}.residual_scales")].start;
+            // These scales weight the input and every trained layer. TZF8
+            // English has ten layers in its middle stack, not twelve.
+            let scales = self.w[&format!("{p}.residual_scales")];
+            let count = scales.len - 1;
+            let weights = scales.start;
             let mut sum = self.scaled(proj, weights, None);
             let mut src = self.scaled(proj, self.w[&format!("{p}.input_scale")].start, None);
             for j in 0..count {

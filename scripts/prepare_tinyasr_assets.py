@@ -10,9 +10,10 @@ from urllib.request import urlopen
 
 CATALOG = json.loads((Path(__file__).resolve().parents[1] / 'ThirdParty/TinyASRGPU/checkpoint.json').read_text())
 REVISION = CATALOG['revision']
-BUNDLED = next(pack for pack in CATALOG['models'] if pack['name'] == 'en-ru-uk.tzf')
+BUNDLED = tuple(pack for pack in CATALOG['models'] if pack['name'] in ('en-ru-uk.tzf', 'en.tzf'))
+assert len(BUNDLED) == 2
 ASSETS = (
-    (BUNDLED['name'], BUNDLED['gzipSize'], BUNDLED['gzipSha256'], BUNDLED['size'], BUNDLED['sha256']),
+    *((pack['name'], pack['gzipSize'], pack['gzipSha256'], pack['size'], pack['sha256']) for pack in BUNDLED),
     ('silero_vad.onnx', 1_936_861,
      '4f4fd094f7d05a852d037c5c190c91fd2c0b87047f4f788da63ad7322e7fbc13',
      2_204_103, 'f6f4407b41e05e277e7f5cfd9b9ae957b1dfe763c6076a934734c0b448e09b31'),

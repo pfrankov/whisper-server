@@ -81,6 +81,37 @@ extension TinyASRIntegrationTests {
                                                       urls: Array(repeating: encoded, count: 5), diarize: true))
     }
 
+    func testDedicatedEnglishRoutingKeepsSharedRussianAndUkrainian() {
+        let english = TinyASRDecoder.Language.parse("en")
+        XCTAssertEqual(english?.pack?.name, "en.tzf")
+        XCTAssertEqual(TinyASRDecoder.Language.parse("en-US"), english)
+        XCTAssertEqual(TinyASRDecoder.Language.parse("ru")?.pack?.name, "en-ru-uk.tzf")
+        XCTAssertEqual(TinyASRDecoder.Language.parse("uk")?.pack?.name, "en-ru-uk.tzf")
+        XCTAssertNil(TinyASRDecoder.Language.auto.pack)
+        XCTAssertEqual(TinyASRResources.catalog.models.count, 38)
+        XCTAssertEqual(TinyASRResources.languages.count, 94)
+        XCTAssertEqual(TinyASRResources.offlineEnglish?.bytes, 39_890_767)
+    }
+
+    func testCorruptBundledEnglishDoesNotBecomeAvailableOffline() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let resource = TinyASRResources(directory: folder, offline: true, bundledDirectory: folder)
+        let pack = try XCTUnwrap(TinyASRDecoder.Language.en.pack)
+        let path = folder.appendingPathComponent(pack.name)
+        XCTAssertTrue(FileManager.default.createFile(atPath: path.path, contents: nil))
+        let handle = try FileHandle(forWritingTo: path)
+        try handle.truncate(atOffset: UInt64(pack.size))
+        try handle.close()
+        let verified = await resource.verified(.en)
+        XCTAssertFalse(verified)
+        do {
+            _ = try await resource.unpack(pack)
+            XCTFail("Corrupt bundled English must not load offline")
+        } catch { }
+    }
+
     func testVerifiedAvailabilityRejectsSameLengthCorruption() async throws {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)

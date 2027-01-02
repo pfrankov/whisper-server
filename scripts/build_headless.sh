@@ -54,6 +54,7 @@ if [[ -n "${1:-}" ]]; then
     swift test "${flags[@]}"
     python3 scripts/test_runtime_setup.py
     python3 scripts/test_tinyasr_benchmark.py
+    python3 scripts/test_tinyasr_notices.py
     if [[ "$1" == --package ]]; then
         python3 scripts/package_headless.py
     else
